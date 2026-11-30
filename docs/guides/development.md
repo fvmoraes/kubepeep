@@ -2,7 +2,7 @@
 
 ## Preparar o ambiente
 
-A CI fixa Go 1.26.9, Node.js 24.18.0, npm 11.16.0, Ginger v1.4.4 e Wails
+A CI fixa Go 1.26.11, Node.js 24.18.0, npm 11.16.0, Ginger v1.4.4 e Wails
 v2.15.0. Consulte `go.mod`, `web/package.json` e os workflows antes de atualizar
 ferramentas. Python 3.9+ é usado pelo verificador de documentação e pelos harnesses
 Kind; não é dependência do aplicativo distribuído.
@@ -139,7 +139,7 @@ uma release. Evidências de versões anteriores estão no
 
 ### Validação da experiência 0.12
 
-A base de build atual usa Go 1.26.9, módulos Kubernetes alinhados em 0.36.5
+A base de build atual usa Go 1.26.11, módulos Kubernetes alinhados em 0.36.5
 e Helm 3.21.4. A matriz da Fase 1 em `docs/research` é histórica e não valida
 essas versões em um cluster real; os gates abaixo continuam obrigatórios.
 

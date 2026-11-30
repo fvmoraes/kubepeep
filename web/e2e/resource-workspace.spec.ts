@@ -11,17 +11,33 @@ const yaml = 'apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: api\n  n
 const collection = { limit: 100, next: '', complete: true, truncated: false, filterScope: 'collection' }
 
 async function expectFixedSplit(page: Page) {
-  const list = await page.locator('.resource-list-pane').boundingBox()
-  const detail = await page.locator('.resource-detail-slot').boundingBox()
-  expect(detail!.height / page.viewportSize()!.height).toBeCloseTo(0.7, 2)
-  expect(list!.height).toBeCloseTo((await page.locator('.resource-split').boundingBox())!.height, 0)
-  expect(detail!.y + detail!.height).toBeCloseTo(list!.y + list!.height, 0)
-  expect(detail!.y + detail!.height).toBeLessThanOrEqual(page.viewportSize()!.height)
-  expect(await page.evaluate(() => ({
-    width: document.documentElement.scrollWidth <= innerWidth,
-    height: document.documentElement.scrollHeight <= innerHeight,
-    scroll: window.scrollY,
-  }))).toEqual({ width: true, height: true, scroll: 0 })
+  const viewportHeight = page.viewportSize()!.height
+  await expect(async () => {
+    // Read all boxes together so a viewport resize cannot split the measurements.
+    const geometry = await page.locator('.resource-split').evaluate(split => {
+      const list = split.querySelector('.resource-list-pane')!.getBoundingClientRect()
+      const detail = split.querySelector('.resource-detail-slot')!.getBoundingClientRect()
+
+      return {
+        listHeight: list.height,
+        listBottom: list.bottom,
+        splitHeight: split.getBoundingClientRect().height,
+        detailHeight: detail.height,
+        detailBottom: detail.bottom,
+        documentFits: {
+          width: document.documentElement.scrollWidth <= innerWidth,
+          height: document.documentElement.scrollHeight <= innerHeight,
+          scroll: window.scrollY,
+        },
+      }
+    })
+
+    expect(geometry.detailHeight / viewportHeight).toBeCloseTo(0.7, 2)
+    expect(geometry.listHeight).toBeCloseTo(geometry.splitHeight, 0)
+    expect(geometry.detailBottom).toBeCloseTo(geometry.listBottom, 0)
+    expect(geometry.detailBottom).toBeLessThanOrEqual(viewportHeight)
+    expect(geometry.documentFits).toEqual({ width: true, height: true, scroll: 0 })
+  }).toPass({ timeout: 5_000 })
   await expect(page.locator('.workspace-header')).toBeInViewport({ ratio: 1 })
 }
 
