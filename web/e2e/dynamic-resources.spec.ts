@@ -107,12 +107,21 @@ test('pinning keeps catalog scroll and adds the filtered resource to Ctrl+K', as
   await expect(search).toHaveValue('sample')
   await expect(page).toHaveURL(/\/workloads\/custom\?add=1$/)
   expect(state.preferences.customViews?.[0].items).toEqual(catalog.slice(-2))
-  await dialog.getByRole('button', { name: 'Close resource discovery' }).click()
+  const openAfterClick = await dialog.getByRole('button', { name: 'Close resource discovery' }).evaluate(button => {
+    const nativeDialog = button.closest('dialog')
+    button.click()
+    return nativeDialog?.open
+  })
+  expect(openAfterClick).toBe(false)
+  await expect(dialog).not.toBeVisible()
+  await expect(page).toHaveURL(/\/workloads\/custom$/)
 
   await page.keyboard.press('Control+k')
   const commandCenter = page.getByRole('dialog', { name: 'Command center' })
   const command = commandCenter.getByRole('combobox', { name: 'Search pages and resources' })
-  await command.fill('wdgt35')
+  await expect(command).toBeFocused()
+  await page.keyboard.type('wdgt35')
+  await expect(command).toHaveValue('wdgt35')
   await expect(commandCenter.getByRole('option')).toHaveCount(1)
   await expect(commandCenter.getByRole('option', { name: /Widget35/, selected: true })).toBeVisible()
   await command.press('Enter')

@@ -138,11 +138,15 @@ function ResourceDiscoveryDialog({ selection, views, busy, onClose, onAdd }: { s
   const catalog = useQuery({ queryKey, queryFn: ({ signal }) => getResourceDiscovery(false, signal, selection.generation), staleTime: 300_000 })
   const refresh = useMutation({ mutationFn: () => getResourceDiscovery(true, undefined, selection.generation), onSuccess: value => queryClient.setQueryData(queryKey, value) })
   useEffect(() => { const element = dialog.current; element?.showModal(); return () => element?.close() }, [])
+  function close() {
+    dialog.current?.close()
+    onClose()
+  }
   const needle = search.trim().toLowerCase()
   const matches = (catalog.data?.resources ?? []).filter(resource => [resource.resource, resource.kind, resource.group, resource.version, ...(resource.shortNames ?? [])].some(value => value.toLowerCase().includes(needle)))
   async function pin(resource: DynamicResource) { setSaveError(''); try { await onAdd(resource) } catch (error) { setSaveError(errorMessage(error)) } }
-  return <dialog ref={dialog} className="resource-discovery-dialog" aria-labelledby="resource-discovery-title" onCancel={event => { event.preventDefault(); onClose() }}>
-    <header className="flex items-center justify-between gap-3"><h2 id="resource-discovery-title" className="m-0 text-title">Add custom resource</h2><Button variant="icon" aria-label="Close resource discovery" onClick={onClose}><X size={16} aria-hidden="true" /></Button></header>
+  return <dialog ref={dialog} className="resource-discovery-dialog" aria-labelledby="resource-discovery-title" onCancel={event => { event.preventDefault(); close() }}>
+    <header className="flex items-center justify-between gap-3"><h2 id="resource-discovery-title" className="m-0 text-title">Add custom resource</h2><Button variant="icon" aria-label="Close resource discovery" onClick={close}><X size={16} aria-hidden="true" /></Button></header>
     <p className="m-0 text-content text-kp-overlay-text">Choose a resource served by {selection.context}. Adding a view saves a shortcut for this context.</p>
     <Input autoFocus type="search" aria-label="Search available resources" placeholder="Name, kind, short name or API group…" value={search} onChange={event => { setSearch(event.target.value); setLimit(100) }} />
     <div className="flex items-center justify-between gap-3 text-content"><span role="status">{catalog.isFetching || refresh.isPending ? 'Discovering resources…' : `${matches.length} ${matches.length === 1 ? 'resource' : 'resources'} available`}</span><Button variant="secondary" disabled={catalog.isFetching || refresh.isPending} onClick={() => refresh.mutate()}>Refresh catalog</Button></div>

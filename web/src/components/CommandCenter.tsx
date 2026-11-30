@@ -1,5 +1,5 @@
 import { ArrowDown, ArrowUp, CornerDownLeft, Keyboard, Search, X } from 'lucide-react'
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { useNavigate } from 'react-router'
 
@@ -175,7 +175,7 @@ export function CommandCenter({ routes, getFavorites, getResources, onRefresh }:
     return () => document.removeEventListener('keydown', onGlobalKeyDown)
   }, [navigate, onRefresh, open, view])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (view === null) return
     const previousOverflow = document.body.style.overflow
     document.body.style.overflow = 'hidden'
