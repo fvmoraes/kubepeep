@@ -7,6 +7,23 @@ versions follow [Semantic Versioning](https://semver.org/) **without the `v`
 prefix** (official tags: `1.4.2`, `1.4.3`, …), and entries are generated
 automatically from Conventional Commits by `.github/workflows/release.yml`.
 
+## [0.13.0] - 2026-11-30
+
+## Added
+- feat: aprimorar edição, escopos e histórico de recursos
+- feat: aprimorar edição, escopos e histórico de recursos
+
+## Fixed
+- fix: liberar o foco do catálogo antes da busca global
+- fix: usar a busca atual ao pressionar Enter no Ctrl+K
+
+## Download
+
+Permanently-updated links: https://github.com/fvmoraes/kubepeep/blob/main/docs/download.md
+
+## Full Changelog
+**Full Changelog**: https://github.com/fvmoraes/kubepeep/compare/0.12.1...0.13.0
+
 ## [0.12.1] - 2026-11-30
 
 ## Changed
@@ -826,3 +843,4 @@ Permanently-updated links: https://github.com/fvmoraes/kubepeep/blob/main/docs/d
 [0.11.0]: https://github.com/fvmoraes/kubepeep/releases/tag/0.11.0
 [0.12.0]: https://github.com/fvmoraes/kubepeep/releases/tag/0.12.0
 [0.12.1]: https://github.com/fvmoraes/kubepeep/releases/tag/0.12.1
+[0.13.0]: https://github.com/fvmoraes/kubepeep/releases/tag/0.13.0
