@@ -166,7 +166,12 @@ func TestProblemBoundariesAreInclusiveAndUIDIsMandatory(t *testing.T) {
 		{"normal event ignored", healthyTestPod(now), []NormalizedEvent{{UID: "event", Namespace: "payments", RegardingKind: "Pod", RegardingName: "api", RegardingUID: "pod-uid", Type: "Normal", Reason: "Unhealthy", Message: "Liveness probe failed", ObservedAt: now}}, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			_, got := ClassifyProblemPod(&test.pod, test.events, nil, now)
+			var got bool
+			if len(test.events) > 0 {
+				got = len(matchingProblemEvents(&test.pod, test.events, now)) > 0
+			} else {
+				_, got = ClassifyProblemPod(&test.pod, nil, nil, now)
+			}
 			if got != test.want {
 				t.Fatalf("got %v, want %v", got, test.want)
 			}
@@ -195,10 +200,63 @@ func TestProblemPriorityContainerTieAndConditionBeforeEvent(t *testing.T) {
 	}
 }
 
+func TestPodAttentionUsesEventsAfterStartupGraceAndSkipsDeletion(t *testing.T) {
+	t.Parallel()
+	now := time.Unix(10000, 0)
+	pod := healthyTestPod(now)
+	pod.CreationTimestamp = metav1.NewTime(now.Add(-time.Minute))
+	pod.Status.ContainerStatuses[0].Ready = false
+	events := []NormalizedEvent{problemEvent(now, "event", "Unhealthy", "Startup probe failed: timeout")}
+	if problem, ok := ClassifyProblemPod(&pod, events, nil, now); ok {
+		t.Fatalf("transient event during startup became a problem: %+v", problem)
+	}
+	pod.CreationTimestamp = metav1.NewTime(now.Add(-time.Hour))
+	if problem, ok := ClassifyProblemPod(&pod, events, nil, now); !ok || problem.Source != ProblemEvent {
+		t.Fatalf("probe event did not corroborate sustained startup failure: %+v", problem)
+	}
+	pod.DeletionTimestamp = &metav1.Time{Time: now}
+	pod.Status.ContainerStatuses[0].Ready = true
+	if problem, ok := ClassifyProblemPod(&pod, events, nil, now); ok || podIsPositivelyHealthy(&pod) {
+		t.Fatalf("terminating Pod counted in attention or healthy: %+v", problem)
+	}
+}
+
+func TestPodAttentionUsesWarningsOnlyForAnOngoingFailure(t *testing.T) {
+	t.Parallel()
+	now := time.Unix(10000, 0)
+	recoveredAt := now.Add(-time.Minute)
+	for _, test := range []struct {
+		name             string
+		phase            corev1.PodPhase
+		readyAt, eventAt time.Time
+		failing          bool
+		want             bool
+	}{
+		{name: "before recovery", phase: corev1.PodRunning, readyAt: recoveredAt, eventAt: recoveredAt.Add(-time.Second)},
+		{name: "isolated warning on Ready Pod", phase: corev1.PodRunning, readyAt: recoveredAt, eventAt: recoveredAt.Add(time.Second)},
+		{name: "ongoing failure after recovery", phase: corev1.PodRunning, readyAt: recoveredAt, eventAt: recoveredAt.Add(time.Second), failing: true, want: true},
+		{name: "ongoing failure with unknown recovery time", phase: corev1.PodRunning, eventAt: recoveredAt.Add(-time.Second), failing: true, want: true},
+		{name: "completed", phase: corev1.PodSucceeded, eventAt: recoveredAt.Add(-time.Second)},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			pod := healthyTestPod(now)
+			pod.Status.Phase = test.phase
+			pod.Status.Conditions[0].LastTransitionTime = metav1.NewTime(test.readyAt)
+			pod.Status.ContainerStatuses[0].Ready = !test.failing
+			events := []NormalizedEvent{problemEvent(test.eventAt, "warning", "Unhealthy", "Startup probe failed")}
+			problem, ok := ClassifyProblemPod(&pod, events, nil, now)
+			if ok != test.want || ok && problem.Source != ProblemEvent {
+				t.Fatalf("problem = %+v, present = %t, want event = %t", problem, ok, test.want)
+			}
+		})
+	}
+}
+
 func TestProblemEventTieBreakAndMissingDiagnosis(t *testing.T) {
 	t.Parallel()
 	now := time.Date(2026, 8, 10, 12, 0, 0, 0, time.UTC)
 	pod := healthyTestPod(now)
+	pod.Status.ContainerStatuses[0].Ready = false
 	events := []NormalizedEvent{
 		problemEvent(now, "z", "Unhealthy", "Liveness probe failed: old"),
 		problemEvent(now, "a", "Unhealthy", "Liveness probe failed: winner"),
@@ -237,7 +295,8 @@ func waitingMutation(reason string) func(*corev1.Pod) []NormalizedEvent {
 }
 
 func eventMutation(now time.Time, reason, message string) func(*corev1.Pod) []NormalizedEvent {
-	return func(*corev1.Pod) []NormalizedEvent {
+	return func(pod *corev1.Pod) []NormalizedEvent {
+		pod.Status.ContainerStatuses[0].Ready = false
 		return []NormalizedEvent{problemEvent(now, "event", reason, message)}
 	}
 }

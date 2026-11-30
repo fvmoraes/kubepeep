@@ -1,10 +1,10 @@
-// Package podhealth owns the shared pod classification primitives used by
-// both the resource lists (problem badge, owner column) and the dashboard
-// (problem diagnosis fallback, restart ranking). Keeping them in one leaf
-// package prevents the two layers from drifting apart.
+// Package podhealth assesses the current Kubernetes Pod state for inventory
+// and attention views.
 package podhealth
 
 import (
+	"time"
+
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
@@ -23,31 +23,150 @@ func ControllingOwner(references []metav1.OwnerReference) *metav1.OwnerReference
 	return nil
 }
 
-// Problematic is the canonical fast heuristic behind the resource-list
-// "problem" badge. It is intentionally cheaper and stricter-timed than the
-// dashboard's ClassifyProblemPod diagnosis: the badge must react immediately
-// (no grace periods), while the dashboard adds evidence, severity, and
-// reasons. Any change here changes what every resource list marks as
-// problematic.
-func Problematic(phase string, readyCurrent, readyDesired int64, restarts int64, statusGroups ...[]corev1.ContainerStatus) bool {
-	if phase == "Pending" || phase == "Failed" || phase == "Unknown" {
-		return true
+const (
+	pendingGrace      = 5 * time.Minute
+	startingGrace     = 2 * time.Minute
+	readinessGrace    = 30 * time.Second
+	restartProblemMin = 3
+)
+
+type Assessment struct {
+	Starting      bool
+	Terminating   bool
+	ProblemReason string
+	warningGrace  bool
+}
+
+func (assessment Assessment) Transitional() bool {
+	return assessment.Starting || assessment.Terminating
+}
+
+func (assessment Assessment) SuppressWarningEvents() bool {
+	return assessment.Transitional() || assessment.warningGrace
+}
+
+// A warning adds detail to an ongoing failure. A recovered or otherwise
+// healthy Pod keeps warnings in its history without becoming a current problem.
+func (assessment Assessment) HasOngoingFailure() bool {
+	return assessment.ProblemReason != "" && !assessment.SuppressWarningEvents()
+}
+
+// ReadySince returns the latest positive Ready transition reported by Kubernetes.
+func ReadySince(pod *corev1.Pod) time.Time {
+	var readySince time.Time
+	for _, condition := range pod.Status.Conditions {
+		if condition.Type == corev1.PodReady && condition.Status == corev1.ConditionTrue && condition.LastTransitionTime.Time.After(readySince) {
+			readySince = condition.LastTransitionTime.Time
+		}
 	}
-	if phase == "Running" && readyCurrent != readyDesired {
-		return true
+	return readySince
+}
+
+// Assess gives deletion precedence and bounds startup by Pod age, even when a
+// container sits in ContainerCreating or never passes its startup probe.
+func Assess(pod *corev1.Pod, now time.Time) Assessment {
+	if pod == nil {
+		return Assessment{}
 	}
-	if restarts >= 3 {
-		return true
+	if pod.DeletionTimestamp != nil {
+		return Assessment{Terminating: true}
 	}
-	for _, statuses := range statusGroups {
+	phase := pod.Status.Phase
+	if phase == corev1.PodSucceeded {
+		return Assessment{}
+	}
+	if phase == corev1.PodFailed || pod.Status.Reason == "Evicted" {
+		return Assessment{ProblemReason: "Failed"}
+	}
+	grace := startingGrace
+	if phase == corev1.PodPending {
+		grace = pendingGrace
+	}
+	created := pod.CreationTimestamp.Time
+	if created.IsZero() && pod.Status.StartTime != nil {
+		created = pod.Status.StartTime.Time
+	}
+	duringStartup := recent(created, now, grace)
+	ready := 0
+	restarts := int64(0)
+	for _, statuses := range [][]corev1.ContainerStatus{pod.Status.ContainerStatuses, pod.Status.InitContainerStatuses} {
 		for _, status := range statuses {
-			if status.State.Waiting != nil {
-				return true
+			if reason := containerProblem(status, duringStartup); reason != "" {
+				return Assessment{ProblemReason: reason}
 			}
-			if status.State.Terminated != nil && status.State.Terminated.ExitCode != 0 {
-				return true
+			restarts += int64(max(status.RestartCount, 0))
+		}
+	}
+	for _, status := range pod.Status.ContainerStatuses {
+		if status.Ready && (status.Started == nil || *status.Started) {
+			ready++
+		}
+	}
+	notReady := ready < max(len(pod.Spec.Containers), len(pod.Status.ContainerStatuses))
+	recentReadinessChange := false
+	for _, condition := range pod.Status.Conditions {
+		switch condition.Type {
+		case corev1.PodScheduled:
+			if !duringStartup && condition.Status == corev1.ConditionFalse && condition.Reason == "Unschedulable" {
+				return Assessment{ProblemReason: condition.Reason}
+			}
+		case corev1.PodReady:
+			if condition.Status != corev1.ConditionTrue {
+				notReady = true
+				recentReadinessChange = recent(condition.LastTransitionTime.Time, now, readinessGrace)
 			}
 		}
 	}
-	return false
+	if restarts >= restartProblemMin && (phase != corev1.PodRunning || notReady) {
+		return Assessment{ProblemReason: "HighRestarts"}
+	}
+	switch phase {
+	case corev1.PodPending:
+		if duringStartup {
+			return Assessment{Starting: true}
+		}
+		if !created.IsZero() && !created.After(now) {
+			return Assessment{ProblemReason: "Pending"}
+		}
+	case corev1.PodRunning:
+		if notReady {
+			if duringStartup {
+				return Assessment{Starting: true}
+			}
+			if !recentReadinessChange {
+				return Assessment{ProblemReason: "NotReady"}
+			}
+		}
+	case corev1.PodUnknown:
+		return Assessment{ProblemReason: "Unknown"}
+	}
+	return Assessment{warningGrace: duringStartup || recentReadinessChange}
+}
+
+func containerProblem(status corev1.ContainerStatus, duringStartup bool) string {
+	if waiting := status.State.Waiting; waiting != nil {
+		switch waiting.Reason {
+		case "CrashLoopBackOff", "ImagePullBackOff", "InvalidImageName", "CreateContainerConfigError", "CreateContainerError", "RunContainerError":
+			return waiting.Reason
+		case "", "ContainerCreating", "PodInitializing":
+			// These are expected until the Pod's startup grace expires.
+		default:
+			if !duringStartup || status.RestartCount > 1 {
+				return waiting.Reason
+			}
+		}
+	}
+	if terminated := status.State.Terminated; terminated != nil && terminated.ExitCode != 0 {
+		if terminated.Reason == "OOMKilled" {
+			return terminated.Reason
+		}
+		if !duringStartup || status.RestartCount > 1 {
+			return "ContainerExited"
+		}
+	}
+	return ""
+}
+
+func recent(at, now time.Time, duration time.Duration) bool {
+	return !at.IsZero() && !now.Before(at) && now.Sub(at) < duration
 }

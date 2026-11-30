@@ -60,6 +60,7 @@ type WorkloadDetailDTO struct {
 	Conditions []ConditionDTO      `json:"conditions"`
 	Containers []ContainerSpecDTO  `json:"containers"`
 	Related    []ResourceRef       `json:"related"`
+	PodHistory []PodHistoryEntry   `json:"podHistory,omitempty"`
 }
 
 func (WorkloadDetailDTO) resourceDetailItem() {}

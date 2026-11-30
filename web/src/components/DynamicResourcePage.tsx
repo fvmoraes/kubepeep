@@ -60,7 +60,6 @@ function ContextResourceViews({ selection }: { selection: SelectionSummary }) {
   const closeDialog = () => setSearchParams(current => { const next = new URLSearchParams(current); next.delete('add'); return next }, { replace: true })
   async function add(resource: DynamicResource) {
     await save.mutateAsync({ selection, resource, action: 'add' })
-    navigate(dynamicListPath(resource))
   }
   async function change(resource: DynamicResource, action: ViewChange['action']) {
     try {
@@ -71,7 +70,7 @@ function ContextResourceViews({ selection }: { selection: SelectionSummary }) {
   return <ResourcePage title="Custom resources">
     <div className="flex shrink-0 flex-wrap items-center gap-2">
       <p className="m-0 min-w-0 flex-1 truncate text-content text-kp-overlay-text" title={selection.context}>Views saved for {selection.context}</p>
-      <Button variant="secondary" onClick={() => setSearchParams({ add: '1' })} disabled={!preferences.data || views.length >= 32}><Plus size={14} aria-hidden="true" /> Add custom resource</Button>
+      <Button variant="secondary" onClick={() => setSearchParams(current => { const next = new URLSearchParams(current); next.set('add', '1'); return next })} disabled={!preferences.data || views.length >= 32}><Plus size={14} aria-hidden="true" /> Add custom resource</Button>
     </div>
     {preferences.isError ? <p role="alert" className="text-content text-kp-red">{errorMessage(preferences.error)} <Button onClick={() => void preferences.refetch()}>Retry preferences</Button></p> : null}
     {save.isError ? <p role="alert" className="text-content text-kp-red">Could not save these views. {errorMessage(save.error)}</p> : null}
@@ -153,7 +152,7 @@ function ResourceDiscoveryDialog({ selection, views, busy, onClose, onAdd }: { s
     <ul className="resource-discovery-results">
       {matches.slice(0, limit).map(resource => { const pinned = views.some(view => dynamicCollection(view) === dynamicCollection(resource)); return <li key={dynamicCollection(resource)}>
         <div className="min-w-0"><strong className="block break-words text-content text-kp-text">{resource.kind} <span className="font-normal text-kp-subtext">{resource.resource}</span></strong><span className="block break-all text-content text-kp-overlay-text">{resource.group || 'core'}/{resource.version} · {resource.namespaced ? 'Namespaced' : 'Cluster'}{resource.shortNames?.length ? ` · ${resource.shortNames.join(', ')}` : ''}</span></div>
-        <Button variant="secondary" disabled={pinned || busy || views.length >= 32} aria-label={`Pin ${resource.kind} ${resource.group || 'core'} ${resource.version}`} onClick={() => void pin(resource)}><Pin size={14} aria-hidden="true" />{pinned ? 'Pinned' : 'Pin'}</Button>
+        <Button variant="secondary" disabled={pinned || busy || views.length >= 32} aria-label={`${pinned ? 'Pinned' : 'Pin'} ${resource.kind} ${resource.group || 'core'} ${resource.version}`} onClick={() => void pin(resource)}><Pin size={14} aria-hidden="true" />{pinned ? 'Pinned' : 'Pin'}</Button>
       </li> })}
       {!catalog.isPending && !catalog.isError && matches.length === 0 ? <li className="text-content text-kp-overlay-text">No matching resources. Try another name or refresh the catalog.</li> : null}
     </ul>

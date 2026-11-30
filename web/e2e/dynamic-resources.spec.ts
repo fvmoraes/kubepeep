@@ -5,7 +5,7 @@ const sql: DynamicResource = { group: 'sql.cnrm.cloud.google.com', version: 'v1b
 const node: DynamicResource = { group: '', version: 'v1', resource: 'nodes', kind: 'Node', namespaced: false, shortNames: ['no'] }
 const emptyPreferences = (): Preferences => ({ version: 1, ui: { language: 'en' }, logs: { wrap: false, timestamps: true, tailLines: 200 }, dashboard: { logScanWindow: '15m', sectionOrder: ['summary'], hiddenSections: [] }, filters: { pods: { version: 1, items: [] }, workloads: { version: 1, items: [] }, events: { version: 1, items: [] }, logs: { version: 1, items: [] } }, columns: { hidden: {} }, customViews: [] })
 const pageMeta = { limit: 100, next: '', complete: true, truncated: false, filterScope: 'collection' }
-async function mockViews(page: Page) {
+async function mockViews(page: Page, catalog = [sql, node]) {
   const state = { preferences: emptyPreferences(), context: 'development', writes: [] as string[], inventory: [] as URL[], documents: 0 }
   await page.route('**/api/v1/**', async route => {
     const request = route.request(); const url = new URL(request.url()); const path = url.pathname
@@ -15,7 +15,7 @@ async function mockViews(page: Page) {
     else if (path === '/api/v1/preferences') { if (request.method() === 'PUT') state.preferences = request.postDataJSON(); data = state.preferences }
     else if (path === '/api/v1/session') data = { csrfToken: 'csrf', generation }
     else if (path === '/api/v1/namespace-scopes/1') data = { namespaces: ['payments', 'other'], defaultNamespace: 'payments' }
-    else if (path === '/api/v1/resource-discovery') data = { resources: [sql, node], failures: [], truncated: false }
+    else if (path === '/api/v1/resource-discovery') data = { resources: catalog, failures: [], truncated: false }
     else if (path.startsWith('/api/v1/dynamic-resources/')) {
       const parts = path.split('/'); const isNode = parts[6] === 'nodes'
       const item = { name: isNode ? 'worker-1' : 'billing', namespace: isNode ? undefined : 'payments', kind: isNode ? 'Node' : 'SQLDatabase', uid: 'u1', resourceVersion: 'rv1', ageSeconds: 180, columns: [{ name: 'Name', type: 'string', format: 'name' }, { name: 'Status', type: 'string' }, { name: 'Instance', type: 'string' }, { name: 'Message', type: 'string', priority: 1 }], cells: [isNode ? 'worker-1' : 'billing', 'Ready', 'production-db', 'Private networking enabled'] }
@@ -36,14 +36,24 @@ test('discover, pin and inspect CRDs with printer columns and a fixed overlay', 
   await page.setViewportSize({ width: 1440, height: 900 })
   await page.goto('/workloads/custom?add=1')
   const dialog = page.getByRole('dialog', { name: 'Add custom resource' })
+  const resourceSearch = dialog.getByRole('searchbox', { name: 'Search available resources' })
   await expect(dialog).toBeVisible()
-  await page.getByRole('searchbox', { name: 'Search available resources' }).fill('sqldb')
+  await resourceSearch.fill('sqldb')
   await expect(dialog.getByRole('button', { name: 'Pin Node core v1' })).toHaveCount(0)
   await page.screenshot({ path: testInfo.outputPath('discovery-desktop.png') })
   await dialog.getByRole('button', { name: 'Pin SQLDatabase sql.cnrm.cloud.google.com v1beta1' }).click()
+  await expect(dialog.getByRole('button', { name: 'Pinned SQLDatabase sql.cnrm.cloud.google.com v1beta1' })).toBeDisabled()
+  await expect(dialog).toBeVisible()
+  await expect(resourceSearch).toHaveValue('sqldb')
+  await expect(page).toHaveURL(/\/workloads\/custom\?add=1$/)
+  await resourceSearch.fill('node')
+  await dialog.getByRole('button', { name: 'Pin Node core v1' }).click()
+  await expect(dialog.getByRole('button', { name: 'Pinned Node core v1' })).toBeDisabled()
+  await expect(resourceSearch).toHaveValue('node')
+  await dialog.getByRole('button', { name: 'Close resource discovery' }).click()
   await expect(page.getByRole('button', { name: 'Open SQLDatabase billing' })).toBeVisible()
-  expect(state.preferences.customViews?.[0].items).toEqual([sql])
-  await expect(page.getByRole('region', { name: 'Custom Resources', exact: true }).getByRole('link')).toHaveText(['Add Custom Resource', 'SQLDatabase'])
+  expect(state.preferences.customViews?.[0].items).toEqual([sql, node])
+  await expect(page.getByRole('region', { name: 'Custom Resources', exact: true }).getByRole('link')).toHaveText(['Add Custom Resource', 'SQLDatabase', 'Node'])
   expect(state.inventory.at(-1)?.searchParams.get('namespace')).toBe('payments')
   await expect(page.getByRole('columnheader', { name: 'Status', exact: true })).toBeVisible()
   await expect(page.getByRole('columnheader', { name: 'Message', exact: true })).toHaveCount(0)
@@ -71,6 +81,40 @@ test('discover, pin and inspect CRDs with printer columns and a fixed overlay', 
   await page.keyboard.press('Escape')
   await expect(dialog).toHaveCount(0)
   expect(state.writes.every(path => path === '/api/v1/preferences')).toBe(true)
+})
+
+test('pinning keeps catalog scroll and adds the filtered resource to Ctrl+K', async ({ page }) => {
+  const catalog = Array.from({ length: 36 }, (_, index): DynamicResource => ({
+    kind: `Widget${index}`, group: 'sample.example.com', version: 'v1', resource: `widgets${index}`, namespaced: true, shortNames: [`wdgt${index}`],
+  }))
+  const state = await mockViews(page, catalog)
+  await page.goto('/workloads/custom?add=1')
+  const dialog = page.getByRole('dialog', { name: 'Add custom resource' })
+  const search = dialog.getByRole('searchbox', { name: 'Search available resources' })
+  await search.fill('sample')
+  const results = dialog.locator('.resource-discovery-results')
+  const first = dialog.getByRole('button', { name: 'Pin Widget34 sample.example.com v1', exact: true })
+  await first.scrollIntoViewIfNeeded()
+  await results.evaluate(list => { list.scrollTop = list.scrollHeight })
+  const position = await results.evaluate(list => list.scrollTop)
+  expect(position).toBeGreaterThan(0)
+  await first.click()
+  await expect(dialog.getByRole('button', { name: 'Pinned Widget34 sample.example.com v1', exact: true })).toBeDisabled()
+  expect(await results.evaluate(list => list.scrollTop)).toBe(position)
+  await dialog.getByRole('button', { name: 'Pin Widget35 sample.example.com v1', exact: true }).click()
+  await expect(dialog.getByRole('button', { name: 'Pinned Widget35 sample.example.com v1', exact: true })).toBeDisabled()
+  expect(await results.evaluate(list => list.scrollTop)).toBe(position)
+  await expect(search).toHaveValue('sample')
+  await expect(page).toHaveURL(/\/workloads\/custom\?add=1$/)
+  expect(state.preferences.customViews?.[0].items).toEqual(catalog.slice(-2))
+  await dialog.getByRole('button', { name: 'Close resource discovery' }).click()
+
+  await page.keyboard.press('Control+k')
+  const command = page.getByRole('combobox', { name: 'Search pages and resources' })
+  await command.fill('wdgt35')
+  await expect(page.getByRole('option', { name: /Widget35/ })).toBeVisible()
+  await command.press('Enter')
+  await expect(page).toHaveURL(/\/custom-resources\/sample\.example\.com\/v1\/widgets35\/n$/)
 })
 
 test('pins native cluster resources, reorders views and isolates contexts', async ({ page }) => {

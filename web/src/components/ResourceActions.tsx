@@ -6,6 +6,7 @@ import { Copy, Minus, Plus } from 'lucide-react'
 
 import {
   APIError,
+  applyDeploymentRollback,
   createExecTicket,
   createIdempotencyKey,
   createPortForward,
@@ -13,6 +14,8 @@ import {
   deleteWorkload,
   getHPAs,
   getPermissions,
+  getYAMLDiff,
+  previewDeploymentRollback,
   restartWorkload,
   scaleWorkload,
   triggerCronJob,
@@ -27,6 +30,7 @@ const ExecTerminal = lazy(() => import('./ExecTerminal'))
 import type {
   CapabilityDecision,
   CapabilityMatrix,
+  DeploymentRollbackPlan,
   ExecTicket,
   PodDetail,
   SelectionSummary,
@@ -35,6 +39,7 @@ import type {
 import { Badge, Button, Input, Select } from './ui'
 import { ConfirmDialog } from './ui/ConfirmDialog'
 import { useToast } from './ui/Toast'
+import { YamlDiffContent } from './YamlDiffContent'
 import { workloadActionCatalog, type WorkloadActionID } from './workloadActionCatalog'
 
 function mutationError(error: unknown): string {
@@ -125,12 +130,73 @@ function CopyValueButton({ label, value }: { label: string; value: string }) {
   )
 }
 
+function LastAppliedRollbackDiff({ namespace, name, plan }: { namespace: string; name: string; plan: DeploymentRollbackPlan }) {
+  const [open, setOpen] = useState(false)
+  const diff = useQuery({
+    queryKey: ['rollback-last-applied', plan.generation, namespace, name, plan.uid, plan.resourceVersion],
+    queryFn: ({ signal }) => getYAMLDiff('deployments', namespace, name, signal, plan.generation),
+    enabled: open,
+  })
+  return (
+    <details onToggle={event => setOpen(event.currentTarget.open)}>
+      <summary className="cursor-pointer font-medium text-kp-text">Changes since last apply</summary>
+      {open && diff.isPending ? <p role="status">Computing YAML diff…</p> : null}
+      {open && diff.isError ? <p className="text-kp-red" role="alert">{mutationError(diff.error)}</p> : null}
+      {open && diff.data ? <>
+        {diff.data.truncated ? <p role="status">The diff reached its size limit.</p> : null}
+        <YamlDiffContent diff={diff.data} />
+      </> : null}
+    </details>
+  )
+}
+
+function RollbackChanges({ plan, namespace, name }: { plan: DeploymentRollbackPlan; namespace: string; name: string }) {
+  return (
+    <div className="grid gap-2">
+      <p className="m-0">Review the images from revision {plan.previousRevision} for the Deployment currently at revision {plan.currentRevision}.</p>
+      <ul className="m-0 grid list-none gap-2 p-0">
+        {plan.images.map(image => <li key={`${image.init}/${image.container}`} className="rounded-md border border-kp-overlay-0 px-2.5 py-1.5">
+          <strong>{image.container}{image.init ? ' (init container)' : ''}</strong>
+          <dl className="m-0 grid min-w-0 grid-cols-[auto_minmax(0,1fr)] gap-x-2">
+            <dt>Current</dt><dd className="m-0 break-all font-mono">{image.current}</dd>
+            <dt>Restore</dt><dd className="m-0 break-all font-mono">{image.previous}</dd>
+          </dl>
+        </li>)}
+      </ul>
+      {plan.otherDifferences.length > 0 ? <div>
+        <strong>Other pod template differences</strong>
+        <ul className="m-0 ps-4">{plan.otherDifferences.map(difference => <li key={difference}>{difference}</li>)}</ul>
+        {plan.otherDifferences.includes('ConfigMap references') ? <dl className="m-0 grid grid-cols-[auto_minmax(0,1fr)] gap-x-2">
+          <dt>Current ConfigMaps</dt><dd className="m-0 break-words">{plan.currentConfigMaps.join(', ') || 'None'}</dd>
+          <dt>Previous ConfigMaps</dt><dd className="m-0 break-words">{plan.previousConfigMaps.join(', ') || 'None'}</dd>
+        </dl> : null}
+      </div> : null}
+      {plan.settings?.length ? <details>
+        <summary className="cursor-pointer font-medium text-kp-text">Compare settings with revision {plan.previousRevision}</summary>
+        <div className="max-h-52 overflow-auto">
+          <table className="w-full border-collapse text-left text-content">
+            <thead><tr>{['Field', 'Current', 'Previous'].map(label => <th key={label} className="p-1" scope="col">{label}</th>)}</tr></thead>
+            <tbody>{plan.settings.map(setting => <tr key={setting.field} className="border-t border-kp-overlay-0 align-top">
+              <th scope="row" className="break-all p-1 font-mono text-kp-text">{setting.field}</th>
+              <td className="break-all p-1">{setting.current || '—'}</td>
+              <td className="break-all p-1">{setting.previous || '—'}</td>
+            </tr>)}</tbody>
+          </table>
+        </div>
+      </details> : null}
+      <LastAppliedRollbackDiff key={plan.reviewToken} namespace={namespace} name={name} plan={plan} />
+    </div>
+  )
+}
+
 export function WorkloadActions({ detail, selection }: { detail: WorkloadDetail; selection: SelectionSummary }) {
   const queryClient = useQueryClient()
   const toast = useToast()
   const runRequest = useGenerationRequests(selection.generation)
   const [replicas, setReplicas] = useState(detail.desired ?? 1)
   const [confirmAction, setConfirmAction] = useState<'delete' | 'restart' | null>(null)
+  const [rollbackReview, setRollbackReview] = useState<DeploymentRollbackPlan | null>(null)
+  const rollbackPlan = rollbackReview?.uid === detail.metadata.uid && rollbackReview.generation === selection.generation ? rollbackReview : null
   const isCronJob = detail.kind === 'CronJob'
   const suspended = detail.status === 'Suspended'
   const actionCatalog = workloadActionCatalog[detail.kind]
@@ -190,6 +256,56 @@ export function WorkloadActions({ detail, selection }: { detail: WorkloadDetail;
     onError: (error) => {
       setConfirmAction(null)
       toast.error(`${detail.kind} restart failed`, mutationError(error))
+      if (isAuthorizationFailure(error)) void invalidateActionPermissions()
+    },
+  })
+
+  const reviewRollback = useMutation({
+    mutationFn: () => runRequest((signal) => previewDeploymentRollback(detail.metadata.namespace, detail.metadata.name, signal)),
+    onSuccess: (plan) => {
+      if (plan.generation !== selection.generation || plan.uid !== detail.metadata.uid) return
+      if (plan.blocked === 'paused') {
+        toast.info('Deployment is paused', 'Resume the Deployment before reviewing an image rollback.')
+        return
+      }
+      if (plan.blocked === 'pendingRevision') {
+        toast.info('Deployment revision is pending', 'Wait for Kubernetes to record the current revision before reviewing a rollback.')
+        return
+      }
+      if (!plan.reviewToken || plan.images.length === 0) {
+        toast.info('No previous image available', 'Kubernetes has no retained Deployment revision with different images for the current containers.')
+        return
+      }
+      setRollbackReview(plan)
+    },
+    onError: (error) => toast.error('Could not review rollback', mutationError(error)),
+  })
+
+  const rollback = useMutation({
+    mutationFn: (plan: DeploymentRollbackPlan) => runRequest(async (signal) => {
+      const csrfToken = await csrfForGeneration(selection.generation, signal)
+      return applyDeploymentRollback(detail.metadata.namespace, detail.metadata.name, {
+        confirmed: true,
+        action: 'rollbackDeployment',
+        consequenceCode: 'ROLLBACK_DEPLOYMENT_IMAGES',
+        target: target(selection, detail.metadata.namespace, 'Deployment', detail.metadata.name),
+        expectedGeneration: selection.generation,
+        reviewToken: plan.reviewToken,
+      }, csrfToken, signal)
+    }),
+    onSuccess: () => {
+      setRollbackReview(null)
+      toast.success('Image rollback accepted', 'Kubernetes is rolling out the reviewed container images.')
+      void Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['resources'] }),
+        queryClient.invalidateQueries({ queryKey: ['workspace-detail'] }),
+        invalidateActionPermissions(),
+      ])
+    },
+    onError: (error) => {
+      setRollbackReview(null)
+      const description = error instanceof APIError && error.status === 409 ? 'The Deployment changed. Review the latest rollback before trying again.' : mutationError(error)
+      toast.error('Image rollback failed', description)
       if (isAuthorizationFailure(error)) void invalidateActionPermissions()
     },
   })
@@ -322,6 +438,11 @@ export function WorkloadActions({ detail, selection }: { detail: WorkloadDetail;
             {restart.isPending ? 'Requesting restart…' : `Restart ${detail.kind}`}
           </Button>
         ) : null}
+        {detail.kind === 'Deployment' ? (
+          <Button variant="secondary" disabled={restartDecision !== 'allowed' || reviewRollback.isPending || rollback.isPending} onClick={() => reviewRollback.mutate()}>
+            {reviewRollback.isPending ? 'Loading previous images…' : 'Review image rollback'}
+          </Button>
+        ) : null}
         {canScale ? (
           <span className="inline-flex items-center gap-1" aria-label="Replica count controls">
             <Button variant="ghost" aria-label="Decrease replicas" disabled={!canScale || scaleDecision !== 'allowed' || replicas <= 0} onClick={() => setReplicas((value) => Math.max(0, value - 1))}><Minus size={13} aria-hidden="true" /></Button>
@@ -372,6 +493,19 @@ export function WorkloadActions({ detail, selection }: { detail: WorkloadDetail;
         onConfirm={() => confirmAction === 'restart' ? restart.mutate() : remove.mutate()}
         onCancel={() => setConfirmAction(null)}
       />
+      {rollbackPlan && confirmAction === null ? <ConfirmDialog
+        open
+        title="Roll back Deployment images"
+        description={<RollbackChanges plan={rollbackPlan} namespace={detail.metadata.namespace} name={detail.metadata.name} />}
+        resources={[{ kind: 'Deployment', namespace: detail.metadata.namespace, name: detail.metadata.name }]}
+        consequenceNote="Kubernetes will replace Pods according to the Deployment strategy. This rollback applies only the reviewed image changes."
+        acknowledgementLabel="I reviewed the image changes and understand that Pods will be replaced."
+        requireTypingName={detail.metadata.name}
+        confirmLabel="Roll back images"
+        pending={rollback.isPending}
+        onConfirm={() => rollback.mutate(rollbackPlan)}
+        onCancel={() => { if (!rollback.isPending) setRollbackReview(null) }}
+      /> : null}
     </section>
   )
 }

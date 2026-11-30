@@ -19,10 +19,27 @@ func TestDetectPodCoversCriticalWarningAndInfoWithoutInventingHealth(t *testing.
 	for _, value := range values {
 		seen[value.Reason] = value.Severity
 	}
-	for reason, severity := range map[string]Severity{"Pending": SeverityWarning, "CrashLoopBackOff": SeverityCritical, "OOMKilled": SeverityCritical, "HighRestarts": SeverityWarning, "RecentRestart": SeverityInfo} {
+	for reason, severity := range map[string]Severity{"CrashLoopBackOff": SeverityCritical, "OOMKilled": SeverityCritical, "HighRestarts": SeverityWarning, "RecentRestart": SeverityInfo} {
 		if seen[reason] != severity {
 			t.Fatalf("%s: got %q want %q (%#v)", reason, seen[reason], severity, values)
 		}
+	}
+}
+
+func TestDetectPodLeavesStartupAndDeletionOutOfAttention(t *testing.T) {
+	t.Parallel()
+	now := time.Unix(1000, 0)
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "api", CreationTimestamp: metav1.NewTime(now.Add(-time.Minute))},
+		Status:     corev1.PodStatus{Phase: corev1.PodPending},
+	}
+	if got := DetectPod(pod, now); len(got) != 0 {
+		t.Fatalf("startup produced a problem: %+v", got)
+	}
+	pod.DeletionTimestamp = &metav1.Time{Time: now}
+	pod.Status.Phase = corev1.PodFailed
+	if got := DetectPod(pod, now); len(got) != 0 {
+		t.Fatalf("deletion produced a problem: %+v", got)
 	}
 }
 

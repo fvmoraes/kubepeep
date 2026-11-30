@@ -187,11 +187,28 @@ func TestResourceWatchPortRestartsExpiredPaginatedList(t *testing.T) {
 		}
 		return true, list, nil
 	})
-	backend := &ResourceBackend{now: time.Now}
+	binding := watchTestBinding()
+	binding.Cluster = "cluster"
+	backend := &ResourceBackend{now: time.Now, historyQueue: make(chan podHistoryWrite, 8),
+		historySelection: func() (namespaces.SelectionBinding, namespaces.ScopeResolution) {
+			return binding, watchTestResolution()
+		}}
 	port := &resourceWatchPort{backend: backend}
-	snapshot, err := port.listWithClients(t.Context(), watchTestBinding(), resourceClientSet{dynamic: client}, key, nil)
+	snapshot, err := port.listWithClients(t.Context(), binding, resourceClientSet{dynamic: client}, key, nil)
 	if err != nil || calls != 3 || snapshot.ResourceVersion != "2" || len(snapshot.Items) != 1 || snapshot.Items[0].(resources.PodDTO).Name != "fresh" {
 		t.Fatalf("restarted LIST calls=%d snapshot=%#v err=%v", calls, snapshot, err)
+	}
+	var reconciliations []*resources.PodHistorySnapshot
+	for len(backend.historyQueue) > 0 {
+		if observation := <-backend.historyQueue; observation.snapshot != nil {
+			reconciliations = append(reconciliations, observation.snapshot)
+		}
+	}
+	if len(reconciliations) != 1 {
+		t.Fatal("complete retried LIST did not supply reconciliation evidence")
+	}
+	if uids := reconciliations[0].UIDs; len(uids) != 1 || uids[0] != "fresh-uid" {
+		t.Fatalf("abandoned LIST page leaked into the authoritative snapshot: %v", uids)
 	}
 }
 

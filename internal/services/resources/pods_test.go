@@ -24,10 +24,11 @@ func TestPodInventoryContainerStatesAndStartup(t *testing.T) {
 		starting, problem bool
 	}{
 		{"running", corev1.PodRunning, corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}, nil, 10 * time.Minute, "running", false, false},
-		{"startup probe", corev1.PodRunning, corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}, &notStarted, 5 * time.Minute, "starting", true, false},
+		{"startup probe", corev1.PodRunning, corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}, &notStarted, time.Minute, "starting", true, false},
+		{"startup probe stalled", corev1.PodRunning, corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}, &notStarted, 5 * time.Minute, "problem", false, true},
 		{"readiness warming up", corev1.PodRunning, corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}, nil, time.Second, "starting", true, false},
 		{"readiness failed", corev1.PodRunning, corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}, nil, 10 * time.Minute, "problem", false, true},
-		{"slow image pull", corev1.PodPending, corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ContainerCreating"}}, nil, 10 * time.Minute, "starting", true, false},
+		{"slow image pull", corev1.PodPending, corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ContainerCreating"}}, nil, 10 * time.Minute, "problem", false, true},
 		{"creating", corev1.PodPending, corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ContainerCreating"}}, nil, time.Second, "starting", true, false},
 		{"crash loop", corev1.PodPending, corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}}, nil, time.Second, "problem", false, true},
 		{"image error", corev1.PodPending, corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ImagePullBackOff"}}, nil, time.Second, "problem", false, true},
@@ -52,6 +53,25 @@ func TestPodInventoryContainerStatesAndStartup(t *testing.T) {
 				t.Fatalf("containers = %#v", result.Containers)
 			}
 		})
+	}
+}
+
+func TestPodInventoryAndOverviewReportTerminatingBeforeFailure(t *testing.T) {
+	t.Parallel()
+	now := time.Unix(4000, 0)
+	deleting := metav1.NewTime(now.Add(-time.Second))
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{CreationTimestamp: metav1.NewTime(now.Add(-time.Hour)), DeletionTimestamp: &deleting},
+		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "app"}}},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodFailed,
+			ContainerStatuses: []corev1.ContainerStatus{{Name: "app", State: corev1.ContainerState{
+				Terminated: &corev1.ContainerStateTerminated{ExitCode: 143},
+			}}},
+		},
+	}
+	if summary := PodDetail(pod, nil, now).Summary; !summary.Terminating || summary.Problematic || summary.Starting || summary.Status != "Failed" || summary.Containers[0].Status != "inactive" {
+		t.Fatalf("unexpected terminating Pod summary: %+v", summary)
 	}
 }
 

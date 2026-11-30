@@ -69,7 +69,7 @@ import { PodContainerStatus } from './resource/PodContainerStatus'
 import { TableLink } from './resource/TableLink'
 import { usePreferenceColumnVisibility } from './resource/columns'
 import { age, dateTime } from './resource/format'
-import { eventBadgeVariant, statusBadgeVariant } from './resource/status'
+import { eventBadgeVariant, podStatusLabel, statusBadgeVariant } from './resource/status'
 import { workloadKindPath } from '../navigation/paths'
 import { useResourceWorkspace } from './workspace/ResourceWorkspaceProvider'
 import { ResourceDetailPortal } from './workspace/ResourceSplitView'
@@ -518,9 +518,12 @@ export function PodsPage() {
   const podColumnState = usePreferenceColumnVisibility('pods')
   const podColumns: DataTableColumn<Pod>[] = [
     { key: 'namespace', header: 'Namespace', cell: (item) => item.namespace },
-    { key: 'name', header: 'Pod', cell: (item) => <TableLink aria-label={`Open Pod ${item.name} in ${item.namespace}`} onClick={() => workspace.openResource({ collection: 'pods', namespace: item.namespace, name: item.name })} primary={<>{item.name}{item.starting ? <Badge variant="warning" className="ml-2">Starting</Badge> : item.problematic ? <Badge variant="danger" className="ml-2">problem</Badge> : null}</>} /> },
+    { key: 'name', header: 'Pod', cell: (item) => <TableLink aria-label={`Open Pod ${item.name} in ${item.namespace}`} onClick={() => workspace.openResource({ collection: 'pods', namespace: item.namespace, name: item.name })} primary={<>{item.name}{item.problematic && !item.starting && !item.terminating ? <Badge variant="danger" className="ml-2">problem</Badge> : null}</>} /> },
     { key: 'type', header: 'Type', value: (item) => podGroup(item) ? 'Job' : 'Pod', cell: (item) => podGroup(item) ? 'Job' : 'Pod' },
-    { key: 'status', header: 'Status', cell: (item) => <StatusBadge variant={statusBadgeVariant(item.status)}>{item.status}</StatusBadge> },
+    { key: 'status', header: 'Status', cell: (item) => {
+      const status = podStatusLabel(item)
+      return <StatusBadge variant={item.starting || item.terminating ? 'info' : statusBadgeVariant(status)}>{status}</StatusBadge>
+    } },
     { key: 'ready', header: 'Ready', cell: (item) => `${item.ready.current}/${item.ready.desired}` },
     { key: 'containers', header: 'Containers', value: (item) => item.containerCount, cell: (item) => <PodContainerStatus pod={item} /> },
     { key: 'restarts', header: 'Restarts', cell: (item) => item.restarts },

@@ -47,10 +47,12 @@ export function ResourceYamlEditor({ collection, namespace, name, selection }: {
   const errorId = `${editorId}-error`
   const [original, setOriginal] = useState<ResourceYAMLDocument>()
   const [draft, setDraft] = useState('')
+  const [search, setSearch] = useState('')
   const [editing, setEditing] = useState(false)
   const [pending, setPending] = useState(false)
   const [error, setError] = useState<unknown>(null)
   const [saved, setSaved] = useState('')
+  const shortcutScope = useRef<HTMLElement>(null)
   const controller = useRef<AbortController | null>(null)
   useEffect(() => () => controller.current?.abort(), [])
   const capability = `yaml.${collection}.update`
@@ -94,12 +96,12 @@ export function ResourceYamlEditor({ collection, namespace, name, selection }: {
     finally { if (!request.signal.aborted) setPending(false) }
   }
 
-  return <section className="resource-yaml-editor grid gap-2" aria-label="Resource YAML editor">
+  return <section ref={shortcutScope} className="resource-yaml-editor grid gap-2" aria-label="Resource YAML editor">
     {collection === 'secrets' || collection === 'configmaps' ? <p className="m-0 text-content text-kp-subtext">{collection === 'secrets' ? 'Original Kubernetes format: data = Base64; stringData = UTF-8 text (converted by Kubernetes when saved).' : 'Original Kubernetes format: data = UTF-8 text; binaryData = Base64.'} Values are never decoded or converted by this editor.</p> : null}
     {saved ? <p role="status" className="text-content text-kp-green">{saved} saved. Load YAML to inspect the new version.</p> : null}
     {!editing ? <>
       {collection === 'secrets' && !original ? <p className="m-0 text-content text-kp-overlay-text">Load YAML to reveal this Secret’s full document. It is kept only while this tab is open.</p> : null}
-      <YamlViewer value={original?.yaml} pending={pending} error={error ? new Error(errorMessage(error)) : null} onLoad={() => void load()} diffTarget={namespace && diffCollections.has(collection) ? { collection, namespace, name, generation: selection.generation } : undefined} actions={original ? <>
+      <YamlViewer value={original?.yaml} initialSearch={search} onSearchChange={setSearch} pending={pending} error={error ? new Error(errorMessage(error)) : null} onLoad={() => void load()} diffTarget={namespace && diffCollections.has(collection) ? { collection, namespace, name, generation: selection.generation } : undefined} actions={original ? <>
         <Button disabled={!canEdit || pending} onClick={() => { setDraft(original.yaml); setEditing(true); setError(null) }}>Edit YAML</Button>
         {!canEdit ? <span className="text-content text-kp-overlay-text">{permissions.isPending ? 'Checking update permission…' : permissions.isError ? 'Update permission could not be confirmed.' : 'Read only · update permission required.'}</span> : null}
         {!canEdit && !permissions.isPending ? <Button variant="secondary" disabled={permissions.isFetching} onClick={() => void permissions.refetch()}>Check permission again</Button> : null}
@@ -108,7 +110,7 @@ export function ResourceYamlEditor({ collection, namespace, name, selection }: {
       <div className="flex flex-wrap gap-2"><Button disabled={pending || !canEdit || draft === original?.yaml} onClick={() => void save()}>{pending ? 'Saving…' : `Save ${original?.kind}`}</Button><Button variant="secondary" disabled={pending} onClick={() => { setEditing(false); setDraft(''); setError(null) }}>Cancel editing</Button></div>
       {collection === 'pods' && !error ? <p id={helpId} className="m-0 text-content text-kp-subtext">{podEditingHelp}</p> : null}
       <label id={`${editorId}-label`} htmlFor={editorId} className="text-content font-bold">{original?.kind} YAML</label>
-      <YamlCodeEditor id={editorId} describedBy={error ? errorId : collection === 'pods' ? helpId : undefined} value={draft} disabled={pending} onChange={setDraft} />
+      <YamlCodeEditor id={editorId} describedBy={error ? errorId : collection === 'pods' ? helpId : undefined} value={draft} disabled={pending} onChange={setDraft} initialSearch={search} onSearchChange={setSearch} shortcutScope={shortcutScope} />
       <p className="m-0 text-content text-kp-overlay-text" hidden={Boolean(error)}>Save updates this {original?.kind}.</p>
       {error ? <p id={errorId} role="alert" className="m-0 text-content text-kp-red">{saveError(error, collection)}</p> : null}
 

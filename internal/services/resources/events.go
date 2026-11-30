@@ -13,6 +13,7 @@ type EventDTO struct {
 	UID              string  `json:"uid"`
 	ObjectAPIVersion string  `json:"objectAPIVersion"`
 	ObjectNamespace  string  `json:"objectNamespace"`
+	ObjectUID        string  `json:"objectUid"`
 	Timestamp        *string `json:"timestamp"`
 	Namespace        string  `json:"namespace"`
 	ObjectKind       string  `json:"objectKind"`
@@ -31,11 +32,7 @@ func (EventDTO) resourceListItem() {}
 func (dto EventDTO) ListNamespace() string { return dto.Namespace }
 
 func ConvertEvent(value *corev1.Event, redactor TextRedactor) EventDTO {
-	message := value.Message
-	if redactor != nil {
-		message = redactor.Redact(message)
-	}
-	message = sanitizeText(message, maximumMessageBytes)
+	message := EventMessage(value.Message, redactor)
 	reason := sanitizeText(value.Reason, maximumMessageBytes)
 	count := int64(value.Count)
 	if value.Series != nil && int64(value.Series.Count) > count {
@@ -50,12 +47,20 @@ func ConvertEvent(value *corev1.Event, redactor TextRedactor) EventDTO {
 	}
 	return EventDTO{
 		Name: value.Name, UID: string(value.UID),
-		ObjectAPIVersion: value.InvolvedObject.APIVersion, ObjectNamespace: value.InvolvedObject.Namespace,
+		ObjectAPIVersion: value.InvolvedObject.APIVersion, ObjectNamespace: value.InvolvedObject.Namespace, ObjectUID: string(value.InvolvedObject.UID),
 		Timestamp: eventTimestamp(value), Namespace: value.Namespace,
 		ObjectKind: value.InvolvedObject.Kind, ObjectName: value.InvolvedObject.Name,
 		Reason: reason, Message: message, Count: count,
 		Source: eventSource(value), Type: typeName,
 	}
+}
+
+// EventMessage applies the same redaction and size limit wherever Events are shown.
+func EventMessage(message string, redactor TextRedactor) string {
+	if redactor != nil {
+		message = redactor.Redact(message)
+	}
+	return sanitizeText(message, maximumMessageBytes)
 }
 
 func eventTimestamp(value *corev1.Event) *string {

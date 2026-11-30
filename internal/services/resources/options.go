@@ -35,6 +35,7 @@ type ListOptions struct {
 	Problematic   *bool
 	LatestJobRuns bool
 	ObjectKind    string
+	ObjectUID     string
 	Reason        string
 	AddressType   string
 	LabelSelector string
@@ -151,8 +152,11 @@ func NormalizeListOptions(collection Collection, options ListOptions) (ListOptio
 	if options.Restarts != "" && options.Restarts != RestartAny && options.Restarts != RestartGT0 && options.Restarts != RestartGTE3 && options.Restarts != RestartGTE10 {
 		return ListOptions{}, validationError("restarts has an invalid value")
 	}
-	if collection != CollectionEvents && (options.ObjectKind != "" || options.Reason != "") {
+	if collection != CollectionEvents && (options.ObjectKind != "" || options.ObjectUID != "" || options.Reason != "") {
 		return ListOptions{}, validationError("event filters are not supported by this collection")
+	}
+	if len(options.ObjectUID) > MaximumSearchBytes || !utf8.ValidString(options.ObjectUID) || strings.ContainsAny(options.ObjectUID, "\x00\r\n") {
+		return ListOptions{}, validationError("objectUid must be a valid resource identifier")
 	}
 	if collection != CollectionEndpointSlices && options.AddressType != "" {
 		return ListOptions{}, validationError("addressType is not supported by this collection")

@@ -1,6 +1,6 @@
 import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query'
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
-import { MemoryRouter } from 'react-router'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { MemoryRouter, useLocation } from 'react-router'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { App } from './App'
@@ -27,8 +27,7 @@ function localStatus() {
   }
 }
 
-function renderApp(path = '/', extra?: React.ReactNode) {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+function renderApp(path = '/', extra?: React.ReactNode, client = new QueryClient({ defaultOptions: { queries: { retry: false } } })) {
   return render(
     <QueryClientProvider client={client}>
       <MemoryRouter initialEntries={[path]}>
@@ -183,6 +182,49 @@ describe('application shell', () => {
     fireEvent.change(screen.getByRole('combobox', { name: 'Search pages and resources' }), { target: { value: 'rbac' } })
     expect(screen.getByRole('option', { name: /Permissions/ })).toBeInTheDocument()
     await waitFor(() => expect(screen.queryByRole('option', { name: /Overview/ })).not.toBeInTheDocument())
+  })
+
+  it('finds current-context pins by their short names and follows pin changes', async () => {
+    const selection = {
+      clusterProfileId: 1, context: 'development', cluster: 'dev-cluster', scopeId: 7,
+      scopeName: 'Payments', scopeMode: 'list', scopeSource: 'saved', defaultNamespace: 'payments',
+      namespaceCount: 1, generation: 'gen_42',
+    }
+    vi.stubGlobal('fetch', vi.fn((input: string | URL | Request) => {
+      if (String(input) === '/api/v1/status') return Promise.resolve(json({ ...localStatus(), selection }))
+      return Promise.resolve(json([]))
+    }))
+    const pin = { kind: 'SQLDatabase', group: 'sql.example.com', version: 'v1', resource: 'sqldatabases', namespaced: true, shortNames: ['sqldb'] }
+    const preferences = {
+      customViews: [
+        { clusterProfileId: 1, context: 'development', cluster: 'dev-cluster', items: [pin] },
+        { clusterProfileId: 1, context: 'staging', cluster: 'stage-cluster', items: [{ ...pin, kind: 'OtherDatabase' }] },
+      ],
+    }
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    client.setQueryData(['preferences'], preferences)
+    function CurrentPath() {
+      return <output aria-label="Current path">{useLocation().pathname}</output>
+    }
+    renderApp('/', <CurrentPath />, client)
+
+    fireEvent.keyDown(document.body, { key: 'k', ctrlKey: true })
+    expect(await screen.findByRole('option', { name: /SQLDatabase/ })).toBeInTheDocument()
+    expect(screen.queryByRole('option', { name: /OtherDatabase/ })).not.toBeInTheDocument()
+
+    const input = screen.getByRole('combobox', { name: 'Search pages and resources' })
+    fireEvent.change(input, { target: { value: 'sqldb' } })
+    const dialog = within(screen.getByRole('dialog', { name: 'Command center' }))
+    await waitFor(() => expect(dialog.getAllByRole('option')).toHaveLength(1))
+    expect(screen.getByRole('option', { name: /SQLDatabase/ })).toBeInTheDocument()
+
+    await act(async () => { client.setQueryData(['preferences'], { customViews: preferences.customViews.slice(1) }) })
+    await waitFor(() => expect(dialog.queryByRole('option', { name: /SQLDatabase/ })).not.toBeInTheDocument())
+    await act(async () => { client.setQueryData(['preferences'], preferences) })
+    expect(await dialog.findByRole('option', { name: /SQLDatabase/ })).toBeInTheDocument()
+
+    fireEvent.keyDown(input, { key: 'Enter' })
+    await waitFor(() => expect(screen.getByRole('status', { name: 'Current path' })).toHaveTextContent('/custom-resources/sql.example.com/v1/sqldatabases/n'))
   })
 
   it('globally refreshes only explicitly allowlisted active read queries', async () => {

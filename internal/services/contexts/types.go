@@ -32,6 +32,7 @@ type SourceRequest struct {
 	ExplicitPath    *string
 	ExplicitContext *string
 	Persisted       *ProfileReference
+	DismissedPaths  []string
 	FirstReconcile  bool
 	ProfileOnly     bool
 }
@@ -48,6 +49,7 @@ type Candidate interface {
 type Runtime interface {
 	Resolve(context.Context, SourceRequest) (Candidate, error)
 	Activate(context.Context, Candidate, namespaces.SelectionBinding) (api.ComponentState, error)
+	Deactivate(string)
 	OnGeneration(string)
 }
 
@@ -57,12 +59,17 @@ type ProfileRepository interface {
 	Get(context.Context, int64) (clusterprofiles.Profile, error)
 	Reconcile(context.Context, string, []string, bool) (clusterprofiles.Profile, bool, error)
 	SetContext(context.Context, int64, *string, bool) (clusterprofiles.Profile, error)
+	Remove(context.Context, int64) error
+	RemoveFile(context.Context, int64, int) error
+	RemovalPaths(context.Context, int64, *int) ([]string, error)
+	DismissedPaths(context.Context) ([]string, error)
 }
 
 type SelectionState interface {
 	Snapshot() (namespaces.SelectionBinding, namespaces.ScopeResolution)
 	Initialize(namespaces.SelectionBinding, namespaces.ScopeResolution) error
 	ReplaceContextPrepared(context.Context, string, func(context.Context) (namespaces.SelectionBinding, namespaces.ScopeResolution, func(context.Context) error, error)) (namespaces.SelectionResult, error)
+	RemoveProfile(context.Context, string, int64, func(context.Context) error, func(string)) error
 	IfCurrent(namespaces.SelectionBinding, func()) bool
 }
 

@@ -168,13 +168,13 @@ test('yaml diff renders added and removed lines and the absent baseline state (F
     await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ data: { absent: true, truncated: false, lines: [] }, meta }) })
   })
   await page.getByRole('button', { name: 'Diff vs last-applied' }).click()
-  await expect(page.getByText('No last-applied baseline was found;', { exact: false })).toBeVisible()
+  await expect(page.getByText('No last-applied baseline was found.')).toBeVisible()
   await expect(diff).toHaveCount(0)
 })
 
 test('bulk namespace paste previews counts and saves one scope without cluster discovery (U12)', async ({ page, context }) => {
   test.setTimeout(60_000)
-  const savedScopes: Array<{ id: number; name: string; mode: string; namespaces: string[] }> = []
+  const savedScopes: Array<{ id: number; clusterProfileId: number; context: string; name: string; mode: string; namespaces: string[]; isDefault: boolean }> = []
   // Context-level routes registered after beforeEach win route precedence.
   await context.route(/\/api\/v1\/namespace-scopes/, async (route) => {
     const request = route.request()
@@ -198,9 +198,9 @@ test('bulk namespace paste previews counts and saves one scope without cluster d
     if (request.method() === 'POST') {
       const payload = request.postDataJSON() as { name?: string; mode: string; rawInput?: string }
       const parsed = payload.rawInput?.split(/[\s,]+/).map((item) => item.trim()).filter(Boolean) ?? []
-      const scope = { id: savedScopes.length + 1, name: payload.name ?? 'Batch', mode: payload.mode, namespaces: [...new Set(parsed)] }
+      const scope = { id: savedScopes.length + 1, clusterProfileId: 1, context: 'development', name: payload.name ?? 'Batch', mode: payload.mode, namespaces: [...new Set(parsed)], isDefault: savedScopes.length === 0 }
       savedScopes.push(scope)
-      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ data: { ...scope, clusterProfileId: 1, context: 'development', defaultNamespace: scope.namespaces[0] ?? null, version: 1, createdAt: '2026-09-05T00:00:00Z', updatedAt: '2026-09-05T00:00:00Z' }, meta }) })
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ data: { ...scope, defaultNamespace: scope.namespaces[0] ?? null, version: 1, createdAt: '2026-09-05T00:00:00Z', updatedAt: '2026-09-05T00:00:00Z' }, meta }) })
       return
     }
     await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ data: [], meta }) })
@@ -213,9 +213,10 @@ test('bulk namespace paste previews counts and saves one scope without cluster d
   })
 
   await page.goto('/namespaces')
-  await expect(page.getByRole('heading', { name: 'Create a namespace scope' })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Create your first namespace scope' })).toBeVisible()
   await page.getByLabel('Scope name').fill('Batch fleet')
-  await page.locator('fieldset').getByText('list', { exact: true }).click()
+  await expect(page.getByRole('radio', { name: 'All' })).toBeDisabled()
+  await page.getByRole('button', { name: 'Continue' }).click()
   const input = page.getByLabel('Namespace input')
   const names = Array.from({ length: 100 }, (_, index) => `fleet-${String(index + 1).padStart(3, '0')}`)
   await input.fill(`${names.join(', ')}, fleet-001, invalid_name,`)
@@ -228,10 +229,10 @@ test('bulk namespace paste previews counts and saves one scope without cluster d
   // The automatic existence check runs without any click: the client tried to
   // list namespaces, was denied, and still offers the save (U12).
   await expect(page.getByText('Namespace listing is denied for this identity')).toBeVisible()
-  await page.getByRole('button', { name: 'Save scope' }).click()
+  await page.getByRole('button', { name: 'Create default scope' }).click()
   await expect.poll(() => savedScopes.length).toBe(1)
   expect(savedScopes[0].namespaces).toHaveLength(100)
-  await expect(page.getByText('Scope “Batch fleet” was saved.')).toBeVisible()
+  await expect(page.getByText('Scope “Batch fleet” was saved as the default.')).toBeVisible()
 
   // The mocked session already carries scopeId 1, so the saved scope renders as active.
   await expect(page.getByRole('button', { name: /Edit Batch fleet/i })).toBeVisible()
@@ -297,21 +298,39 @@ test('leases page lists authorized leases in the scoped namespaces (R05/V2)', as
 })
 
 
-test('cluster namespaces are listed for picking when the identity may list (U12 picker path)', async ({ page, context }) => {
+test('the first scope can be picked and becomes the active default (U12 picker path)', async ({ page, context }) => {
   test.setTimeout(60_000)
-  const savedScopes: Array<{ id: number; name: string; mode: string; namespaces: string[] }> = []
+  const savedScopes: Array<{ id: number; clusterProfileId: number; context: string; name: string; mode: string; namespaces: string[]; isDefault: boolean; defaultNamespace: string | null; version: number }> = []
+  let selected: number | null = null
+  const currentSelection = () => ({
+    ...statusPayload().selection,
+    scopeId: selected,
+    scopeName: selected ? savedScopes[0].name : null,
+    scopeMode: selected ? savedScopes[0].mode : null,
+    scopeSource: selected ? 'saved' : 'none',
+    defaultNamespace: selected ? savedScopes[0].defaultNamespace : null,
+    namespaceCount: selected ? savedScopes[0].namespaces.length : 0,
+  })
+  await context.route('**/api/v1/status', async (route) => {
+    await route.fulfill({ json: { data: { ...statusPayload(), selection: currentSelection() }, meta } })
+  })
   await context.route('**/api/v1/namespaces?*', async (route) => {
-    const data = [
-      { name: 'alpha', phase: 'Active', selected: false },
-      { name: 'beta', phase: 'Active', selected: false },
-      { name: 'gamma', phase: 'Active', selected: false },
-    ]
-    await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ data, meta }) })
+    const continued = new URL(route.request().url()).searchParams.get('continue') === 'next-namespaces'
+    const names = continued ? ['beta', 'gamma'] : ['alpha']
+    const data = names.map((name) => ({ name, phase: 'Active', selected: false }))
+    await route.fulfill({ json: { data, meta: { ...meta, page: { next: continued ? '' : 'next-namespaces', limit: 500 } } } })
   })
   await context.route(/\/api\/v1\/namespace-scopes/, async (route) => {
     const request = route.request()
     if (request.method() === 'GET') {
       await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ data: savedScopes, meta }) })
+      return
+    }
+    if (new URL(request.url()).pathname.endsWith('/select')) {
+      expect(savedScopes[0].isDefault).toBe(true)
+      expect(request.postDataJSON()).toEqual({ expectedGeneration: generation })
+      selected = savedScopes[0].id
+      await route.fulfill({ json: { data: currentSelection(), meta } })
       return
     }
     if (new URL(request.url()).pathname.endsWith('validate')) {
@@ -323,28 +342,104 @@ test('cluster namespaces are listed for picking when the identity may list (U12 
     if (request.method() === 'POST') {
       const payload = request.postDataJSON() as { name?: string; mode: string; rawInput?: string }
       const parsed = payload.rawInput?.split(/[\s,]+/).map((item) => item.trim()).filter(Boolean) ?? []
-      const scope = { id: savedScopes.length + 1, name: payload.name ?? 'Picked', mode: payload.mode, namespaces: [...new Set(parsed)] }
+      const scope = { id: savedScopes.length + 1, clusterProfileId: 1, context: 'development', name: payload.name ?? 'Picked', mode: payload.mode, namespaces: [...new Set(parsed)], isDefault: savedScopes.length === 0, defaultNamespace: parsed[0] ?? null, version: 1 }
       savedScopes.push(scope)
-      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ data: { ...scope, clusterProfileId: 1, context: 'development', defaultNamespace: scope.namespaces[0] ?? null, version: 1, createdAt: '2026-09-05T00:00:00Z', updatedAt: '2026-09-05T00:00:00Z' }, meta }) })
+      await route.fulfill({ json: { data: scope, meta } })
       return
     }
     await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ data: [], meta }) })
   })
 
   await page.goto('/namespaces')
-  await expect(page.getByRole('heading', { name: 'Create a namespace scope' })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Create your first namespace scope' })).toBeVisible()
+  await expect(page.getByLabel('Scope name')).toHaveValue('default')
+  await expect(page.getByRole('radio', { name: 'List' })).toBeChecked()
+  await page.getByRole('button', { name: 'Continue' }).click()
   await expect(page.getByText('Namespaces in this cluster (3)')).toBeVisible()
 
   await page.getByRole('button', { name: 'alpha', exact: true }).click()
+  await page.getByRole('textbox', { name: 'Filter cluster namespaces' }).fill('beta')
   await page.getByRole('button', { name: 'beta', exact: true }).click()
-  await expect(page.getByText('Switched to list mode')).toBeVisible()
+  await expect(page.getByText('2 selected')).toBeVisible()
+  await expect(page.getByLabel('Namespace input')).not.toBeVisible()
 
-  // The suggested scope name comes from the first picked namespace.
-  await expect(page.getByLabel('Scope name')).toHaveValue('alpha')
+  await page.getByRole('button', { name: 'Create default scope' }).click()
+  await expect.poll(() => selected).toBe(1)
+  expect(savedScopes[0]).toMatchObject({ name: 'default', namespaces: ['alpha', 'beta'], isDefault: true })
+  await expect(page.getByText('active', { exact: true })).toBeVisible()
+  await expect(page.getByLabel('Scope name')).toHaveValue('default-2')
+})
 
-  await page.getByRole('button', { name: 'Save scope' }).click()
-  await expect.poll(() => savedScopes.length).toBe(1)
-  expect(savedScopes[0].namespaces).toEqual(['alpha', 'beta'])
+test('a kubeconfig file can be removed and added back without removing the remaining source', async ({ page, context }) => {
+  let removed = false
+  await context.route('**/api/v1/cluster/profiles', route => route.fulfill({ json: { data: [{
+    id: 1, name: 'Combined', isDefault: true, kubeconfigFiles: [
+      ...(!removed ? [{ position: 0, displayPath: 'first.yaml' }] : []),
+      { position: 1, displayPath: 'remaining.yaml' },
+    ],
+  }], meta } }))
+  await context.route('**/api/v1/cluster/profiles/1', async (route) => {
+    expect(route.request().method()).toBe('DELETE')
+    expect(route.request().headers()['x-kubepeep-csrf']).toBe('csrf_features')
+    expect(route.request().postDataJSON()).toEqual({ confirmed: true, expectedGeneration: generation, position: 0 })
+    removed = true
+    await route.fulfill({ status: 204 })
+  })
+  await context.route('**/api/v1/cluster/profiles/import', async (route) => {
+    expect(route.request().postDataJSON()).toEqual({ path: '/example/first.yaml' })
+    removed = false
+    await route.fulfill({ json: { data: { id: 1, name: 'Combined', isDefault: true, kubeconfigFiles: [
+      { position: 0, displayPath: 'first.yaml' }, { position: 1, displayPath: 'remaining.yaml' },
+    ] }, meta } })
+  })
+
+  await page.goto('/')
+  await page.getByRole('button', { name: 'Manage kubeconfigs' }).click()
+  await page.getByRole('button', { name: 'Remove first.yaml' }).click()
+  const confirmation = page.getByRole('dialog', { name: 'Remove kubeconfig?' })
+  await expect(confirmation).toContainText('The file stays on disk')
+  expect(removed).toBe(false)
+  await confirmation.getByRole('button', { name: 'Remove kubeconfig' }).click()
+  await expect(page.getByRole('button', { name: 'Remove remaining.yaml' })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Remove first.yaml' })).toHaveCount(0)
+  await page.getByRole('button', { name: 'Close' }).click()
+  await expect(page.getByRole('option', { name: 'remaining.yaml', exact: true })).toBeAttached()
+
+  await page.getByRole('button', { name: 'Add kubeconfig' }).click()
+  const importer = page.getByRole('dialog', { name: 'Add kubeconfig' })
+  await importer.getByRole('button', { name: 'Use local path' }).click()
+  await importer.getByRole('textbox', { name: 'Local kubeconfig path' }).fill('/example/first.yaml')
+  await importer.getByRole('button', { name: 'Add source' }).click()
+  await expect(importer).toHaveCount(0)
+  await page.getByRole('button', { name: 'Manage kubeconfigs' }).click()
+  await expect(page.getByRole('button', { name: 'Remove first.yaml' })).toBeVisible()
+})
+
+test('pod inventory and detail show lifecycle states without a problem badge', async ({ page }) => {
+  const starting = { ...pod, status: 'Pending', ready: { current: 0, desired: 1 }, starting: true }
+  const terminating = { ...pod, name: 'retiring-api', status: 'Failed', terminating: true }
+  await page.route('**/api/v1/pods?*', async (route) => {
+    await route.fulfill({ json: { data: [starting, terminating], meta: { ...meta, page: { limit: 100, next: '', complete: true } } } })
+  })
+  await page.route('**/api/v1/pods/payments/api-abc', async (route) => {
+    await route.fulfill({ json: { data: {
+      metadata: { namespace: 'payments', name: pod.name, uid: 'uid-api', resourceVersion: '17', creationTimestamp: '2026-08-17T10:00:00Z', labels: {} },
+      summary: starting,
+      conditions: [], containers: [], initContainers: [], ephemeralContainers: [], relatedEvents: [],
+    }, meta } })
+  })
+
+  await page.goto('/pods')
+  const openStarting = page.getByRole('button', { name: 'Open Pod api-abc in payments' })
+  const startingRow = page.getByRole('row').filter({ has: openStarting })
+  const terminatingRow = page.getByRole('row').filter({ has: page.getByRole('button', { name: 'Open Pod retiring-api in payments' }) })
+  await expect(startingRow.getByText('Starting', { exact: true })).toBeVisible()
+  await expect(terminatingRow.getByText('Terminating', { exact: true })).toBeVisible()
+  await expect(startingRow.getByText('problem', { exact: true })).toHaveCount(0)
+  await expect(terminatingRow.getByText('problem', { exact: true })).toHaveCount(0)
+
+  await openStarting.click()
+  await expect(page.getByRole('tabpanel').getByText('Starting', { exact: true })).toBeVisible()
 })
 
 for (const transport of ['web', 'desktop-bridge'] as const) {

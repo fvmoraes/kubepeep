@@ -82,6 +82,7 @@ func (r *Runtime) Resolve(ctx context.Context, request contexts.SourceRequest) (
 	resolution, err := r.loader.Resolve(ctx, kubernetes.ResolveRequest{
 		ExplicitPath: request.ExplicitPath, ExplicitContext: request.ExplicitContext,
 		Persisted: persisted, FirstReconcile: request.FirstReconcile, ProfileOnly: request.ProfileOnly,
+		DismissedPaths: request.DismissedPaths,
 	})
 	if err != nil {
 		return nil, externalError(err)
@@ -189,6 +190,16 @@ func (r *Runtime) OnGeneration(generation string) {
 	r.mu.Unlock()
 	if len(descriptor.Paths) != 0 {
 		r.cache.Invalidate(descriptor)
+	}
+}
+
+func (r *Runtime) Deactivate(generation string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.binding.Generation == generation {
+		r.binding = namespaces.SelectionBinding{Generation: generation}
+		r.candidate = nil
+		r.lease = nil
 	}
 }
 

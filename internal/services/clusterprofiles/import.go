@@ -32,11 +32,7 @@ func (s *Service) Import(ctx context.Context, request ImportRequest) (DTO, error
 	if err != nil {
 		return DTO{}, fmt.Errorf("import kubeconfig: %w", err)
 	}
-	profiles, err := s.repository.List(ctx)
-	if err != nil {
-		return DTO{}, fmt.Errorf("list imported profiles: %w", err)
-	}
-	profile, _, err := s.repository.Reconcile(ctx, "Kubernetes", []string{path}, len(profiles) == 0)
+	profile, _, err := s.repository.reconcile(ctx, "Kubernetes", []string{path}, false, true)
 	if err != nil {
 		return DTO{}, fmt.Errorf("register imported profile: %w", err)
 	}

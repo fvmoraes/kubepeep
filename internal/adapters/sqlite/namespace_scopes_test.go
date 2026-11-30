@@ -23,12 +23,15 @@ func TestNamespaceScopeRepositoryCreatesReadsAndListsStableAggregates(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = repository.Create(ctx, namespaces.ScopeDraft{
+	alpha, err := repository.Create(ctx, namespaces.ScopeDraft{
 		ClusterProfileID: profileID, Context: "development", Name: "Alpha", Mode: namespaces.ScopeModeSingle,
 		Namespaces: []string{"default"},
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if !finance.IsDefault || alpha.IsDefault {
+		t.Fatalf("default on creation: first = %t, second = %t", finance.IsDefault, alpha.IsDefault)
 	}
 
 	loaded, err := repository.Get(ctx, finance.ID)
@@ -46,6 +49,9 @@ func TestNamespaceScopeRepositoryCreatesReadsAndListsStableAggregates(t *testing
 	}
 	if len(listed) != 2 || listed[0].Name != "Alpha" || listed[1].Name != "Finance" {
 		t.Fatalf("list order = %#v", listed)
+	}
+	if listed[0].IsDefault || !listed[1].IsDefault {
+		t.Fatalf("persisted default = %#v", listed)
 	}
 	if !listed[0].CreatedAt.Equal(listed[0].UpdatedAt) || listed[0].CreatedAt.IsZero() {
 		t.Fatalf("timestamps = %#v", listed[0])

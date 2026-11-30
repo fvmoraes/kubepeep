@@ -615,6 +615,10 @@ func (handler *Resources) detail(w http.ResponseWriter, r *http.Request, call de
 		api.WriteError(w, r, err)
 		return
 	}
+	handler.detailResponse(w, r, call)
+}
+
+func (handler *Resources) detailResponse(w http.ResponseWriter, r *http.Request, call detailCall) {
 	binding, resolution, err := handler.activeSelection()
 	if err != nil {
 		api.WriteError(w, r, err)
@@ -936,6 +940,7 @@ func decodeResourceListQuery(r *http.Request, collection resourcecore.Collection
 		allowed["latestJobRuns"] = true
 	case resourcecore.CollectionEvents:
 		allowed["objectKind"] = true
+		allowed["objectUid"] = true
 		allowed["reason"] = true
 	case resourcecore.CollectionEndpointSlices:
 		allowed["addressType"] = true
@@ -955,6 +960,7 @@ func decodeResourceListQuery(r *http.Request, collection resourcecore.Collection
 		}
 	}
 	options := resourcecore.ListOptions{Continue: first(values, "continue"), Search: first(values, "search"), Namespaces: values["namespace"], Statuses: values["status"], Sort: first(values, "sort"), Order: resourcecore.SortOrder(first(values, "order")), Workload: first(values, "workload"), Node: first(values, "node"), Restarts: resourcecore.RestartFilter(first(values, "restarts")), ObjectKind: first(values, "objectKind"), Reason: first(values, "reason"), AddressType: first(values, "addressType"), LabelSelector: first(values, "labelSelector"), FieldSelector: first(values, "fieldSelector")}
+	options.ObjectUID = first(values, "objectUid")
 	switch r.Header.Get("X-KubePeep-List-Priority") {
 	case "":
 		options.Priority = resourcecore.PriorityVisible

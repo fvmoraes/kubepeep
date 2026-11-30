@@ -59,11 +59,15 @@ func (r *fakeRuntime) Activate(_ context.Context, _ Candidate, binding namespace
 	return r.activation, r.activateErr
 }
 func (r *fakeRuntime) OnGeneration(value string) { r.generations = append(r.generations, value) }
+func (r *fakeRuntime) Deactivate(generation string) {
+	r.activated = namespaces.SelectionBinding{Generation: generation}
+}
 
 type fakeProfiles struct {
 	profiles   []clusterprofiles.Profile
 	setCalls   int
 	reconciled bool
+	removed    []string
 }
 
 func (r *fakeProfiles) List(context.Context) ([]clusterprofiles.Profile, error) {
@@ -87,6 +91,9 @@ func (r *fakeProfiles) Get(_ context.Context, id int64) (clusterprofiles.Profile
 }
 func (r *fakeProfiles) Reconcile(_ context.Context, name string, paths []string, makeDefault bool) (clusterprofiles.Profile, bool, error) {
 	r.reconciled = true
+	if slices.Equal(paths, r.removed) {
+		return clusterprofiles.Profile{}, false, clusterprofiles.ErrRemoved
+	}
 	for _, profile := range r.profiles {
 		if slices.Equal(profile.Paths, paths) {
 			return profile, false, nil
@@ -95,6 +102,46 @@ func (r *fakeProfiles) Reconcile(_ context.Context, name string, paths []string,
 	profile := clusterprofiles.Profile{ID: 1, Name: name, Paths: append([]string(nil), paths...), IsDefault: makeDefault}
 	r.profiles = append(r.profiles, profile)
 	return profile, true, nil
+}
+func (r *fakeProfiles) Remove(_ context.Context, id int64) error {
+	for position, profile := range r.profiles {
+		if profile.ID == id {
+			r.removed = profile.Paths
+			r.profiles = slices.Delete(r.profiles, position, position+1)
+			return nil
+		}
+	}
+	return clusterprofiles.ErrNotFound
+}
+
+func (r *fakeProfiles) DismissedPaths(context.Context) ([]string, error) {
+	return r.removed, nil
+}
+
+func (r *fakeProfiles) RemovalPaths(ctx context.Context, id int64, position *int) ([]string, error) {
+	profile, err := r.Get(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if position == nil {
+		return profile.Paths, nil
+	}
+	if *position < 0 || *position >= len(profile.Paths) {
+		return nil, clusterprofiles.ErrNotFound
+	}
+	return []string{profile.Paths[*position]}, nil
+}
+
+func (r *fakeProfiles) RemoveFile(ctx context.Context, id int64, position int) error {
+	paths, err := r.RemovalPaths(ctx, id, &position)
+	if err != nil {
+		return err
+	}
+	r.removed = append(r.removed, paths...)
+	for index := range r.profiles {
+		r.profiles[index].Paths = slices.DeleteFunc(r.profiles[index].Paths, func(path string) bool { return path == paths[0] })
+	}
+	return nil
 }
 func (r *fakeProfiles) SetContext(_ context.Context, id int64, value *string, makeDefault bool) (clusterprofiles.Profile, error) {
 	r.setCalls++
@@ -155,6 +202,21 @@ func (s *fakeSelection) IfCurrent(binding namespaces.SelectionBinding, fn func()
 	return true
 }
 
+func (s *fakeSelection) RemoveProfile(ctx context.Context, expected string, id int64, remove func(context.Context) error, onClear func(string)) error {
+	if expected != s.binding.Generation {
+		return namespaces.ErrGenerationChanged
+	}
+	if err := remove(ctx); err != nil {
+		return err
+	}
+	if s.binding.ClusterProfileID == id {
+		s.binding = namespaces.SelectionBinding{Generation: "gen_next"}
+		s.resolution = namespaces.ScopeResolution{}
+		onClear(s.binding.Generation)
+	}
+	return nil
+}
+
 type fakeSnapshots struct {
 	states    map[api.Component]api.ComponentState
 	selection *api.SelectionSummary
@@ -168,6 +230,69 @@ func (s *fakeSnapshots) SetState(component api.Component, state api.ComponentSta
 	return nil
 }
 func (s *fakeSnapshots) SetSelection(value *api.SelectionSummary) { s.selection = value }
+
+func TestRemoveProfileClearsActiveSelection(t *testing.T) {
+	ctx := context.Background()
+	binding := namespaces.SelectionBinding{ClusterProfileID: 4, Context: "staging", Generation: "gen_before"}
+	repository := &fakeProfiles{profiles: []clusterprofiles.Profile{{ID: 4, Paths: []string{"/config"}}}}
+	runtime := &fakeRuntime{activated: binding}
+	state := &fakeSelection{binding: binding}
+	snapshots := &fakeSnapshots{selection: &api.SelectionSummary{ClusterProfileID: 4, Context: "staging"}}
+	service, err := NewService(repository, runtime, state, snapshots)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := service.RemoveProfile(ctx, 4, "gen_stale"); !errors.Is(err, ErrGenerationChange) {
+		t.Fatalf("stale removal error = %v", err)
+	}
+	if err := service.RemoveProfile(ctx, 4, "gen_before"); err != nil {
+		t.Fatal(err)
+	}
+	if snapshots.selection != nil || runtime.activated.ClusterProfileID != 0 || state.binding.ClusterProfileID != 0 || state.binding.Generation == binding.Generation {
+		t.Fatalf("selection not cleared: snapshot=%v runtime=%v state=%v", snapshots.selection, runtime.activated, state.binding)
+	}
+}
+
+func TestRemoveFileClearsAnotherActiveProfileUsingTheSamePath(t *testing.T) {
+	ctx := t.Context()
+	binding := namespaces.SelectionBinding{ClusterProfileID: 4, Context: "staging", Generation: "gen_before"}
+	repository := &fakeProfiles{profiles: []clusterprofiles.Profile{
+		{ID: 4, Paths: []string{"/only-staging", "/shared"}},
+		{ID: 5, Paths: []string{"/shared", "/remaining"}},
+	}}
+	state := &fakeSelection{binding: binding}
+	runtime := &fakeRuntime{activated: binding}
+	snapshots := &fakeSnapshots{selection: &api.SelectionSummary{ClusterProfileID: 4, Context: "staging"}}
+	service, err := NewService(repository, runtime, state, snapshots)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := service.RemoveProfileFile(ctx, 5, 0, binding.Generation); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(repository.removed, []string{"/shared"}) || state.binding.ClusterProfileID != 0 || runtime.activated.ClusterProfileID != 0 || snapshots.selection != nil {
+		t.Fatalf("shared file removal left its selection active: paths=%v binding=%v runtime=%v snapshot=%v", repository.removed, state.binding, runtime.activated, snapshots.selection)
+	}
+}
+
+func TestBootstrapSkipsRemovedSource(t *testing.T) {
+	ctx := context.Background()
+	paths := []string{"/removed-config"}
+	repository := &fakeProfiles{removed: paths}
+	runtime := &fakeRuntime{candidates: []Candidate{&fakeCandidate{paths: paths}}}
+	state := &fakeSelection{}
+	snapshots := &fakeSnapshots{}
+	service, err := NewService(repository, runtime, state, snapshots)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := service.Bootstrap(ctx, BootstrapRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	if len(runtime.requests) != 1 || state.initializeCalls != 0 || snapshots.states[api.ComponentKubeconfig].Code != api.CodeKubeconfigNotFound {
+		t.Fatalf("removed source remained active: requests=%d initialized=%d states=%v", len(runtime.requests), state.initializeCalls, snapshots.states)
+	}
+}
 
 func TestListUsesOnlyRequestedProfileAndMarksPersistedSelection(t *testing.T) {
 	selected := "dev"

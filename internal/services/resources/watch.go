@@ -59,6 +59,10 @@ var topicGVRs = map[Topic][]schema.GroupVersionResource{
 	TopicPVCs: {{Group: "", Version: "v1", Resource: "persistentvolumeclaims"}},
 }
 
+// HistoryEventsV1 is a private collector alternative when the selected
+// identity cannot watch core/v1 Events. It is not another public SSE topic.
+var HistoryEventsV1 = schema.GroupVersionResource{Group: "events.k8s.io", Version: "v1", Resource: "events"}
+
 func ValidateTopics(values []Topic) ([]Topic, error) {
 	if len(values) < 1 || len(values) > len(topicOrder) {
 		return nil, validationError("topic cardinality must be between 1 and 8")
@@ -246,7 +250,7 @@ func (manager *WatchManager) Subscribe(ctx context.Context, key WatchKey) (*Subs
 	if key.Generation == "" || key.Context == "" || key.Scope == "" {
 		return nil, validationError("watch binding is incomplete")
 	}
-	if !slices.Contains(topicGVRs[key.Topic], key.GVR) {
+	if !slices.Contains(topicGVRs[key.Topic], key.GVR) && (key.Topic != TopicEvents || key.GVR != HistoryEventsV1) {
 		return nil, validationError("watch topic and resource do not match")
 	}
 	subscription := newSubscription(ctx)

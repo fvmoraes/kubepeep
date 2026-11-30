@@ -9,6 +9,7 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
+	eventsv1 "k8s.io/api/events/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	meta "k8s.io/apimachinery/pkg/api/meta"
@@ -127,6 +128,12 @@ func (port *resourceWatchPort) list(ctx context.Context, key resources.WatchKey,
 // return type. Keep the actual list implementations concrete and small.
 func (port *resourceWatchPort) listWithClients(ctx context.Context, binding namespaces.SelectionBinding, clients resourceClientSet, key resources.WatchKey, emit func([]resources.TopicObject) bool) (resources.WatchSnapshot, error) {
 	snapshot := resources.WatchSnapshot{Items: []resources.TopicObject{}}
+	var historyUIDs []string
+	var snapshotStarted time.Time
+	historyKind := historyWatchKind(key)
+	if port.backend.historyQueue != nil && historyKind != "" {
+		snapshotStarted = port.backend.now().UTC()
+	}
 	var cronJobs []batchv1.Job
 	cronHistoryComplete := false
 	if key.GVR.Resource == "cronjobs" {
@@ -190,13 +197,24 @@ func (port *resourceWatchPort) listWithClients(ctx context.Context, binding name
 			if err != nil {
 				if continueToken != "" && !restarted && (apierrors.IsResourceExpired(err) || apierrors.IsGone(err)) {
 					snapshot = resources.WatchSnapshot{Items: []resources.TopicObject{}}
+					historyUIDs = nil
+					if !snapshotStarted.IsZero() {
+						snapshotStarted = port.backend.now().UTC()
+					}
 					continueToken, restarted = "", true
 					continue
 				}
 				return resources.WatchSnapshot{}, mapResourceError(err)
 			}
 			for index := range list.Items {
-				item, convertErr := port.convertWithCronHistory(key, &list.Items[index], cronJobs, cronHistoryComplete)
+				if !snapshotStarted.IsZero() {
+					if uid := list.Items[index].GetUID(); uid != "" {
+						historyUIDs = append(historyUIDs, string(uid))
+					} else {
+						snapshotStarted = time.Time{}
+					}
+				}
+				item, convertErr := port.convertWithCronHistory(ctx, binding, key, &list.Items[index], cronJobs, cronHistoryComplete)
 				if convertErr != nil {
 					return resources.WatchSnapshot{}, convertErr
 				}
@@ -211,9 +229,25 @@ func (port *resourceWatchPort) listWithClients(ctx context.Context, binding name
 			return resources.WatchSnapshot{}, context.Canceled
 		}
 		if continueToken == "" {
+			if !snapshotStarted.IsZero() && snapshot.ResourceVersion != "" {
+				port.backend.queuePodHistorySnapshot(ctx, binding, historyKind, key.Namespace, historyUIDs, snapshotStarted)
+			}
 			return snapshot, nil
 		}
 	}
+}
+
+func historyWatchKind(key resources.WatchKey) string {
+	if key.Selector != "" {
+		return ""
+	}
+	if key.Topic == resources.TopicPods && key.GVR.Group == "" && key.GVR.Resource == "pods" {
+		return "Pod"
+	}
+	if key.Topic == resources.TopicWorkloads && key.GVR == historyDeploymentGVR {
+		return "Deployment"
+	}
+	return ""
 }
 
 func (port *resourceWatchPort) Watch(ctx context.Context, key resources.WatchKey, resourceVersion string, timeoutSeconds int64, bookmarks bool) (resources.WatchStream, error) {
@@ -229,6 +263,10 @@ func (port *resourceWatchPort) WatchInitial(ctx context.Context, key resources.W
 }
 
 func (port *resourceWatchPort) watchWithOptions(ctx context.Context, key resources.WatchKey, options metav1.ListOptions) (resources.WatchStream, error) {
+	var snapshotStarted time.Time
+	if options.SendInitialEvents != nil && *options.SendInitialEvents && port.backend.historyQueue != nil && historyWatchKind(key) != "" {
+		snapshotStarted = port.backend.now().UTC()
+	}
 	binding, err := port.binding(key.Generation)
 	if err != nil {
 		return nil, err
@@ -286,18 +324,19 @@ func (port *resourceWatchPort) watchWithOptions(ctx context.Context, key resourc
 			return nil, mapResourceError(err)
 		}
 	}
-	result := &resourceWatchStream{ctx: streamContext.Context(), source: source, cancel: streamContext.Close, results: make(chan resources.WatchChange, 64), initial: options.SendInitialEvents != nil}
+	result := &resourceWatchStream{ctx: streamContext.Context(), source: source, cancel: streamContext.Close, results: make(chan resources.WatchChange, 64), initial: options.SendInitialEvents != nil, snapshotStarted: snapshotStarted}
 	go result.run(key, port)
 	return result, nil
 }
 
 type resourceWatchStream struct {
-	ctx     context.Context
-	source  kwatch.Interface
-	cancel  func()
-	results chan resources.WatchChange
-	once    sync.Once
-	initial bool
+	ctx             context.Context
+	source          kwatch.Interface
+	cancel          func()
+	results         chan resources.WatchChange
+	once            sync.Once
+	initial         bool
+	snapshotStarted time.Time
 }
 
 func (stream *resourceWatchStream) ResultChan() <-chan resources.WatchChange { return stream.results }
@@ -317,6 +356,7 @@ func (stream *resourceWatchStream) send(change resources.WatchChange) bool {
 func (stream *resourceWatchStream) run(key resources.WatchKey, port *resourceWatchPort) {
 	defer close(stream.results)
 	defer stream.Stop()
+	var initialUIDs []string
 	for {
 		var event kwatch.Event
 		select {
@@ -340,6 +380,13 @@ func (stream *resourceWatchStream) run(key resources.WatchKey, port *resourceWat
 			if stream.initial && accessor.GetAnnotations()["k8s.io/initial-events-end"] == "true" {
 				change.InitialEventsEnd = true
 				stream.initial = false
+				if change.ResourceVersion != "" && !stream.snapshotStarted.IsZero() {
+					binding, err := port.binding(key.Generation)
+					if err == nil {
+						port.backend.queuePodHistorySnapshot(stream.ctx, binding, historyWatchKind(key), key.Namespace, initialUIDs, stream.snapshotStarted)
+					}
+				}
+				initialUIDs = nil
 			}
 			if change.ResourceVersion != "" && !stream.send(change) {
 				return
@@ -364,8 +411,36 @@ func (stream *resourceWatchStream) run(key resources.WatchKey, port *resourceWat
 			return
 		}
 		change.ResourceVersion = accessor.GetResourceVersion()
+		if stream.initial && !stream.snapshotStarted.IsZero() {
+			if uid := accessor.GetUID(); event.Type == kwatch.Added && uid != "" && len(initialUIDs) < resources.MaximumSnapshotItems {
+				initialUIDs = append(initialUIDs, string(uid))
+			} else {
+				// Incomplete initial streams are not authoritative absence evidence.
+				stream.snapshotStarted, initialUIDs = time.Time{}, nil
+			}
+		}
 		if event.Type == kwatch.Deleted {
 			change.Deleted = &resources.ResourceRef{APIGroup: key.GVR.Group, Kind: kindForGVR(key.GVR), Namespace: accessor.GetNamespace(), Name: accessor.GetName(), UID: string(accessor.GetUID())}
+			if port.backend != nil && port.backend.historyQueue != nil && historyWatchKind(key) == "Pod" {
+				if object, ok := event.Object.(*unstructured.Unstructured); ok {
+					var pod corev1.Pod
+					if err := kruntime.DefaultUnstructuredConverter.FromUnstructured(object.Object, &pod); err == nil {
+						binding, _ := port.binding(key.Generation)
+						now := port.backend.now().UTC()
+						entries := append(podStatusEntries(&pod, now), resources.PodHistoryEntry{ID: "status/PodDeleted", Sources: resources.PodHistoryRestart, Reason: "PodDeleted", OccurredAt: now, ObservedAt: now})
+						subject := podHistorySubject(&pod)
+						subject.Lifecycle = resources.PodHistoryDeleted
+						port.backend.queuePodHistory(stream.ctx, binding, subject, entries, now)
+					}
+				}
+			}
+			if port.backend != nil && port.backend.historyQueue != nil && historyWatchKind(key) == "Deployment" {
+				binding, _ := port.binding(key.Generation)
+				now := port.backend.now().UTC()
+				subject := resources.PodHistorySubject{Kind: "Deployment", Namespace: accessor.GetNamespace(), Name: accessor.GetName(),
+					UID: string(accessor.GetUID()), Lifecycle: resources.PodHistoryDeleted}
+				port.backend.queuePodHistory(stream.ctx, binding, subject, nil, now)
+			}
 		} else {
 			object, convertErr := port.convertRuntime(stream.ctx, key, event.Object)
 			if convertErr != nil {
@@ -404,12 +479,16 @@ func (port *resourceWatchPort) convertRuntime(ctx context.Context, key resources
 		}
 		defer cancel()
 		jobs, complete := port.backend.cronJobHistory(requestContext, binding, clients.kubernetes, key.Namespace)
-		return port.convertWithCronHistory(key, unstructuredObject, jobs, complete)
+		return port.convertWithCronHistory(ctx, binding, key, unstructuredObject, jobs, complete)
 	}
-	return port.convertWithCronHistory(key, unstructuredObject, nil, false)
+	var binding namespaces.SelectionBinding
+	if port.backend.historyQueue != nil {
+		binding, _ = port.binding(key.Generation)
+	}
+	return port.convertWithCronHistory(ctx, binding, key, unstructuredObject, nil, false)
 }
 
-func (port *resourceWatchPort) convertWithCronHistory(key resources.WatchKey, object *unstructured.Unstructured, cronJobs []batchv1.Job, cronHistoryComplete bool) (resources.TopicObject, error) {
+func (port *resourceWatchPort) convertWithCronHistory(ctx context.Context, binding namespaces.SelectionBinding, key resources.WatchKey, object *unstructured.Unstructured, cronJobs []batchv1.Job, cronHistoryComplete bool) (resources.TopicObject, error) {
 	now := port.backend.now().UTC()
 	switch key.GVR.Resource {
 	case "pods":
@@ -417,17 +496,45 @@ func (port *resourceWatchPort) convertWithCronHistory(key resources.WatchKey, ob
 		if err := kruntime.DefaultUnstructuredConverter.FromUnstructured(object.Object, &value); err != nil {
 			return nil, mapResourceError(err)
 		}
+		if port.backend.historyQueue != nil {
+			port.backend.queuePodHistory(ctx, binding, podHistorySubject(&value), podStatusEntries(&value, now), now)
+		}
 		return resources.ConvertPod(&value, now), nil
 	case "events":
+		if key.GVR.Group == resources.HistoryEventsV1.Group {
+			var value eventsv1.Event
+			if err := kruntime.DefaultUnstructuredConverter.FromUnstructured(object.Object, &value); err != nil {
+				return nil, mapResourceError(err)
+			}
+			subject, entry := port.backend.v1PodHistoryEvent(&value, now)
+			port.backend.queuePodHistory(ctx, binding, subject, []resources.PodHistoryEntry{entry}, now)
+			// The shared watch manager expects its Event DTO even for the
+			// private alternate-version history subscriber.
+			return resources.ConvertEvent(&corev1.Event{ObjectMeta: value.ObjectMeta, InvolvedObject: value.Regarding,
+				Reason: value.Reason, Message: value.Note, Type: value.Type, Count: int32(entry.Count), EventTime: value.EventTime,
+				LastTimestamp: value.DeprecatedLastTimestamp, ReportingController: value.ReportingController}, port.backend.redactor), nil
+		}
 		var value corev1.Event
 		if err := kruntime.DefaultUnstructuredConverter.FromUnstructured(object.Object, &value); err != nil {
 			return nil, mapResourceError(err)
+		}
+		if port.backend.historyQueue != nil {
+			subject, entry := port.backend.corePodHistoryEvent(&value, now)
+			port.backend.queuePodHistory(ctx, binding, subject, []resources.PodHistoryEntry{entry}, now)
 		}
 		return resources.ConvertEvent(&value, port.backend.redactor), nil
 	case "deployments":
 		var value appsv1.Deployment
 		if err := kruntime.DefaultUnstructuredConverter.FromUnstructured(object.Object, &value); err != nil {
 			return nil, mapResourceError(err)
+		}
+		if port.backend.historyQueue != nil && key.GVR == historyDeploymentGVR {
+			subject := resources.PodHistorySubject{Kind: "Deployment", Namespace: value.Namespace, Name: value.Name,
+				UID: string(value.UID), Lifecycle: resources.PodHistoryLive}
+			if value.DeletionTimestamp != nil {
+				subject.Lifecycle = resources.PodHistoryTerminating
+			}
+			port.backend.queuePodHistory(ctx, binding, subject, nil, now)
 		}
 		return resources.ConvertDeployment(&value, now), nil
 	case "statefulsets":

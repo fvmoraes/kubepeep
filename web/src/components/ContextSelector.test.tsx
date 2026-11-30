@@ -19,6 +19,74 @@ afterEach(() => {
 })
 
 describe('context selector cancellation and states', () => {
+  it('asks before removing a listed kubeconfig and refreshes the picker', async () => {
+    HTMLDialogElement.prototype.showModal ??= function () { this.open = true }
+    HTMLDialogElement.prototype.close ??= function () { this.open = false }
+    let removed = false
+    const fetch = vi.fn((input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input)
+      if (url === '/api/v1/cluster/profiles') return Promise.resolve(json([
+        ...(!removed ? [{ id: 1, name: 'Development', isDefault: true, kubeconfigFiles: [{ position: 0, displayPath: '~/.kube/development' }] }] : []),
+        { id: 2, name: 'Staging', isDefault: removed, kubeconfigFiles: [{ position: 0, displayPath: '~/.kube/staging' }] },
+      ]))
+      if (url === '/api/v1/session') return Promise.resolve(json({ csrfToken: 'nonce', generation: 'gen_1' }))
+      if (url === '/api/v1/cluster/profiles/1' && init?.method === 'DELETE') {
+        expect(init.headers).toMatchObject({ 'X-KubePeep-CSRF': 'nonce' })
+        expect(JSON.parse(String(init.body))).toEqual({ confirmed: true, expectedGeneration: 'gen_1', position: 0 })
+        removed = true
+        return Promise.resolve(new Response(null, { status: 204 }))
+      }
+      return Promise.resolve(json([]))
+    })
+    vi.stubGlobal('fetch', fetch)
+    renderSelector()
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Manage kubeconfigs' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Remove ~/.kube/development' }))
+    expect(screen.getByRole('dialog', { name: 'Remove kubeconfig?' })).toHaveTextContent('The file stays on disk')
+    expect(removed).toBe(false)
+    fireEvent.click(screen.getByRole('button', { name: 'Remove kubeconfig' }))
+
+    expect(await screen.findByRole('dialog', { name: 'Manage kubeconfigs' })).toBeInTheDocument()
+    expect(screen.queryByRole('option', { name: '~/.kube/development' })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Remove ~/.kube/staging' })).toBeInTheDocument()
+  })
+
+  it('removes only the chosen file from a combined kubeconfig source', async () => {
+    HTMLDialogElement.prototype.showModal ??= function () { this.open = true }
+    HTMLDialogElement.prototype.close ??= function () { this.open = false }
+    let removed = false
+    const fetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input)
+      if (url === '/api/v1/cluster/profiles') return json([{
+        id: 7, name: 'Merged', isDefault: true, kubeconfigFiles: [
+          ...(!removed ? [{ position: 0, displayPath: '~/.kube/old' }] : []),
+          { position: 1, displayPath: '~/.kube/remaining' },
+        ],
+      }])
+      if (url === '/api/v1/session') return json({ csrfToken: 'nonce', generation: 'gen_1' })
+      if (url === '/api/v1/cluster/profiles/7' && init?.method === 'DELETE') {
+        expect(JSON.parse(String(init.body))).toEqual({ confirmed: true, expectedGeneration: 'gen_1', position: 0 })
+        removed = true
+        return new Response(null, { status: 204 })
+      }
+      return json([])
+    })
+    vi.stubGlobal('fetch', fetch)
+    renderSelector()
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Manage kubeconfigs' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Remove ~/.kube/old' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Remove kubeconfig' }))
+
+    expect(await screen.findByRole('dialog', { name: 'Manage kubeconfigs' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Remove ~/.kube/old' })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Remove ~/.kube/remaining' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }))
+    expect(screen.getByRole('combobox', { name: 'Kubeconfig source' })).toHaveValue('7')
+    expect(screen.getByRole('option', { name: '~/.kube/remaining' })).toBeInTheDocument()
+  })
+
   it('shows loading and a distinct offline state', async () => {
     vi.stubGlobal('fetch', vi.fn(() => new Promise<Response>(() => undefined)))
     const view = renderSelector()

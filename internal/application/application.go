@@ -194,6 +194,7 @@ func Compose(ctx context.Context, options Options) (*Platform, error) {
 		AdaptiveConcurrency: protocol.AdaptiveConcurrency,
 		IntelligentPrefetch: protocol.IntelligentPrefetch,
 		CursorMemory:        cursorStore,
+		PodHistory:          sqlite.NewPodHistoryRepository(store),
 	})
 	if err != nil {
 		return nil, err
@@ -254,6 +255,7 @@ func Compose(ctx context.Context, options Options) (*Platform, error) {
 	if err != nil {
 		return nil, err
 	}
+	resourceBackend.StartPodHistory(ctx, selectionState.Snapshot)
 	profileService, err := clusterprofiles.NewService(profileRepository, home, selectionState)
 	if err != nil {
 		return nil, err
@@ -280,6 +282,7 @@ func Compose(ctx context.Context, options Options) (*Platform, error) {
 	if err != nil {
 		return nil, err
 	}
+	profileService.Remover = contexts
 	var explicitPath, explicitContext *string
 	if options.KubeconfigSet {
 		explicitPath = &options.Kubeconfig
@@ -372,7 +375,6 @@ func Compose(ctx context.Context, options Options) (*Platform, error) {
 		Sessions:   sessions,
 		Generation: generation,
 		Cleanups: []localruntime.NamedCleanup{
-			{Name: "Kubernetes resource watches", Func: func(context.Context) error { resourceBackend.Close(); return nil }},
 			{Name: "Kubernetes actions", Func: func(context.Context) error {
 				execSessions.Shutdown()
 				portForwards.Shutdown()
@@ -384,6 +386,8 @@ func Compose(ctx context.Context, options Options) (*Platform, error) {
 			{Name: "trace exporter", Func: tracing.Shutdown},
 			{Name: "local log", Func: func(context.Context) error { return logSink.Close() }},
 			{Name: "SQLite", Func: func(context.Context) error { return store.Close() }},
+			// Resource watches drain queued history before LIFO cleanup closes SQLite.
+			{Name: "Kubernetes resource watches", Func: func(context.Context) error { resourceBackend.Close(); return nil }},
 			{Name: "background selection bootstrap", Func: func(shutdown context.Context) error {
 				if bootstrapCancel == nil {
 					return nil

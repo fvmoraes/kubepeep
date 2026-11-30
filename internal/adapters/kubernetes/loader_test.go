@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -88,6 +89,43 @@ func TestLoaderAppliesSourcePrecedenceWithoutSilentFallback(t *testing.T) {
 	resolution, err = loader.Resolve(context.Background(), ResolveRequest{FirstReconcile: true})
 	if err != nil || resolution.Descriptor().Source != SourceRecommended {
 		t.Fatalf("resolve recommended: source=%q err=%v", resolution.Descriptor().Source, err)
+	}
+}
+
+func TestLoaderExcludesDismissedPathsBeforeReadingAmbientFiles(t *testing.T) {
+	directory := t.TempDir()
+	dismissed := filepath.Join(directory, "dismissed.yaml")
+	remaining := filepath.Join(directory, "remaining.yaml")
+	persisted := filepath.Join(directory, "persisted.yaml")
+	if err := os.WriteFile(dismissed, []byte("invalid: ["), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeTestKubeconfig(t, remaining, testKubeconfig("https://remaining.invalid", "current"))
+	writeTestKubeconfig(t, persisted, testKubeconfig("https://persisted.invalid", "current"))
+	for _, test := range []struct {
+		label  string
+		paths  []string
+		want   string
+		source Source
+	}{
+		{"mixed", []string{dismissed, remaining}, remaining, SourceEnvironment},
+		{"reordered", []string{remaining, dismissed}, remaining, SourceEnvironment},
+		{"all dismissed", []string{dismissed}, persisted, SourceProfile},
+	} {
+		t.Run(test.label, func(t *testing.T) {
+			loader := NewLoader(LoaderOptions{LookupEnv: func(string) (string, bool) {
+				return strings.Join(test.paths, string(os.PathListSeparator)), true
+			}})
+			value, err := loader.Resolve(t.Context(), ResolveRequest{
+				DismissedPaths: []string{dismissed}, Persisted: &ProfileReference{Paths: []string{persisted}}, FirstReconcile: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if descriptor := value.Descriptor(); descriptor.Source != test.source || !slices.Equal(descriptor.Paths, []string{test.want}) {
+				t.Fatalf("unexpected source after dismissal: %+v", descriptor)
+			}
+		})
 	}
 }
 

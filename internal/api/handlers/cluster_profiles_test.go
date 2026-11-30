@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/fvmoraes/kubepeep/internal/services/clusterprofiles"
+	"github.com/fvmoraes/kubepeep/internal/services/contexts"
 )
 
 type fakeClusterProfiles struct {
@@ -118,5 +119,76 @@ func TestKubeconfigImportRequestBoundary(t *testing.T) {
 	}
 	if methods, exists := allowedMethods("/api/v1/cluster/profiles/import"); !exists || methods != "POST" {
 		t.Fatalf("import methods = %q, %v", methods, exists)
+	}
+}
+
+type fakeProfileRemover struct {
+	fakeClusterProfiles
+	removeErr  error
+	removedID  int64
+	generation string
+	position   *int
+}
+
+func (f *fakeProfileRemover) RemoveFile(_ context.Context, id int64, position int, generation string) error {
+	f.removedID = id
+	f.generation = generation
+	f.position = &position
+	return f.removeErr
+}
+
+func TestKubeconfigRemoveOneFileRequiresARegisteredPosition(t *testing.T) {
+	for _, body := range []string{
+		`{"confirmed":true,"expectedGeneration":"gen_1","position":1}`,
+		`{"confirmed":true,"expectedGeneration":"gen_1","position":-1}`,
+		`{"confirmed":true,"expectedGeneration":"gen_1","position":"/local/file"}`,
+	} {
+		service := &fakeProfileRemover{}
+		request := httptest.NewRequest(http.MethodDelete, "/api/v1/cluster/profiles/7", strings.NewReader(body))
+		request.SetPathValue("id", "7")
+		response := httptest.NewRecorder()
+		NewClusterProfiles(service).Remove(response, request)
+		if strings.Contains(body, `"position":1`) {
+			if response.Code != http.StatusNoContent || service.position == nil || *service.position != 1 || service.removedID != 7 {
+				t.Fatalf("the exact file position was not removed: status=%d, service=%+v", response.Code, service)
+			}
+		} else if response.Code != http.StatusBadRequest || service.removedID != 0 {
+			t.Fatalf("invalid file selector reached removal: body=%s, status=%d, service=%+v", body, response.Code, service)
+		}
+	}
+}
+
+func (f *fakeProfileRemover) Remove(_ context.Context, id int64, generation string) error {
+	f.removedID = id
+	f.generation = generation
+	return f.removeErr
+}
+
+func TestKubeconfigRemoveRequiresConfirmationAndGeneration(t *testing.T) {
+	for _, test := range []struct {
+		id, body string
+		err      error
+		status   int
+		called   bool
+	}{
+		{"7", `{"confirmed":true,"expectedGeneration":"gen_1"}`, nil, http.StatusNoContent, true},
+		{"7", `{"confirmed":true,"expectedGeneration":"gen_1"}`, contexts.ErrGenerationChange, http.StatusConflict, true},
+		{"7", `{"confirmed":true,"expectedGeneration":"gen_1"}`, clusterprofiles.ErrNotFound, http.StatusNotFound, true},
+		{"7", `{"expectedGeneration":"gen_1"}`, nil, http.StatusBadRequest, false},
+		{"7", `{"confirmed":true}`, nil, http.StatusBadRequest, false},
+		{"7", `{"confirmed":true,"expectedGeneration":"gen_1","path":"/some/file"}`, nil, http.StatusBadRequest, false},
+		{"0", `{"confirmed":true,"expectedGeneration":"gen_1"}`, nil, http.StatusBadRequest, false},
+	} {
+		service := &fakeProfileRemover{removeErr: test.err}
+		request := httptest.NewRequest(http.MethodDelete, "/api/v1/cluster/profiles/"+test.id, strings.NewReader(test.body))
+		request.SetPathValue("id", test.id)
+		recorder := httptest.NewRecorder()
+		NewClusterProfiles(service).Remove(recorder, request)
+		if recorder.Code != test.status || (service.removedID != 0) != test.called || test.called && (service.removedID != 7 || service.generation != "gen_1") {
+			t.Fatalf("body=%s status=%d id=%d generation=%q", test.body, recorder.Code, service.removedID, service.generation)
+		}
+	}
+	if methods, exists := allowedMethods("/api/v1/cluster/profiles/7"); !exists || methods != "DELETE" {
+		t.Fatalf("removal methods = %q, %v", methods, exists)
 	}
 }

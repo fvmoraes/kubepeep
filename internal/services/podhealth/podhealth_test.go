@@ -2,6 +2,7 @@ package podhealth
 
 import (
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -29,51 +30,54 @@ func TestControllingOwnerPicksControllerAndCopies(t *testing.T) {
 	}
 }
 
-func statuses(waiting, terminated *int32) []corev1.ContainerStatus {
-	status := corev1.ContainerStatus{}
-	if waiting != nil {
-		status.State.Waiting = &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}
+func TestAssessUsesBoundedLifecycleAndSustainedEvidence(t *testing.T) {
+	t.Parallel()
+	now := time.Unix(10000, 0)
+	ready := corev1.ContainerStatus{Name: "app", Ready: true, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}
+	waiting := func(reason string) corev1.ContainerStatus {
+		return corev1.ContainerStatus{Name: "app", State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: reason}}}
 	}
-	if terminated != nil {
-		status.State.Terminated = &corev1.ContainerStateTerminated{ExitCode: *terminated}
-	}
-	return []corev1.ContainerStatus{status}
-}
-
-func TestProblematicMatchesListBadgeSemantics(t *testing.T) {
 	tests := []struct {
 		name        string
-		phase       string
-		ready       int64
-		desired     int64
-		restarts    int64
-		statuses    [][]corev1.ContainerStatus
-		problematic bool
+		phase       corev1.PodPhase
+		age         time.Duration
+		container   corev1.ContainerStatus
+		deleting    bool
+		condition   *corev1.PodCondition
+		starting    bool
+		problem     string
+		ignoreEvent bool
 	}{
-		{name: "running healthy", phase: "Running", ready: 1, desired: 1, restarts: 0, problematic: false},
-		{name: "pending", phase: "Pending", ready: 0, desired: 1, problematic: true},
-		{name: "failed", phase: "Failed", problematic: true},
-		// Callers pass an already-normalized phase (resources normalizePodPhase
-		// maps anything nonstandard to "Unknown"); a raw unknown phase is not
-		// this function's job to classify.
-		{name: "raw nonstandard phase passes through", phase: "SomethingElse", problematic: false},
-		{name: "explicit unknown phase", phase: "Unknown", problematic: true},
-		{name: "ready mismatch", phase: "Running", ready: 0, desired: 2, problematic: true},
-		{name: "restarts threshold", phase: "Running", ready: 1, desired: 1, restarts: 3, problematic: true},
-		{name: "restarts below threshold", phase: "Running", ready: 1, desired: 1, restarts: 2, problematic: false},
-		{name: "waiting container", phase: "Running", ready: 1, desired: 1, statuses: [][]corev1.ContainerStatus{statuses(int32Ptr(1), nil)}, problematic: true},
-		{name: "failed termination", phase: "Running", ready: 1, desired: 1, statuses: [][]corev1.ContainerStatus{statuses(nil, int32Ptr(1))}, problematic: true},
-		{name: "clean termination", phase: "Running", ready: 1, desired: 1, statuses: [][]corev1.ContainerStatus{statuses(nil, int32Ptr(0))}, problematic: false},
-		{name: "init container waiting", phase: "Running", ready: 1, desired: 1, statuses: [][]corev1.ContainerStatus{statuses(int32Ptr(1), nil)}, problematic: true},
+		{name: "recent healthy", phase: corev1.PodRunning, age: time.Minute, container: ready, ignoreEvent: true},
+		{name: "established healthy", phase: corev1.PodRunning, age: time.Hour, container: ready},
+		{name: "creating", phase: corev1.PodPending, age: time.Minute, container: waiting("ContainerCreating"), starting: true, ignoreEvent: true},
+		{name: "initial image pull error", phase: corev1.PodPending, age: time.Minute, container: waiting("ErrImagePull"), starting: true, ignoreEvent: true},
+		{name: "image pull backoff", phase: corev1.PodPending, age: time.Minute, container: waiting("ImagePullBackOff"), problem: "ImagePullBackOff"},
+		{name: "stalled pending", phase: corev1.PodPending, age: pendingGrace, container: waiting("ContainerCreating"), problem: "Pending"},
+		{name: "crash loop", phase: corev1.PodRunning, age: time.Second, container: waiting("CrashLoopBackOff"), problem: "CrashLoopBackOff"},
+		{name: "terminated Pod", phase: corev1.PodFailed, age: time.Second, problem: "Failed"},
+		{name: "deleting takes precedence", phase: corev1.PodFailed, age: time.Minute, container: waiting("CrashLoopBackOff"), deleting: true, ignoreEvent: true},
+		{name: "warming readiness", phase: corev1.PodRunning, age: time.Minute, starting: true, ignoreEvent: true},
+		{name: "sustained unready", phase: corev1.PodRunning, age: startingGrace, problem: "NotReady"},
+		{name: "brief readiness transition", phase: corev1.PodRunning, age: time.Hour, container: ready, condition: &corev1.PodCondition{Type: corev1.PodReady, Status: corev1.ConditionFalse, LastTransitionTime: metav1.NewTime(now.Add(-5 * time.Second))}, ignoreEvent: true},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			got := Problematic(test.phase, test.ready, test.desired, test.restarts, test.statuses...)
-			if got != test.problematic {
-				t.Fatalf("Problematic = %v, want %v", got, test.problematic)
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{CreationTimestamp: metav1.NewTime(now.Add(-test.age))},
+				Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "app"}}},
+				Status:     corev1.PodStatus{Phase: test.phase, ContainerStatuses: []corev1.ContainerStatus{test.container}},
+			}
+			if test.deleting {
+				pod.DeletionTimestamp = &metav1.Time{Time: now}
+			}
+			if test.condition != nil {
+				pod.Status.Conditions = []corev1.PodCondition{*test.condition}
+			}
+			got := Assess(pod, now)
+			if got.Starting != test.starting || got.Terminating != test.deleting || got.ProblemReason != test.problem || got.SuppressWarningEvents() != test.ignoreEvent {
+				t.Fatalf("unexpected assessment: %+v", got)
 			}
 		})
 	}
 }
-
-func int32Ptr(value int32) *int32 { return &value }

@@ -149,6 +149,9 @@ func (backend *ResourceBackend) listWorkloadPage(ctx context.Context, binding na
 			return result, mapResourceError(listErr)
 		}
 		for index := range list.Items {
+			if page.Origin.Namespace != "" {
+				backend.linkPodHistory(requestContext, binding, &list.Items[index])
+			}
 			result.Items = append(result.Items, resources.ConvertReplicaSet(&list.Items[index], now))
 		}
 		result.Continue, result.ResourceVersion = list.Continue, list.ResourceVersion
@@ -182,7 +185,11 @@ func (backend *ResourceBackend) listPodPage(ctx context.Context, binding namespa
 	}
 	now := backend.now().UTC()
 	for index := range list.Items {
-		result.Items = append(result.Items, resources.ConvertPod(&list.Items[index], now))
+		pod := &list.Items[index]
+		if backend.historyQueue != nil {
+			backend.queuePodHistory(requestContext, binding, podHistorySubject(pod), podStatusEntries(pod, now), now)
+		}
+		result.Items = append(result.Items, resources.ConvertPod(pod, now))
 	}
 	result.Continue, result.ResourceVersion = list.Continue, list.ResourceVersion
 	return result, nil
@@ -199,8 +206,14 @@ func (backend *ResourceBackend) listEventPage(ctx context.Context, binding names
 	if err != nil {
 		return result, mapResourceError(err)
 	}
+	now := backend.now().UTC()
 	for index := range list.Items {
-		result.Items = append(result.Items, resources.ConvertEvent(&list.Items[index], backend.redactor))
+		event := &list.Items[index]
+		if backend.historyQueue != nil {
+			subject, entry := backend.corePodHistoryEvent(event, now)
+			backend.queuePodHistory(requestContext, binding, subject, []resources.PodHistoryEntry{entry}, now)
+		}
+		result.Items = append(result.Items, resources.ConvertEvent(event, backend.redactor))
 	}
 	result.Continue, result.ResourceVersion = list.Continue, list.ResourceVersion
 	return result, nil
@@ -1387,7 +1400,9 @@ func (backend *ResourceBackend) GetWorkload(ctx context.Context, binding namespa
 		now := backend.now().UTC()
 		switch object := value.(type) {
 		case *appsv1.Deployment:
-			return resources.DeploymentDetail(object, related, now), nil
+			detail := resources.DeploymentDetail(object, related, now)
+			detail.PodHistory = backend.readPodHistory(ctx, binding, object.Namespace, string(object.UID), true, now)
+			return detail, nil
 		case *appsv1.StatefulSet:
 			return resources.StatefulSetDetail(object, related, now), nil
 		case *appsv1.DaemonSet:
@@ -1478,8 +1493,15 @@ func (backend *ResourceBackend) GetPod(ctx context.Context, binding namespaces.S
 		if err != nil {
 			return resources.PodDetailDTO{}, mapResourceError(err)
 		}
-		relatedEvents := backend.relatedPodEvents(requestContext, binding, clients.kubernetes, value)
-		return resources.PodDetail(value, relatedEvents, backend.now().UTC()), nil
+		now := backend.now().UTC()
+		subject := backend.resolvePodHistorySubject(requestContext, binding, clients.kubernetes, value)
+		if backend.podHistory != nil {
+			backend.recordPodHistory(requestContext, binding, subject, podStatusEntries(value, now), now)
+		}
+		relatedEvents := backend.relatedPodEvents(requestContext, binding, clients.kubernetes, value, subject, now)
+		detail := resources.PodDetail(value, relatedEvents, now)
+		detail.PodHistory = backend.readPodHistory(requestContext, binding, value.Namespace, string(value.UID), false, now)
+		return detail, nil
 	})
 }
 func (backend *ResourceBackend) PodYAML(ctx context.Context, binding namespaces.SelectionBinding, namespace, name string) ([]byte, error) {

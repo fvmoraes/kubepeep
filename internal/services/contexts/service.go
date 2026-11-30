@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -22,13 +23,14 @@ var (
 )
 
 type Service struct {
-	repository ProfileRepository
-	runtime    Runtime
-	selection  SelectionState
-	snapshots  SnapshotWriter
-	now        func() time.Time
-	pendingMu  sync.Mutex
-	pendingNS  string
+	repository  ProfileRepository
+	runtime     Runtime
+	selection   SelectionState
+	snapshots   SnapshotWriter
+	now         func() time.Time
+	bootstrapMu sync.Mutex
+	pendingMu   sync.Mutex
+	pendingNS   string
 }
 
 func NewService(repository ProfileRepository, runtime Runtime, selection SelectionState, snapshots SnapshotWriter) (*Service, error) {
@@ -67,8 +69,14 @@ func (s *Service) List(ctx context.Context, profileID int64) ([]ContextDTO, erro
 // usable local shell when kubeconfig, context, authentication or cluster state
 // is unavailable. Only local repository/state errors abort startup.
 func (s *Service) Bootstrap(ctx context.Context, request BootstrapRequest) error {
+	s.bootstrapMu.Lock()
+	defer s.bootstrapMu.Unlock()
 	s.rememberEphemeralNamespace(request.EphemeralNS)
 	profiles, err := s.repository.List(ctx)
+	if err != nil {
+		return err
+	}
+	dismissedPaths, err := s.repository.DismissedPaths(ctx)
 	if err != nil {
 		return err
 	}
@@ -90,7 +98,7 @@ func (s *Service) Bootstrap(ctx context.Context, request BootstrapRequest) error
 		copy.Context = ""
 		sourceReference = &copy
 	}
-	first, err := s.runtime.Resolve(ctx, SourceRequest{ExplicitPath: request.ExplicitPath, Persisted: sourceReference})
+	first, err := s.runtime.Resolve(ctx, SourceRequest{ExplicitPath: request.ExplicitPath, Persisted: sourceReference, DismissedPaths: dismissedPaths})
 	if err != nil {
 		return s.publishBootstrapFailure(err)
 	}
@@ -102,13 +110,21 @@ func (s *Service) Bootstrap(ctx context.Context, request BootstrapRequest) error
 		}
 	}
 	profile, _, err := s.repository.Reconcile(ctx, suggestedName, first.Paths(), len(profiles) == 0)
+	usePersisted := errors.Is(err, clusterprofiles.ErrRemoved)
+	if usePersisted && persisted == nil {
+		return s.publishBootstrapFailure(&ExternalError{Code: api.CodeKubeconfigNotFound, Message: "No kubeconfig is selected. Add a source to continue."})
+	}
+	if usePersisted {
+		profile, err = defaultProfile, nil
+	}
 	if err != nil {
 		return err
 	}
 
 	candidate, err := s.runtime.Resolve(ctx, SourceRequest{
 		ExplicitPath: request.ExplicitPath, ExplicitContext: request.ExplicitContext,
-		Persisted: profileReference(profile), FirstReconcile: profile.Context == nil,
+		Persisted: profileReference(profile), FirstReconcile: profile.Context == nil, ProfileOnly: usePersisted,
+		DismissedPaths: dismissedPaths,
 	})
 	if err != nil {
 		return s.publishBootstrapFailure(err)
@@ -146,6 +162,63 @@ func (s *Service) Bootstrap(ctx context.Context, request BootstrapRequest) error
 	}
 	s.publishSelection(binding, resolution, selected.Cluster, ephemeralNamespace, clusterState)
 	return nil
+}
+
+func (s *Service) RemoveProfile(ctx context.Context, id int64, expectedGeneration string) error {
+	return s.removeProfilePaths(ctx, id, nil, expectedGeneration)
+}
+
+func (s *Service) RemoveProfileFile(ctx context.Context, id int64, position int, expectedGeneration string) error {
+	if position < 0 {
+		return ErrValidation
+	}
+	return s.removeProfilePaths(ctx, id, &position, expectedGeneration)
+}
+
+func (s *Service) removeProfilePaths(ctx context.Context, id int64, position *int, expectedGeneration string) error {
+	if id <= 0 || expectedGeneration == "" {
+		return ErrValidation
+	}
+	// A removal cannot finish between startup reconciliation and binding the
+	// chosen source. Subsequent context changes are fenced by the coordinator.
+	s.bootstrapMu.Lock()
+	defer s.bootstrapMu.Unlock()
+	binding, _ := s.selection.Snapshot()
+	if binding.Generation != expectedGeneration {
+		return ErrGenerationChange
+	}
+	paths, err := s.repository.RemovalPaths(ctx, id, position)
+	if err != nil {
+		return err
+	}
+	clearProfileID := id
+	if binding.ClusterProfileID > 0 && binding.ClusterProfileID != id {
+		active, err := s.repository.Get(ctx, binding.ClusterProfileID)
+		if err != nil && !errors.Is(err, clusterprofiles.ErrNotFound) {
+			return err
+		}
+		if errors.Is(err, clusterprofiles.ErrNotFound) || slices.ContainsFunc(paths, func(path string) bool { return slices.Contains(active.Paths, path) }) {
+			clearProfileID = binding.ClusterProfileID
+		}
+	}
+	err = s.selection.RemoveProfile(ctx, expectedGeneration, clearProfileID, func(transactionContext context.Context) error {
+		if position != nil {
+			return s.repository.RemoveFile(transactionContext, id, *position)
+		}
+		return s.repository.Remove(transactionContext, id)
+	}, func(generation string) {
+		s.runtime.Deactivate(generation)
+		initial := api.InitialSnapshot().Components
+		s.snapshots.SetSelection(nil)
+		_ = s.snapshots.SetState(api.ComponentKubeconfig, initial.Kubeconfig)
+		_ = s.snapshots.SetState(api.ComponentContext, initial.Context)
+		_ = s.snapshots.SetState(api.ComponentCluster, initial.Cluster)
+		_ = s.snapshots.SetState(api.ComponentMetrics, initial.Metrics)
+	})
+	if errors.Is(err, namespaces.ErrGenerationChanged) {
+		return ErrGenerationChange
+	}
+	return err
 }
 
 func (s *Service) Select(ctx context.Context, request SelectRequest) (SelectionDTO, error) {

@@ -73,7 +73,7 @@ describe('namespace scope editor', () => {
     if (success) {
       await screen.findByText('Scope “New scope” was saved.')
       expect(screen.getByRole('textbox', { name: 'Namespace input' })).toHaveValue('')
-      expect(screen.getByRole('textbox', { name: 'Scope name' })).toHaveValue('')
+      expect(screen.getByRole('textbox', { name: 'Scope name' })).toHaveValue('default')
       expect(screen.queryByRole('alert')).not.toBeInTheDocument()
     } else {
       await screen.findByRole('alert')
@@ -98,24 +98,44 @@ describe('namespace scope editor', () => {
     expect(screen.getByRole('button', { name: 'Remove invalid namespace Bad_Name' })).toBeInTheDocument()
   })
 
-  it('supports single, list, and all semantics without ever showing a wildcard item', () => {
+  it('offers All before List and supports one or several namespaces in a list', () => {
     renderForm()
+    expect(screen.getAllByRole('radio').map((option) => (option as HTMLInputElement).value)).toEqual(['all', 'list'])
+    expect(screen.getByRole('radio', { name: 'List' })).toBeChecked()
     const input = screen.getByRole('textbox', { name: 'Namespace input' })
-    // A bulk paste auto-switches single → list so save is never stranded.
+    fireEvent.change(input, { target: { value: 'payments' } })
+    expect(screen.getByRole('combobox', { name: 'Default namespace' })).toHaveValue('payments')
     fireEvent.change(input, { target: { value: 'payments billing' } })
-    expect(screen.getByText('Switched to list mode: more than one namespace was entered.')).toBeInTheDocument()
     expect(screen.getByRole('combobox', { name: 'Default namespace' })).toHaveValue('payments')
 
-    // Choosing single explicitly with several names stays blocked, with guidance.
-    fireEvent.click(screen.getByRole('radio', { name: 'single' }))
-    expect(screen.getByRole('alert')).toHaveTextContent('exactly one namespace')
-
-    fireEvent.click(screen.getByRole('radio', { name: 'all' }))
+    fireEvent.click(screen.getByRole('radio', { name: 'All' }))
     expect(screen.queryByRole('textbox', { name: 'Namespace input' })).not.toBeInTheDocument()
-    expect(screen.getByRole('note')).toHaveTextContent('stores no wildcard')
+    expect(screen.getByRole('note')).toHaveTextContent('Namespace listing must be allowed')
     // No wildcard item ever becomes a namespace chip.
     expect(screen.queryByLabelText('Remove namespace *')).not.toBeInTheDocument()
     expect(counter('valid')).toHaveTextContent('0')
+  })
+
+  it('finds an allowed namespace beyond the first server page', async () => {
+    const fetch = vi.fn(async (url: string) => {
+      if (url === '/api/v1/namespaces?limit=500') return Response.json({
+        data: Array.from({ length: 500 }, (_, index) => ({ name: `namespace-${index}`, phase: 'Active', selected: false })),
+        meta: { generation: selection.generation, page: { next: 'next-page' } },
+      })
+      if (url === '/api/v1/namespaces?limit=500&continue=next-page') return Response.json({
+        data: [{ name: 'last-authorized', phase: 'Active', selected: false }],
+        meta: { generation: selection.generation, page: { next: '' } },
+      })
+      return apiJSON([])
+    })
+    vi.stubGlobal('fetch', fetch)
+    renderForm()
+    const filter = await screen.findByRole('textbox', { name: 'Filter cluster namespaces' })
+    expect(screen.getByRole('button', { name: 'Show more namespaces' })).toBeVisible()
+    fireEvent.change(filter, { target: { value: 'last-authorized' } })
+    fireEvent.click(screen.getByRole('button', { name: 'last-authorized' }))
+    expect(screen.getByRole('textbox', { name: 'Namespace input' })).toHaveValue('last-authorized')
+    expect(screen.getByRole('button', { name: 'last-authorized' })).toHaveAttribute('aria-pressed', 'true')
   })
 
   it('removes individual chips and clears the entire input', () => {
@@ -175,34 +195,36 @@ describe('namespace scope editor', () => {
     }))
   })
 
-  it('updates an existing scope with version and generation preconditions', async () => {
+  it('edits a stored single namespace as a list with version and generation preconditions', async () => {
     const fetch = vi.fn((input: string | URL | Request, init?: RequestInit) => {
       void init
       if (String(input) === '/api/v1/namespaces?limit=500') return Promise.resolve(apiJSON([]))
-      return Promise.resolve(apiJSON({ ...activeScope, name: 'Updated', version: 4 }))
+      return Promise.resolve(apiJSON({ ...otherScope, name: 'Updated', mode: 'list', version: 6 }))
     })
     vi.stubGlobal('fetch', fetch)
     const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } })
     render(<QueryClientProvider client={client}>
-      <NamespaceScopeForm selection={{ ...selection, scopeId: 1, scopeName: 'Active', scopeMode: 'list', scopeSource: 'saved', namespaceCount: 2 }} scope={activeScope} csrfToken="csrf_edit" />
+      <NamespaceScopeForm selection={{ ...selection, scopeId: 1, scopeName: 'Active', scopeMode: 'list', scopeSource: 'saved', namespaceCount: 2 }} scope={otherScope} csrfToken="csrf_edit" />
     </QueryClientProvider>)
 
+    expect(screen.getByRole('radio', { name: 'List' })).toBeChecked()
+    expect(screen.getByRole('textbox', { name: 'Namespace input' })).toHaveValue('invoices')
     fireEvent.change(screen.getByRole('textbox', { name: 'Scope name' }), { target: { value: 'Updated' } })
     fireEvent.click(screen.getByRole('button', { name: 'Update scope' }))
 
     expect(await screen.findByText('Scope “Updated” was updated.')).toBeInTheDocument()
-    expect(screen.getByRole('textbox', { name: 'Namespace input' })).toHaveValue('')
-    expect(screen.getByRole('textbox', { name: 'Scope name' })).toHaveValue('')
+    expect(screen.getByRole('textbox', { name: 'Namespace input' })).toHaveValue('invoices')
+    expect(screen.getByRole('textbox', { name: 'Scope name' })).toHaveValue('Updated')
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
-    const putCall = fetch.mock.calls.find(([input, init]) => String(input) === '/api/v1/namespace-scopes/1' && (init as RequestInit | undefined)?.method === 'PUT') as
+    const putCall = fetch.mock.calls.find(([input, init]) => String(input) === '/api/v1/namespace-scopes/2' && (init as RequestInit | undefined)?.method === 'PUT') as
       | [string, RequestInit]
       | undefined
     expect(putCall).toBeDefined()
     expect(putCall![1]).toEqual(expect.objectContaining({
       headers: expect.objectContaining({ 'X-KubePeep-CSRF': 'csrf_edit' }),
-      body: expect.stringContaining('"version":3'),
+      body: expect.stringContaining('"version":5'),
     }))
-    expect(JSON.parse(String(putCall![1]?.body))).toEqual(expect.objectContaining({ expectedGeneration: 'gen_42', name: 'Updated' }))
+    expect(JSON.parse(String(putCall![1]?.body))).toEqual(expect.objectContaining({ expectedGeneration: 'gen_42', name: 'Updated', mode: 'list', rawInput: 'invoices' }))
   })
 
   it('selects a saved scope with the current generation precondition', async () => {

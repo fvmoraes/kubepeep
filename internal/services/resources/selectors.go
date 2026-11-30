@@ -78,6 +78,9 @@ func normalizeSelectors(collection Collection, options ListOptions) (ListOptions
 		if options.ObjectKind != "" {
 			derived = append(derived, fields.OneTermEqualSelector("involvedObject.kind", options.ObjectKind).String())
 		}
+		if options.ObjectUID != "" {
+			derived = append(derived, fields.OneTermEqualSelector("involvedObject.uid", options.ObjectUID).String())
+		}
 		if options.Reason != "" {
 			derived = append(derived, fields.OneTermEqualSelector("reason", options.Reason).String())
 		}

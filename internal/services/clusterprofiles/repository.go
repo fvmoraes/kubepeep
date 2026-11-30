@@ -15,7 +15,10 @@ import (
 	"time"
 )
 
-var ErrNotFound = errors.New("cluster profile not found")
+var (
+	ErrNotFound = errors.New("cluster profile not found")
+	ErrRemoved  = errors.New("cluster profile was removed")
+)
 
 type Profile struct {
 	ID        int64
@@ -25,7 +28,15 @@ type Profile struct {
 	Paths     []string
 	CreatedAt time.Time
 	UpdatedAt time.Time
+	removed   bool
+	positions []int
 }
+
+const hasVisibleKubeconfig = `EXISTS (
+	SELECT 1 FROM cluster_profile_kubeconfig_files AS f
+	LEFT JOIN dismissed_kubeconfig_files AS dismissed ON dismissed.path = f.path
+	WHERE f.cluster_profile_id = cluster_profiles.id AND dismissed.path IS NULL
+)`
 
 type FileDTO struct {
 	Position    int    `json:"position"`
@@ -51,6 +62,7 @@ type Repository struct {
 // only and normalized machine paths are never returned by the JSON API.
 type Service struct {
 	Importer   ConfigImporter
+	Remover    ProfileRemover
 	repository *Repository
 	home       string
 	active     ActiveProfileSource
@@ -108,6 +120,10 @@ func NewRepository(db *sql.DB) (*Repository, error) {
 // creates one atomically. Paths are references only; callers must normalize
 // and validate them before this boundary.
 func (r *Repository) Reconcile(ctx context.Context, suggestedName string, paths []string, makeDefault bool) (Profile, bool, error) {
+	return r.reconcile(ctx, suggestedName, paths, makeDefault, false)
+}
+
+func (r *Repository) reconcile(ctx context.Context, suggestedName string, paths []string, makeDefault, restoreRemoved bool) (Profile, bool, error) {
 	if err := validatePaths(paths); err != nil {
 		return Profile{}, false, err
 	}
@@ -116,17 +132,48 @@ func (r *Repository) Reconcile(ctx context.Context, suggestedName string, paths 
 	// callers cannot create two profiles for one ordered source set.
 	r.reconcileMu.Lock()
 	defer r.reconcileMu.Unlock()
-	profiles, err := r.List(ctx)
+	profiles, err := r.list(ctx, true)
 	if err != nil {
 		return Profile{}, false, err
 	}
-	for _, profile := range profiles {
-		if slices.Equal(profile.Paths, paths) {
-			if makeDefault && !profile.IsDefault {
-				profile, err = r.SetContext(ctx, profile.ID, profile.Context, true)
-			}
-			return profile, false, err
+	dismissed, err := r.DismissedPaths(ctx)
+	if err != nil {
+		return Profile{}, false, err
+	}
+	hidden := make(map[string]bool, len(dismissed))
+	for _, path := range dismissed {
+		hidden[path] = true
+	}
+	visiblePaths := func(paths []string) []string {
+		return slices.DeleteFunc(slices.Clone(paths), func(path string) bool { return hidden[path] })
+	}
+	var match int
+	if restoreRemoved {
+		makeDefault = !slices.ContainsFunc(profiles, func(profile Profile) bool {
+			return !profile.removed && len(visiblePaths(profile.Paths)) > 0
+		})
+		match = slices.IndexFunc(profiles, func(profile Profile) bool { return slices.Equal(profile.Paths, paths) })
+	} else {
+		if len(visiblePaths(paths)) != len(paths) {
+			return Profile{}, false, ErrRemoved
 		}
+		match = slices.IndexFunc(profiles, func(profile Profile) bool {
+			return !profile.removed && slices.Equal(visiblePaths(profile.Paths), paths)
+		})
+		if match < 0 && slices.ContainsFunc(profiles, func(profile Profile) bool {
+			return profile.removed && slices.Equal(profile.Paths, paths)
+		}) {
+			return Profile{}, false, ErrRemoved
+		}
+	}
+	if match >= 0 && !restoreRemoved {
+		profile := profiles[match]
+		if makeDefault && !profile.IsDefault {
+			profile, err = r.SetContext(ctx, profile.ID, profile.Context, true)
+		} else {
+			profile, err = r.Get(ctx, profile.ID)
+		}
+		return profile, false, err
 	}
 
 	tx, err := r.db.BeginTx(ctx, nil)
@@ -135,15 +182,36 @@ func (r *Repository) Reconcile(ctx context.Context, suggestedName string, paths 
 	}
 	defer tx.Rollback()
 
-	name, err := availableName(ctx, tx, suggestedName)
-	if err != nil {
-		return Profile{}, false, err
-	}
 	now := r.now().UTC().UnixMilli()
+	if restoreRemoved {
+		for _, path := range paths {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM dismissed_kubeconfig_files WHERE path = ?`, path); err != nil {
+				return Profile{}, false, fmt.Errorf("cluster profiles: restore path: %w", err)
+			}
+		}
+	}
 	if makeDefault {
 		if _, err := tx.ExecContext(ctx, `UPDATE cluster_profiles SET is_default = 0, updated_at = ? WHERE is_default = 1`, now); err != nil {
 			return Profile{}, false, fmt.Errorf("cluster profiles: clear default: %w", err)
 		}
+	}
+	if match >= 0 {
+		profile := profiles[match]
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE cluster_profiles SET removed_at = NULL, is_default = CASE WHEN ? THEN 1 ELSE is_default END, updated_at = ?
+			WHERE id = ?
+		`, makeDefault, now, profile.ID); err != nil {
+			return Profile{}, false, fmt.Errorf("cluster profiles: restore profile: %w", err)
+		}
+		if err := tx.Commit(); err != nil {
+			return Profile{}, false, fmt.Errorf("cluster profiles: commit restore: %w", err)
+		}
+		restored, err := r.Get(ctx, profile.ID)
+		return restored, false, err
+	}
+	name, err := availableName(ctx, tx, suggestedName)
+	if err != nil {
+		return Profile{}, false, err
 	}
 	result, err := tx.ExecContext(ctx, `
 		INSERT INTO cluster_profiles(name, context_name, is_default, created_at, updated_at)
@@ -172,11 +240,16 @@ func (r *Repository) Reconcile(ctx context.Context, suggestedName string, paths 
 }
 
 func (r *Repository) List(ctx context.Context) ([]Profile, error) {
+	return r.list(ctx, false)
+}
+
+func (r *Repository) list(ctx context.Context, includeRemoved bool) ([]Profile, error) {
 	rows, err := r.db.QueryContext(ctx, `
-		SELECT id, name, context_name, is_default, created_at, updated_at
+		SELECT id, name, context_name, is_default, created_at, updated_at, removed_at IS NOT NULL
 		FROM cluster_profiles
+		WHERE ? OR (removed_at IS NULL AND `+hasVisibleKubeconfig+`)
 		ORDER BY is_default DESC, name ASC, id ASC
-	`)
+	`, includeRemoved)
 	if err != nil {
 		return nil, fmt.Errorf("cluster profiles: list: %w", err)
 	}
@@ -188,14 +261,24 @@ func (r *Repository) List(ctx context.Context) ([]Profile, error) {
 		if err != nil {
 			return nil, err
 		}
-		profile.Paths, err = r.paths(ctx, profile.ID)
-		if err != nil {
-			return nil, err
-		}
 		profiles = append(profiles, profile)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("cluster profiles: iterate: %w", err)
+	}
+	// Release the parent result before acquiring connections for its files.
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("cluster profiles: close list: %w", err)
+	}
+	for index := range profiles {
+		profile := &profiles[index]
+		profile.Paths, profile.positions, err = r.paths(ctx, profile.ID, includeRemoved)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if !includeRemoved {
+		profiles = slices.DeleteFunc(profiles, func(profile Profile) bool { return len(profile.Paths) == 0 })
 	}
 	return profiles, nil
 }
@@ -205,8 +288,8 @@ func (r *Repository) Get(ctx context.Context, id int64) (Profile, error) {
 		return Profile{}, ErrNotFound
 	}
 	profile, err := scanProfile(r.db.QueryRowContext(ctx, `
-		SELECT id, name, context_name, is_default, created_at, updated_at
-		FROM cluster_profiles WHERE id = ?
+		SELECT id, name, context_name, is_default, created_at, updated_at, 0
+		FROM cluster_profiles WHERE id = ? AND removed_at IS NULL AND `+hasVisibleKubeconfig+`
 	`, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return Profile{}, ErrNotFound
@@ -214,14 +297,17 @@ func (r *Repository) Get(ctx context.Context, id int64) (Profile, error) {
 	if err != nil {
 		return Profile{}, err
 	}
-	profile.Paths, err = r.paths(ctx, profile.ID)
+	profile.Paths, profile.positions, err = r.paths(ctx, profile.ID, false)
+	if err == nil && len(profile.Paths) == 0 {
+		return Profile{}, ErrNotFound
+	}
 	return profile, err
 }
 
 func (r *Repository) Default(ctx context.Context) (Profile, error) {
 	profile, err := scanProfile(r.db.QueryRowContext(ctx, `
-		SELECT id, name, context_name, is_default, created_at, updated_at
-		FROM cluster_profiles WHERE is_default = 1
+		SELECT id, name, context_name, is_default, created_at, updated_at, 0
+		FROM cluster_profiles WHERE is_default = 1 AND removed_at IS NULL AND `+hasVisibleKubeconfig+`
 	`))
 	if errors.Is(err, sql.ErrNoRows) {
 		return Profile{}, ErrNotFound
@@ -229,7 +315,10 @@ func (r *Repository) Default(ctx context.Context) (Profile, error) {
 	if err != nil {
 		return Profile{}, err
 	}
-	profile.Paths, err = r.paths(ctx, profile.ID)
+	profile.Paths, profile.positions, err = r.paths(ctx, profile.ID, false)
+	if err == nil && len(profile.Paths) == 0 {
+		return Profile{}, ErrNotFound
+	}
 	return profile, err
 }
 
@@ -255,7 +344,7 @@ func (r *Repository) SetContext(ctx context.Context, id int64, contextName *stri
 	result, err := tx.ExecContext(ctx, `
 		UPDATE cluster_profiles
 		SET context_name = ?, is_default = CASE WHEN ? = 1 THEN 1 ELSE is_default END, updated_at = ?
-		WHERE id = ?
+		WHERE id = ? AND removed_at IS NULL AND `+hasVisibleKubeconfig+`
 	`, contextName, boolInt(makeDefault), now, id)
 	if err != nil {
 		return Profile{}, fmt.Errorf("cluster profiles: update selection: %w", err)
@@ -287,7 +376,11 @@ func (r *Repository) DTOs(ctx context.Context, home string) ([]DTO, error) {
 
 func ToDTO(profile Profile, home string) DTO {
 	files := make([]FileDTO, 0, len(profile.Paths))
-	for position, path := range profile.Paths {
+	for index, path := range profile.Paths {
+		position := index
+		if len(profile.positions) == len(profile.Paths) {
+			position = profile.positions[index]
+		}
 		files = append(files, FileDTO{Position: position, DisplayPath: displayPath(path, home)})
 	}
 	return DTO{ID: profile.ID, Name: profile.Name, Context: profile.Context, IsDefault: profile.IsDefault, KubeconfigFiles: files}
@@ -302,7 +395,7 @@ func scanProfile(row rowScanner) (Profile, error) {
 	var contextName sql.NullString
 	var isDefault int
 	var createdAt, updatedAt int64
-	if err := row.Scan(&profile.ID, &profile.Name, &contextName, &isDefault, &createdAt, &updatedAt); err != nil {
+	if err := row.Scan(&profile.ID, &profile.Name, &contextName, &isDefault, &createdAt, &updatedAt, &profile.removed); err != nil {
 		return Profile{}, err
 	}
 	if contextName.Valid {
@@ -314,27 +407,31 @@ func scanProfile(row rowScanner) (Profile, error) {
 	return profile, nil
 }
 
-func (r *Repository) paths(ctx context.Context, profileID int64) ([]string, error) {
+func (r *Repository) paths(ctx context.Context, profileID int64, includeDismissed bool) ([]string, []int, error) {
 	rows, err := r.db.QueryContext(ctx, `
-		SELECT path FROM cluster_profile_kubeconfig_files
-		WHERE cluster_profile_id = ? ORDER BY position ASC
-	`, profileID)
+		SELECT f.path, f.position FROM cluster_profile_kubeconfig_files AS f
+		LEFT JOIN dismissed_kubeconfig_files AS dismissed ON dismissed.path = f.path
+		WHERE f.cluster_profile_id = ? AND (? OR dismissed.path IS NULL) ORDER BY f.position ASC
+	`, profileID, includeDismissed)
 	if err != nil {
-		return nil, fmt.Errorf("cluster profiles: list path references: %w", err)
+		return nil, nil, fmt.Errorf("cluster profiles: list path references: %w", err)
 	}
 	defer rows.Close()
 	paths := make([]string, 0)
+	positions := make([]int, 0)
 	for rows.Next() {
 		var path string
-		if err := rows.Scan(&path); err != nil {
-			return nil, fmt.Errorf("cluster profiles: scan path reference: %w", err)
+		var position int
+		if err := rows.Scan(&path, &position); err != nil {
+			return nil, nil, fmt.Errorf("cluster profiles: scan path reference: %w", err)
 		}
 		paths = append(paths, path)
+		positions = append(positions, position)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("cluster profiles: iterate path references: %w", err)
+		return nil, nil, fmt.Errorf("cluster profiles: iterate path references: %w", err)
 	}
-	return paths, nil
+	return paths, positions, nil
 }
 
 func availableName(ctx context.Context, tx *sql.Tx, suggested string) (string, error) {

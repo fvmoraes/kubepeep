@@ -2,9 +2,10 @@ import { expect, test, type Page } from '@playwright/test'
 
 const generation = 'gen_detail_tabs'
 const metadata = { namespace: 'payments', name: 'api', uid: 'uid-api', resourceVersion: '17', creationTimestamp: '2026-10-01T00:00:00Z', labels: {} }
+const podMetadata = { ...metadata, name: 'api-pod', uid: 'uid-api-pod' }
 const budget = { cpuRequestMillicores: 500, cpuLimitMillicores: 1000, memoryRequestBytes: 134217728, memoryLimitBytes: 268435456 }
 const container = { name: 'api', image: 'example/api:1', ports: [], resources: budget, environment: [], envFrom: [] }
-const pod = { ...metadata, name: 'api-pod', ready: { current: 1, desired: 1 }, restarts: 0, status: 'Running', node: 'worker-1', ageSeconds: 60, resources: budget, owner: { kind: 'Deployment', name: 'api' }, secrets: [], configMaps: [] }
+const pod = { ...podMetadata, ready: { current: 1, desired: 1 }, restarts: 0, status: 'Running', node: 'worker-1', ageSeconds: 60, resources: budget, owner: { kind: 'Deployment', name: 'api' }, secrets: [], configMaps: [] }
 const related = [{ kind: 'Pod', namespace: 'payments', name: 'api-pod' }, { kind: 'ReplicaSet', namespace: 'payments', name: 'api-rs' }, { kind: 'Job', namespace: 'payments', name: 'backup-job' }]
 const conditions = [{ type: 'Available', status: 'True', reason: 'MinimumReplicasAvailable', message: 'Ready', lastTransitionTime: '2026-10-01T00:00:00Z' }]
 const service = { ...metadata, type: 'ClusterIP', clusterIPs: ['10.0.0.25'], ports: [{ name: 'http', protocol: 'TCP', port: 8080, targetPort: { value: 8080, isInt: true } }], selector: { app: 'api' }, ageSeconds: 60 }
@@ -32,7 +33,8 @@ test.beforeEach(async ({ page }) => {
     else if (path === '/api/v1/namespace-scopes/1') data = { namespaces: ['payments'], defaultNamespace: 'payments' }
     else if (path === '/api/v1/stream') { await route.fulfill({ contentType: 'text/event-stream', body: `event: meta\ndata: {"generation":"${generation}"}\n\n` }); return }
     else if (path === '/api/v1/pods') data = [pod]
-    else if (path === '/api/v1/pods/payments/api-pod') data = { metadata: { ...metadata, name: pod.name }, summary: pod, conditions, containers: [{ spec: container, type: 'regular', ready: true, restartCount: 0, state: 'running' }], initContainers: [], ephemeralContainers: [], relatedEvents: [] }
+    else if (path === '/api/v1/pods/payments/api-pod') data = { metadata: podMetadata, summary: pod, conditions, containers: [{ spec: container, type: 'regular', ready: true, restartCount: 0, state: 'running' }], initContainers: [], ephemeralContainers: [], relatedEvents: [] }
+    else if (path === '/api/v1/pods/payments/api-pod/history' || path === '/api/v1/workloads/deployments/payments/api/history') data = { items: [] }
     else if (path === '/api/v1/workloads' || path.startsWith('/api/v1/workloads/')) {
       const kind = ({ deployments: 'Deployment', replicasets: 'ReplicaSet', statefulsets: 'StatefulSet', cronjobs: 'CronJob' } as Record<string, string>)[path.split('/')[4] ?? url.searchParams.get('kind') ?? 'deployments'] ?? 'Deployment'
       const value = { ...metadata, metadata, kind, ready: 1, desired: 1, available: 1, updated: 1, status: 'Healthy', conditions, containers: [container], resources: budget, related, secrets: [], configMaps: [], ageSeconds: 60 }
@@ -41,9 +43,9 @@ test.beforeEach(async ({ page }) => {
     else if (path.startsWith('/api/v1/investigation/')) data = { generation, ownerChain: [{ kind: 'Deployment', namespace: 'payments', name: 'api', status: 'Healthy' }], pods: [related[0]], services: [{ kind: 'Service', namespace: 'payments', name: 'api' }], endpointSlices: [], configMaps: [], pvcs: [], events: [], coverage: [{ topic: 'Services', complete: false }] }
     else if (path === '/api/v1/metrics') data = { complete: true, truncated: false, errors: [], coverage: null, value: { collectedAt: '2026-10-12T12:00:00Z', windowSeconds: 30, pods: [{ namespace: 'payments', pod: 'api-pod', cpuMillicores: 250, memoryBytes: 67108864, containers: [{ name: 'api', cpuMillicores: 250, memoryBytes: 67108864 }] }], topCPU: [], topMemory: [] } }
     else if (path === '/api/v1/events') data = [
-      { namespace: 'payments', name: 'pod-event', objectKind: 'Pod', objectName: 'api-pod', type: 'Normal', reason: 'Started', count: 1, message: 'Pod audit event', timestamp: '2026-10-12T12:00:00Z' },
-      { namespace: 'payments', name: 'deployment-event', objectKind: 'Deployment', objectName: 'api', type: 'Normal', reason: 'ScalingReplicaSet', count: 1, message: 'Deployment audit event', timestamp: '2026-10-12T12:00:00Z' },
-      { namespace: 'payments', name: 'unrelated-event', objectKind: 'Pod', objectName: 'unrelated', type: 'Warning', reason: 'Failed', count: 1, message: 'Unrelated event must stay hidden', timestamp: '2026-10-12T12:00:00Z' },
+      { namespace: 'payments', name: 'pod-event', uid: 'uid-pod-event', objectKind: 'Pod', objectName: 'api-pod', objectUid: podMetadata.uid, type: 'Normal', reason: 'Started', count: 1, message: 'Pod audit event', timestamp: '2026-10-12T12:00:00Z' },
+      { namespace: 'payments', name: 'deployment-event', uid: 'uid-deployment-event', objectKind: 'Deployment', objectName: 'api', objectUid: metadata.uid, type: 'Normal', reason: 'ScalingReplicaSet', count: 1, message: 'Deployment audit event', timestamp: '2026-10-12T12:00:00Z' },
+      { namespace: 'payments', name: 'unrelated-event', uid: 'uid-unrelated-event', objectKind: 'Pod', objectName: 'unrelated', objectUid: 'uid-unrelated-pod', type: 'Warning', reason: 'Failed', count: 1, message: 'Unrelated event must stay hidden', timestamp: '2026-10-12T12:00:00Z' },
     ]
     else if (path === '/api/v1/services') data = [service]
     else if (path === '/api/v1/services/payments/api') data = { metadata, summary: service }
@@ -65,7 +67,8 @@ for (const kind of ['Pod', 'Deployment']) {
   test(`${kind} Metrics, Investigation and Events render content without losing object identity`, async ({ page }) => {
     await page.goto(kind === 'Pod' ? '/pods/payments/api-pod' : '/workloads/deployments/payments/api')
     const panel = page.locator('.workspace-panel')
-    await expect(panel.getByRole('tabpanel')).toContainText('uid-api')
+    const uid = kind === 'Pod' ? podMetadata.uid : metadata.uid
+    await expect(panel.getByRole('tabpanel')).toContainText(uid)
     await panel.getByRole('tab', { name: 'Metrics', exact: true }).click()
     const metrics = panel.getByRole('region', { name: kind === 'Pod' ? 'Pod resource usage' : 'Workload resource usage' })
     await expect(metrics.getByRole('meter', { name: 'CPU', exact: true }).first()).toHaveAttribute('aria-valuetext', '250 m / 1000 m · 25.0%')
@@ -89,7 +92,7 @@ for (const kind of ['Pod', 'Deployment']) {
       await expect(panel.getByRole('row').filter({ hasText: 'Available' })).toContainText('True')
     }
     await panel.getByRole('tab', { name: 'Overview', exact: true }).click()
-    await expect(panel.getByRole('tabpanel')).toContainText('uid-api')
+    await expect(panel.getByRole('tabpanel')).toContainText(uid)
     await expect(panel.getByRole('alert')).toHaveCount(0)
   })
 }
