@@ -7,6 +7,32 @@ versions follow [Semantic Versioning](https://semver.org/) **without the `v`
 prefix** (official tags: `1.4.2`, `1.4.3`, …), and entries are generated
 automatically from Conventional Commits by `.github/workflows/release.yml`.
 
+## [0.12.1] - 2026-11-30
+
+## Changed
+- test: fechar as lacunas de cobertura nomeadas na revisao
+- perf: baixar o chunk da secao em paralelo com os gates de scope
+- perf: preload das duas faces que o shell pinta na primeira renderizacao
+- perf: pre-comprimir assets no build e negociar no handler
+- perf: resolver alvo dinamico pelo group-version antes do sweep de discovery
+- perf: generalizar o LIST global em escopo para alem de Pods
+- docs: identificar o LIST global em escopo como maior custo das telas default
+- docs: corrigir C1 com medicao real e reordenar a fila
+- docs: registrar baseline de carregamento e plano de otimizacao
+
+## Fixed
+- fix: screen load time
+- fix: estabilizar a verificacao no Linux
+- fix: corrigir vulnerabilidades nas dependencias web
+- fix: corrigir quatro regressoes encontradas na revisao dos cinco passos
+
+## Download
+
+Permanently-updated links: https://github.com/fvmoraes/kubepeep/blob/main/docs/download.md
+
+## Full Changelog
+**Full Changelog**: https://github.com/fvmoraes/kubepeep/compare/0.12.0...0.12.1
+
 ## [0.12.0] - 2026-10-12
 
 ## Added
@@ -799,3 +825,4 @@ Permanently-updated links: https://github.com/fvmoraes/kubepeep/blob/main/docs/d
 [0.10.0]: https://github.com/fvmoraes/kubepeep/releases/tag/0.10.0
 [0.11.0]: https://github.com/fvmoraes/kubepeep/releases/tag/0.11.0
 [0.12.0]: https://github.com/fvmoraes/kubepeep/releases/tag/0.12.0
+[0.12.1]: https://github.com/fvmoraes/kubepeep/releases/tag/0.12.1
