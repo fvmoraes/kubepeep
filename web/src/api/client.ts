@@ -262,6 +262,7 @@ function resourceQuery(options: ResourceListQuery = {}): string {
     ['problematic', options.problematic],
     ['latestJobRuns', options.latestJobRuns],
     ['objectKind', options.objectKind],
+    ['objectUid', options.objectUid],
     ['reason', options.reason],
     ['addressType', options.addressType],
     ['labelSelector', options.labelSelector],
@@ -352,6 +353,10 @@ export function importKubeconfig(body: { path?: string; content?: string }, csrf
   return mutation<ClusterProfile>('/api/v1/cluster/profiles/import', 'POST', body, csrfToken)
 }
 
+export function removeKubeconfig(id: number, expectedGeneration: string, csrfToken: string, position?: number): Promise<void> {
+  return mutation<void>(`/api/v1/cluster/profiles/${id}`, 'DELETE', { confirmed: true, expectedGeneration, position }, csrfToken)
+}
+
 export function getActiveClusterProfile(signal?: AbortSignal): Promise<ClusterProfile> {
   return request<ClusterProfile>('/api/v1/cluster/profile', { method: 'GET', signal })
 }
@@ -372,6 +377,26 @@ export function getNamespaces(page: PageQuery = {}, signal?: AbortSignal): Promi
     ['search', page.search],
   ])
   return request<Namespace[]>(`/api/v1/namespaces${query}`, { method: 'GET', signal })
+}
+
+export async function getNamespaceOptions(signal?: AbortSignal, expectedGeneration?: string): Promise<Namespace[]> {
+  const namespaces = new Map<string, Namespace>()
+  const seenCursors = new Set<string>()
+  let continueToken = ''
+  do {
+    const query = queryString([['limit', 500], ['continue', continueToken || undefined]])
+    const result = await requestEnvelope<Namespace[]>(`/api/v1/namespaces${query}`, { method: 'GET', signal })
+    if (expectedGeneration && result.meta?.generation && result.meta.generation !== expectedGeneration) {
+      throw new APIError(409, { code: 'GENERATION_CHANGED', message: 'The namespace selection changed. Try again.' })
+    }
+    for (const namespace of result.data) namespaces.set(namespace.name, namespace)
+    continueToken = result.meta?.page?.next ?? ''
+    if (continueToken && seenCursors.has(continueToken)) {
+      throw new APIError(503, { code: 'CLUSTER_UNAVAILABLE', message: 'The namespace list is incomplete. Try again or enter names manually.' })
+    }
+    seenCursors.add(continueToken)
+  } while (continueToken)
+  return [...namespaces.values()]
 }
 
 export function getNamespaceScopes(page: PageQuery = {}, signal?: AbortSignal): Promise<NamespaceScope[]> {
@@ -549,6 +574,12 @@ export function getPodLogs(namespace: string, name: string, options: LogQuery, s
 
 export function getEvents(options: ResourceListQuery = {}, signal?: AbortSignal, expectedGeneration?: string): Promise<CollectionResult<EventResource>> {
   return collectionRequest<EventResource>('/api/v1/events', options, signal, expectedGeneration)
+}
+
+export function getResourceHistory(collection: 'pods' | 'deployments', namespace: string, name: string, uid: string, cursor: string, signal: AbortSignal, generation: string): Promise<import('./types').PodHistoryPage> {
+  const prefix = collection === 'pods' ? 'pods' : 'workloads/deployments'
+  const query = queryString([['uid', uid], ['cursor', cursor || undefined]])
+  return resourceRequest(`/api/v1/${prefix}/${resourcePath(namespace)}/${resourcePath(name)}/history${query}`, signal, generation)
 }
 
 export function getServices(options: ResourceListQuery = {}, signal?: AbortSignal, expectedGeneration?: string): Promise<CollectionResult<ServiceResource>> {
@@ -814,6 +845,14 @@ export function restartWorkload(kind: string, namespace: string, name: string, b
 
 export function scaleWorkload(kind: string, namespace: string, name: string, body: ScaleActionRequest, csrfToken: string, signal?: AbortSignal): Promise<import('./types').ActionAccepted> {
   return mutation<import('./types').ActionAccepted>(`/api/v1/workloads/${resourcePath(kind)}/${resourcePath(namespace)}/${resourcePath(name)}/scale`, 'PUT', body, csrfToken, signal)
+}
+
+export function previewDeploymentRollback(namespace: string, name: string, signal?: AbortSignal): Promise<import('./types').DeploymentRollbackPlan> {
+  return request(`/api/v1/workloads/deployments/${resourcePath(namespace)}/${resourcePath(name)}/rollback`, { signal })
+}
+
+export function applyDeploymentRollback(namespace: string, name: string, body: import('./types').DeploymentRollbackRequest, csrfToken: string, signal?: AbortSignal): Promise<import('./types').ActionAccepted> {
+  return mutation(`/api/v1/workloads/deployments/${resourcePath(namespace)}/${resourcePath(name)}/rollback`, 'POST', body, csrfToken, signal)
 }
 
 export function deletePod(namespace: string, name: string, body: PodDeleteActionRequest, csrfToken: string, signal?: AbortSignal): Promise<import('./types').ActionAccepted> {

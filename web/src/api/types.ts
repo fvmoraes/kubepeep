@@ -466,6 +466,7 @@ export interface ResourceListQuery extends PageQuery {
   problematic?: boolean
   latestJobRuns?: boolean
   objectKind?: string
+  objectUid?: string
   reason?: string
   addressType?: string
   labelSelector?: string
@@ -557,6 +558,7 @@ export interface WorkloadDetail {
   conditions: Condition[]
   containers: ContainerSpec[]
   related: ResourceRef[]
+  podHistory?: PodHistoryEntry[]
 }
 
 export interface ReadyCount {
@@ -587,6 +589,7 @@ export interface Pod {
   ageSeconds: number
   problematic: boolean
   starting?: boolean
+  terminating?: boolean
 }
 
 export interface PodContainerSummary {
@@ -614,6 +617,28 @@ export interface PodDetail {
   initContainers: PodContainer[]
   ephemeralContainers: PodContainer[]
   relatedEvents: ResourceRef[]
+  podHistory?: PodHistoryEntry[]
+}
+
+export interface PodHistoryEntry {
+  objectKind?: 'Pod' | 'Deployment'
+  id: string
+  podUid: string
+  podName: string
+  kind: 'restart' | 'status' | 'event'
+  occurredAt: string
+  observedAt: string
+  container?: string
+  reason?: string
+  message?: string
+  eventType?: string
+  count: number
+  exitCode?: number
+}
+
+export interface PodHistoryPage {
+  items: PodHistoryEntry[]
+  next?: string
 }
 
 export interface EventResource {
@@ -621,6 +646,7 @@ export interface EventResource {
   uid?: string
   objectAPIVersion?: string
   objectNamespace?: string
+  objectUid?: string
   timestamp: string | null
   namespace: string
   objectKind: string
@@ -1249,6 +1275,27 @@ export interface RestartActionRequest extends ConfirmedAction {
   action: 'restart'
   consequenceCode: 'RECREATE_WORKLOAD_PODS'
   expectedResourceVersion: string
+}
+
+export interface DeploymentRollbackPlan {
+  uid: string
+  resourceVersion: string
+  currentRevision: number
+  previousRevision: number
+  images: Array<{ container: string; init: boolean; current: string; previous: string }>
+  currentConfigMaps: string[]
+  previousConfigMaps: string[]
+  otherDifferences: string[]
+  settings?: Array<{ field: string; current: string; previous: string }>
+  generation: string
+  reviewToken: string
+  blocked?: 'paused' | 'pendingRevision'
+}
+
+export interface DeploymentRollbackRequest extends ConfirmedAction {
+  action: 'rollbackDeployment'
+  consequenceCode: 'ROLLBACK_DEPLOYMENT_IMAGES'
+  reviewToken: string
 }
 
 export interface ScaleActionRequest extends ConfirmedAction {

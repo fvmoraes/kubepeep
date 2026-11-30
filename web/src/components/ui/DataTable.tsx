@@ -8,6 +8,8 @@ import type { ColumnVisibilityState } from '../resource/columns'
 
 import { Checkbox } from './Checkbox'
 import { initialColumns } from '../resource/initialColumns'
+import { ColumnFitMeasurement } from './ColumnFitMeasurement'
+import { defaultColumnWidth, measureColumnHeader, minimumColumnWidth, readColumnWidths } from './tableColumnSizing'
 
 export interface DataTableColumn<T> {
   initialRole?: string
@@ -67,6 +69,10 @@ export function DataTable<T>({
   const [excluded, setExcluded] = useState<Record<string, string[]>>({})
   const [hidden, setHidden] = useState<string[]>([])
   const [localOrder, setLocalOrder] = useState<string[]>([])
+  const [columnWidths, setColumnWidths] = useState<Record<string, number>>({})
+  const [columnFit, setColumnFit] = useState<{ id: number; column: DataTableColumn<T>; rows: T[]; headerWidth: number; widths: Record<string, number> } | null>(null)
+  const fitRequest = useRef(0)
+  const resizing = useRef<{ startX: number; width: number; widths: Record<string, number> } | null>(null)
   const draggedColumn = useRef<string | null>(null)
   const scrollRef = useRef<HTMLDivElement>(null)
   const [initialColumnCount, setInitialColumnCount] = useState(9)
@@ -91,6 +97,10 @@ export function DataTable<T>({
   })
   const columns = orderedColumns.filter((column) => column.key === identifier || !visibility.hidden.includes(column.key))
   const fitsInitialSet = Boolean(columnVisibility) && (initial || initialColumnCount === 9) && columns.every(column => !defaults.hidden.includes(column.key))
+  const hasCustomWidths = Object.keys(columnWidths).length > 0
+  const tableWidth = hasCustomWidths
+    ? columns.reduce((total, column) => total + (columnWidths[column.key] ?? defaultColumnWidth), selectable ? 58 : 30)
+    : undefined
   const hasUsageColumns = columns.some(column => column.key === 'cpu' || column.key === 'memory')
   const initialWidth = (key: string): string | undefined => hasUsageColumns
     ? ({ namespace: '12%', name: '22%', status: '9%', ready: '5%', restarts: '6%', cpu: '14%', memory: '16%', type: '6%', age: '5%' } as Record<string, string>)[key]
@@ -106,6 +116,19 @@ export function DataTable<T>({
   const filterValues = useMemo(() => new Map(allColumns.map((column) => [column.key,
     [...new Set(values.map((row) => String(row.get(column.key) ?? '—')))].sort(collator.compare),
   ])), [allColumns, values])
+  function resizeColumn(key: string, width: number, widths: Record<string, number>) {
+    const nextWidth = Math.max(minimumColumnWidth, Math.round(width))
+    setColumnWidths(current => current[key] === nextWidth ? current : { ...widths, ...current, [key]: nextWidth })
+  }
+  function fitColumn(column: DataTableColumn<T>, handle: HTMLButtonElement) {
+    const header = handle.parentElement as HTMLTableCellElement
+    const id = ++fitRequest.current
+    setColumnFit({ id, column, rows: sourceRows, headerWidth: measureColumnHeader(header), widths: readColumnWidths(header) })
+  }
+  function cancelColumnFit() {
+    fitRequest.current++
+    setColumnFit(null)
+  }
   const rows = useMemo(() => sourceRows.map((row, index) => ({ row, index })).filter(({ index }) =>
     allColumns.every((column) => !excluded[column.key]?.includes(String(values[index].get(column.key) ?? '—'))))
     .sort((a, b) => {
@@ -149,7 +172,7 @@ export function DataTable<T>({
   }, [rows.length, virtualized, visibleVirtualRows.length])
 
   const cellPadding = compact ? 'px-2 py-1' : 'px-3 py-1.5'
-  const headerBase = `${cellPadding} border-b border-kp-overlay-0 text-left text-column font-bold text-kp-overlay-text uppercase tracking-wider whitespace-nowrap ${stickyHeader || virtualized ? 'sticky top-0 z-10 bg-kp-surface-0' : ''}`
+  const headerBase = `${cellPadding} border-b border-kp-overlay-0 text-left text-column font-bold text-kp-overlay-text uppercase tracking-wider whitespace-nowrap ${stickyHeader || virtualized ? 'sticky top-0 z-10 bg-kp-surface-0' : 'relative'}`
   const selectedCount = useMemo(() => selectedKeys ? rows.filter((row, index) => selectedKeys.has(getRowKey ? getRowKey(row, index) : String(index))).length : 0, [getRowKey, rows, selectedKeys])
   const allSelected = rows.length > 0 && selectedCount === rows.length
   const before = visibleVirtualRows[0]?.start ?? 0
@@ -198,8 +221,8 @@ export function DataTable<T>({
         onScrollProgress(distance <= 0 ? 0 : element.scrollTop / distance)
       } : undefined}
     >
-      <table className={`w-full border-collapse text-content${fitsInitialSet ? ' data-table-initial' : ''}`} aria-rowcount={virtualized ? rows.length + 1 : undefined}>
-        {fitsInitialSet ? <colgroup>{selectable ? <col style={{ width: 28 }} /> : null}{columns.map(column => <col key={column.key} style={{ width: initialWidth(column.key) }} />)}<col style={{ width: 30 }} /></colgroup> : null}
+      <table className={`w-full border-collapse text-content${fitsInitialSet || hasCustomWidths ? ' data-table-initial' : ''}`} style={{ width: tableWidth }} aria-rowcount={virtualized ? rows.length + 1 : undefined}>
+        {fitsInitialSet || hasCustomWidths ? <colgroup>{selectable ? <col style={{ width: 28 }} /> : null}{columns.map(column => <col key={column.key} style={{ width: hasCustomWidths ? columnWidths[column.key] ?? defaultColumnWidth : initialWidth(column.key) }} />)}<col style={{ width: 30 }} /></colgroup> : null}
         {caption ? <caption className="sr-only">{caption}</caption> : null}
         <thead>
           <tr>
@@ -216,6 +239,7 @@ export function DataTable<T>({
             {columns.map((column) => (
               <th
                 key={column.key}
+                data-column-key={column.key}
                 draggable={Boolean(columnVisibility?.reorder)}
                 onDragStart={event => { draggedColumn.current = column.key; event.dataTransfer.effectAllowed = 'move'; event.dataTransfer.setData('text/plain', column.key) }}
                 onDragEnd={() => { draggedColumn.current = null }}
@@ -231,10 +255,10 @@ export function DataTable<T>({
                 scope="col"
                 aria-label={textContent(column.header)}
                 className={`${headerBase} ${column.align === 'right' ? 'text-right' : column.align === 'center' ? 'text-center' : ''}`}
-                style={{ width: fitsInitialSet ? undefined : column.width }}
+                style={{ width: fitsInitialSet || hasCustomWidths ? undefined : column.width }}
                 aria-sort={sort?.key === column.key ? sort.descending ? 'descending' : 'ascending' : 'none'}
               >
-                <div className="flex items-center gap-1">
+                <div className="table-header-content flex items-center gap-1">
                   <button type="button" className="table-sort" disabled={column.sortable === false} onClick={() => setSort({ key: column.key, descending: sort?.key === column.key && !sort.descending })} title="Sort loaded rows">
                     {column.header}{sort?.key === column.key ? sort.descending ? <ArrowDown size={12} /> : <ArrowUp size={12} /> : null}
                   </button>
@@ -245,6 +269,39 @@ export function DataTable<T>({
                     {column.key !== identifier ? <button type="button" onClick={() => visibility.toggle(column.key)}>Hide column</button> : null}
                   </TableMenu>
                 </div>
+                <button
+                  type="button"
+                  className="table-column-resizer"
+                  aria-label={`Resize ${textContent(column.header) || column.key} column`}
+                  aria-keyshortcuts="ArrowLeft ArrowRight Enter"
+                  title="Drag to resize, or double-click to fit"
+                  draggable={false}
+                  onPointerDown={event => {
+                    if (!event.isPrimary || event.button !== 0) return
+                    event.preventDefault()
+                    if (columnFit?.column.key === column.key) cancelColumnFit()
+                    const header = event.currentTarget.parentElement as HTMLTableCellElement
+                    const widths = readColumnWidths(header)
+                    resizing.current = { startX: event.clientX, width: widths[column.key], widths }
+                    event.currentTarget.setPointerCapture(event.pointerId)
+                  }}
+                  onPointerMove={event => {
+                    const drag = resizing.current
+                    if (drag && event.currentTarget.hasPointerCapture(event.pointerId)) {
+                      resizeColumn(column.key, drag.width + event.clientX - drag.startX, drag.widths)
+                    }
+                  }}
+                  onLostPointerCapture={() => { resizing.current = null }}
+                  onDoubleClick={event => fitColumn(column, event.currentTarget)}
+                  onClick={event => { if (event.detail === 0) fitColumn(column, event.currentTarget) }}
+                  onKeyDown={event => {
+                    if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return
+                    event.preventDefault()
+                    if (columnFit?.column.key === column.key) cancelColumnFit()
+                    const widths = readColumnWidths(event.currentTarget.parentElement as HTMLTableCellElement)
+                    resizeColumn(column.key, widths[column.key] + (event.key === 'ArrowLeft' ? -16 : 16), widths)
+                  }}
+                />
               </th>
             ))}
             <th scope="col" className={`${headerBase} table-column-chooser`}>
@@ -254,7 +311,12 @@ export function DataTable<T>({
                     <button type="button" disabled={index === 0} aria-label={`Move ${textContent(column.header)} left`} title="Move column left" onClick={() => moveColumn(index, -1)}><ArrowLeft size={14} aria-hidden="true" /></button>
                     <button type="button" disabled={index === orderedColumns.length - 1} aria-label={`Move ${textContent(column.header)} right`} title="Move column right" onClick={() => moveColumn(index, 1)}><ArrowRight size={14} aria-hidden="true" /></button>
                   </div>)}
-                  <button type="button" onClick={() => columnVisibility?.setHidden ? columnVisibility.setHidden(defaults.hidden) : visibility.reset()}>Reset columns</button>
+                  <button type="button" onClick={() => {
+                    cancelColumnFit()
+                    setColumnWidths({})
+                    if (columnVisibility?.setHidden) columnVisibility.setHidden(defaults.hidden)
+                    else visibility.reset()
+                  }}>Reset columns</button>
                   <button type="button" onClick={() => columnVisibility?.resetOrder ? columnVisibility.resetOrder() : setLocalOrder([])}>Reset column order</button>
                 <button type="button" onClick={() => { setExcluded({}); setSort(null) }}>Reset column filters</button>
                 {visibility.error ? <p role="alert">{visibility.error}</p> : null}
@@ -276,6 +338,18 @@ export function DataTable<T>({
           </tfoot>
         ) : null}
       </table>
+      {columnFit ? <ColumnFitMeasurement
+        key={columnFit.id}
+        rows={columnFit.rows}
+        renderCell={columnFit.column.cell}
+        headerWidth={columnFit.headerWidth}
+        cellPadding={cellPadding}
+        onMeasure={width => {
+          if (fitRequest.current !== columnFit.id) return
+          resizeColumn(columnFit.column.key, width, columnFit.widths)
+          setColumnFit(null)
+        }}
+      /> : null}
     </div>
   )
 }

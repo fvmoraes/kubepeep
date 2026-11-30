@@ -16,6 +16,7 @@ import (
 	"github.com/fvmoraes/kubepeep/internal/services/authorization"
 	"github.com/fvmoraes/kubepeep/internal/services/dashboard"
 	"github.com/fvmoraes/kubepeep/internal/services/namespaces"
+	"github.com/fvmoraes/kubepeep/internal/services/podhealth"
 	resourcecore "github.com/fvmoraes/kubepeep/internal/services/resources"
 )
 
@@ -122,8 +123,16 @@ func (backend *DashboardBackend) Problems(ctx context.Context, binding namespace
 	result.Errors = append(result.Errors, events.Errors...)
 	result.Errors = append(result.Errors, workloads.Errors...)
 	now := backend.now()
+	recoveredAtByFailingPod := make(map[string]time.Time)
 	for index := range pods.Value {
 		pod := &pods.Value[index]
+		completed := pod.Status.Phase == corev1.PodSucceeded
+		if completed {
+			continue
+		}
+		if pod.UID != "" && podhealth.Assess(pod, now).HasOngoingFailure() {
+			recoveredAtByFailingPod[string(pod.UID)] = podhealth.ReadySince(pod)
+		}
 		owner := dashboard.DirectPodOwner(pod)
 		for _, problem := range problemdetector.DetectPod(pod, now) {
 			result.Value = append(result.Value, problemDTO(problem, owner, string(pod.UID)))
@@ -138,6 +147,12 @@ func (backend *DashboardBackend) Problems(ctx context.Context, binding namespace
 	for _, event := range events.Value {
 		if !strings.EqualFold(event.Type, "Warning") {
 			continue
+		}
+		if event.RegardingKind == "Pod" {
+			readySince, ongoing := recoveredAtByFailingPod[string(event.RegardingUID)]
+			if !ongoing || (!readySince.IsZero() && !event.ObservedAt.IsZero() && event.ObservedAt.Before(readySince)) {
+				continue
+			}
 		}
 		age := int64(0)
 		if !event.ObservedAt.IsZero() && !now.Before(event.ObservedAt) {

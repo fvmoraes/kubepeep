@@ -4,7 +4,7 @@ import { WarmInventoryCache } from './components/resource/WarmInventoryCache'
 import { AutoRefreshProvider, AutoRefreshToggle } from './components/resource/AutoRefreshProvider'
 import { ResourceFamilyNav } from './components/resource/ResourceFamilyNav'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Outlet, Route, Routes, useLocation, useNavigate } from 'react-router'
 
 import { recordPath, recentTargets } from './recent/recent'
@@ -279,7 +279,11 @@ function Shell() {
     staleTime: 60_000,
   })
   const preferencesData = preferences.data
-  const customViews = customViewNavItems(preferencesData, selection)
+  const customViews = useMemo(() => customViewNavItems(preferencesData, selection), [preferencesData, selection])
+  const activeCommandRoutes = useMemo(() => customViews.length === 0 ? commandRoutes : [
+    ...commandRoutes,
+    ...customViews.map(({ label, path, keywords }) => ({ label, path, keywords, description: 'Pinned custom resource' })),
+  ], [customViews])
   const [, setHydrationError] = useState(false)
   const workspace = useResourceWorkspace()
   const inspectedPath = workspace.open && workspace.active ? resourceDetailPath(workspace.active) : null
@@ -388,7 +392,7 @@ function Shell() {
             <div className="topbar-controls topbar-actions">
               <AutoRefreshToggle />
             <StatusBadge />
-            <CommandCenter routes={commandRoutes} getFavorites={() => favoriteEntries(preferences.data)} getResources={() => commandResourceEntries(queryClient, selection?.generation)} onRefresh={refreshActiveReads} />
+            <CommandCenter routes={activeCommandRoutes} getFavorites={() => favoriteEntries(preferences.data)} getResources={() => commandResourceEntries(queryClient, selection?.generation)} onRefresh={refreshActiveReads} />
           </div>
         </header>
         <main id="main-content">

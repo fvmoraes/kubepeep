@@ -15,6 +15,7 @@ import {
 import type { StatusData } from '../api/types'
 import { Select } from './ui'
 import { KubeconfigImport } from './KubeconfigImport'
+import { KubeconfigManager } from './KubeconfigManager'
 import { ContextColorPicker } from './ContextColorPicker'
 import { publishSelection } from '../api/selection'
 
@@ -144,6 +145,15 @@ export function ContextSelector({ selection, onSelected }: ContextSelectorProps)
     setContextName('')
     setSelectionError(null)
   }} />
+  const manageControl = <KubeconfigManager profiles={profileList} activeProfileId={selection?.clusterProfileId} onRemoved={(id) => {
+    selectionController.current?.abort()
+    selectionIntent.current += 1
+    setContextName('')
+    setSelectionError(null)
+    if (id === selection?.clusterProfileId || id === effectiveProfileId) {
+      setProfileId(null)
+    }
+  }} />
 
   if (profiles.isPending) {
     return <>{importControl}<LoadingState label="Loading kubeconfigs…" layout="inline" /></>
@@ -152,12 +162,17 @@ export function ContextSelector({ selection, onSelected }: ContextSelectorProps)
     return <>{importControl}<div className="control flex items-center text-content text-kp-red" role="status">{queryError(profiles.error)}</div></>
   }
   if (profileList.length === 0) {
-    return <>{importControl}<div className="control flex items-center text-content text-kp-overlay-text" role="status">No kubeconfig source found</div></>
+    return <div className="flex items-center gap-1.5 min-w-0" aria-label="Kubernetes context selector">
+      {importControl}
+      {manageControl}
+      <div className="control flex items-center text-content text-kp-overlay-text" role="status">No kubeconfig source found</div>
+    </div>
   }
 
   return (
     <div className="flex items-center gap-1.5 min-w-0" aria-label="Kubernetes context selector">
       {importControl}
+      {manageControl}
       <div className="relative min-w-0">
         <Select
           aria-label="Kubeconfig source"

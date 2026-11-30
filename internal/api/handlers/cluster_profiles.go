@@ -6,11 +6,13 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strconv"
 
 	"github.com/fvmoraes/ginger/pkg/response"
 
 	"github.com/fvmoraes/kubepeep/internal/api"
 	"github.com/fvmoraes/kubepeep/internal/services/clusterprofiles"
+	"github.com/fvmoraes/kubepeep/internal/services/contexts"
 )
 
 type ClusterProfileService interface {
@@ -81,6 +83,56 @@ func (h *ClusterProfiles) Import(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	response.OK(w, profile)
+}
+
+func (h *ClusterProfiles) Remove(w http.ResponseWriter, r *http.Request) {
+	noStore(w)
+	service, ok := h.service.(interface {
+		Remove(context.Context, int64, string) error
+	})
+	if !ok {
+		api.WriteError(w, r, api.NewHTTPError(http.StatusServiceUnavailable, api.CodeFeatureUnavailable, "Kubeconfig removal is unavailable.", nil, nil))
+		return
+	}
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	var request struct {
+		Confirmed          bool   `json:"confirmed"`
+		ExpectedGeneration string `json:"expectedGeneration"`
+		Position           *int   `json:"position,omitempty"`
+	}
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
+	decoder.DisallowUnknownFields()
+	if err != nil || id <= 0 || decoder.Decode(&request) != nil || !request.Confirmed || request.ExpectedGeneration == "" || request.Position != nil && *request.Position < 0 {
+		api.WriteError(w, r, validationHTTPError("Confirm which kubeconfig to remove and refresh the selection if needed.", nil))
+		return
+	}
+	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		api.WriteError(w, r, validationHTTPError("The request contains trailing content.", nil))
+		return
+	}
+	if request.Position == nil {
+		err = service.Remove(r.Context(), id, request.ExpectedGeneration)
+	} else if remover, ok := h.service.(interface {
+		RemoveFile(context.Context, int64, int, string) error
+	}); ok {
+		err = remover.RemoveFile(r.Context(), id, *request.Position, request.ExpectedGeneration)
+	} else {
+		err = clusterprofiles.ErrRemovalUnavailable
+	}
+	if err != nil {
+		switch {
+		case errors.Is(err, contexts.ErrGenerationChange):
+			api.WriteError(w, r, api.NewHTTPError(http.StatusConflict, api.CodeGenerationChanged, "The active context changed. Review the source before removing it.", nil, nil))
+		case errors.Is(err, clusterprofiles.ErrNotFound):
+			api.WriteError(w, r, api.NewHTTPError(http.StatusNotFound, api.CodeNotFound, "This kubeconfig is no longer listed.", nil, nil))
+		case errors.Is(err, clusterprofiles.ErrRemovalUnavailable):
+			api.WriteError(w, r, api.NewHTTPError(http.StatusServiceUnavailable, api.CodeFeatureUnavailable, "Kubeconfig removal is unavailable.", nil, nil))
+		default:
+			api.WriteError(w, r, api.NewHTTPError(http.StatusInternalServerError, api.CodeInternal, "The kubeconfig could not be removed.", nil, err))
+		}
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func profileHTTPError(err error) error {

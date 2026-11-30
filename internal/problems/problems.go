@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/fvmoraes/kubepeep/internal/services/podhealth"
 	corev1 "k8s.io/api/core/v1"
 )
 
@@ -50,13 +51,20 @@ func DetectPod(pod *corev1.Pod, now time.Time) []Problem {
 	if pod == nil || pod.Name == "" {
 		return nil
 	}
+	health := podhealth.Assess(pod, now)
+	if health.Transitional() {
+		return nil
+	}
 	result := make([]Problem, 0)
 	resource := Resource{Kind: "Pod", Namespace: pod.Namespace, Name: pod.Name}
 	add := func(severity Severity, reason, summary, source, container string) {
 		result = append(result, Problem{Resource: resource, Severity: severity, Reason: reason, Summary: summary, Source: source, Container: container, AgeSeconds: age(pod.CreationTimestamp.Time, now)})
 	}
-	if pod.Status.Phase == corev1.PodPending {
+	if health.ProblemReason == "Pending" {
 		add(SeverityWarning, "Pending", "Pod is pending.", "podStatus", "")
+	}
+	if health.ProblemReason == "Failed" {
+		add(SeverityCritical, "Failed", "Pod has failed.", "podStatus", "")
 	}
 	statuses := append(append(append([]corev1.ContainerStatus{}, pod.Status.InitContainerStatuses...), pod.Status.ContainerStatuses...), pod.Status.EphemeralContainerStatuses...)
 	for _, status := range statuses {
@@ -70,25 +78,43 @@ func DetectPod(pod *corev1.Pod, now time.Time) []Problem {
 				add(SeverityWarning, waiting.Reason, "Container configuration is invalid.", "containerWaiting", status.Name)
 			}
 		}
-		for _, terminated := range []*corev1.ContainerStateTerminated{status.State.Terminated, status.LastTerminationState.Terminated} {
+		previousTermination := status.LastTerminationState.Terminated
+		if status.Ready && status.State.Running != nil {
+			previousTermination = nil
+		}
+		for _, terminated := range []*corev1.ContainerStateTerminated{status.State.Terminated, previousTermination} {
 			if terminated != nil && terminated.Reason == "OOMKilled" {
 				add(SeverityCritical, "OOMKilled", "Container was terminated after exceeding its memory limit.", "containerTerminated", status.Name)
 				break
 			}
 		}
-		if status.RestartCount >= HighRestartThreshold {
+		if status.RestartCount >= HighRestartThreshold && health.ProblemReason != "" {
 			add(SeverityWarning, "HighRestarts", fmt.Sprintf("Container restarted %d times.", status.RestartCount), "containerStatus", status.Name)
 		} else if status.RestartCount > 0 {
 			add(SeverityInfo, "RecentRestart", fmt.Sprintf("Container restarted %d times.", status.RestartCount), "containerStatus", status.Name)
 		}
 	}
-	for _, condition := range pod.Status.Conditions {
-		if condition.Status != corev1.ConditionFalse {
-			continue
+	if !health.SuppressWarningEvents() {
+		for _, condition := range pod.Status.Conditions {
+			if condition.Status != corev1.ConditionFalse {
+				continue
+			}
+			reason := strings.ToLower(condition.Reason + " " + condition.Message)
+			if strings.Contains(reason, "probe") || strings.Contains(reason, "unhealthy") {
+				add(SeverityWarning, "ProbeFailed", "A readiness, liveness or startup probe is failing.", "condition", "")
+			}
 		}
-		reason := strings.ToLower(condition.Reason + " " + condition.Message)
-		if strings.Contains(reason, "probe") || strings.Contains(reason, "unhealthy") {
-			add(SeverityWarning, "ProbeFailed", "A readiness, liveness or startup probe is failing.", "condition", "")
+	}
+	if health.ProblemReason != "" && health.ProblemReason != "Pending" && health.ProblemReason != "Failed" {
+		hasCurrentProblem := false
+		for _, problem := range result {
+			if problem.Severity != SeverityInfo {
+				hasCurrentProblem = true
+				break
+			}
+		}
+		if !hasCurrentProblem {
+			add(SeverityWarning, health.ProblemReason, "Pod has a current health problem.", "podStatus", "")
 		}
 	}
 	return deduplicate(result)

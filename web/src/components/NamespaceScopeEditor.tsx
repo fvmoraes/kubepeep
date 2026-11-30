@@ -6,8 +6,8 @@ import {
   APIError,
   createNamespaceScope,
   deleteNamespaceScope,
-  getNamespaces,
-  getNamespaceScopes,
+  getNamespaceOptions,
+  getNamespaceScopeOptions,
   getSession,
   getStatus,
   setDefaultNamespaceScope,
@@ -30,6 +30,8 @@ interface NamespaceScopeFormProps {
   sessionError?: string | null
   onSessionRetry?: () => void
   scope?: NamespaceScope | null
+  suggestedName?: string
+  firstScope?: boolean
   onSaved?: (scope: NamespaceScope) => void
   onCancel?: () => void
 }
@@ -47,10 +49,23 @@ const emptyValidation: NamespaceScopeValidation = {
 // Large batch pastes stay responsive: chips render up to this cap and the
 // counters above always cover the whole input.
 const maximumPreviewChips = 300
+const namespacePickerPageSize = 100
 // Auto existence check (F0): the backend tries to list namespaces whenever
 // the identity permits it and reports checked/forbidden/unavailable — the
 // client never assumes either way. Debounced to one request per pause.
 const autoCheckDelayMs = 650
+
+const scopeModes = [
+  { value: 'all', label: 'All', description: 'Use all namespaces this identity can list.' },
+  { value: 'list', label: 'List', description: 'Choose one or more namespaces.' },
+] as const
+
+function suggestScopeName(scopes: NamespaceScope[]): string {
+  const usedNames = new Set(scopes.map((scope) => scope.name))
+  let number = scopes.length + 1
+  while (usedNames.has(`default-${number}`)) number += 1
+  return number === 1 ? 'default' : `default-${number}`
+}
 
 function messageFor(error: Error): string {
   return error instanceof APIError ? error.message : 'The local API is offline.'
@@ -63,25 +78,29 @@ function isValidationReport(value: unknown): value is NamespaceScopeValidation {
 function existenceNote(existence: NamespaceScopeValidation['existence'], validCount: number, notFoundCount: number): { tone: 'info' | 'amber'; text: string } | null {
   if (!existence.checked) {
     if (existence.reasonCode === 'NAMESPACE_LIST_FORBIDDEN') {
-      return { tone: 'amber', text: 'Namespace listing is denied for this identity — the list is still saved. KubePeep tried to list and will not assume the names exist.' }
+      return { tone: 'amber', text: 'Namespace listing is denied for this identity. You can still save names you enter manually.' }
     }
     if (existence.reasonCode === 'NAMESPACE_LIST_UNAVAILABLE') {
-      return { tone: 'amber', text: 'The cluster namespace list is unavailable right now — the list is still saved.' }
+      return { tone: 'amber', text: 'The cluster namespace list is unavailable. You can still save names you enter manually.' }
     }
     return null
   }
   return { tone: 'info', text: `Existence verified against the cluster: ${validCount} found${notFoundCount > 0 ? `, ${notFoundCount} not found` : ''}.` }
 }
 
-export function NamespaceScopeForm({ selection, csrfToken, sessionError, onSessionRetry, scope = null, onSaved, onCancel }: NamespaceScopeFormProps) {
-  const [name, setName] = useState(scope?.name ?? '')
-  const [mode, setMode] = useState<NamespaceScopeMode>(scope?.mode ?? 'single')
+export function NamespaceScopeForm({ selection, csrfToken, sessionError, onSessionRetry, scope = null, suggestedName = 'default', firstScope = false, onSaved, onCancel }: NamespaceScopeFormProps) {
+  const [name, setName] = useState<string | null>(scope?.name ?? null)
+  const [mode, setMode] = useState<Exclude<NamespaceScopeMode, 'single'>>(scope?.mode === 'all' ? 'all' : 'list')
   const [rawInput, setRawInput] = useState(scope ? scope.namespaces.join('\n') : '')
   const [defaultNamespace, setDefaultNamespace] = useState(scope?.defaultNamespace ?? selection.defaultNamespace ?? '')
   const [serverValidation, setServerValidation] = useState<NamespaceScopeValidation | null>(null)
   const [autoCheckState, setAutoCheckState] = useState<'idle' | 'running' | 'error'>('idle')
-  const [modeSwitched, setModeSwitched] = useState(false)
   const [pickerFilter, setPickerFilter] = useState('')
+  const [pickerLimit, setPickerLimit] = useState(namespacePickerPageSize)
+  const [wizardStep, setWizardStep] = useState<'scope' | 'namespaces'>('scope')
+  const [manualEntry, setManualEntry] = useState(false)
+  const wizardHeading = useRef<HTMLHeadingElement>(null)
+  const focusWizardHeading = useRef(false)
   const editing = scope !== null
   const inFlightRef = useRef<AbortController | null>(null)
   const payloadRef = useRef('')
@@ -110,42 +129,31 @@ export function NamespaceScopeForm({ selection, csrfToken, sessionError, onSessi
       ? defaultNamespace
       : (shownValidation.valid[0] ?? '')
 
-  const updateMode = (value: NamespaceScopeMode) => {
+  const updateMode = (value: typeof mode) => {
     setMode(value)
     setServerValidation(null)
-    setModeSwitched(false)
+    setAutoCheckState('idle')
   }
 
   const updateRawInput = (value: string) => {
     setRawInput(value)
     setServerValidation(null)
-    if (value.trim() === '') setAutoCheckState('idle')
-    // Bulk journey (F0/U12): pasting several names in the default single mode
-    // must not strand the operator behind a disabled save button.
-    if (mode === 'single') {
-      try {
-        if (parseNamespaceInput(value).validCount > 1) {
-          setMode('list')
-          setModeSwitched(true)
-        }
-      } catch {
-        // Structured-parse errors surface through parsed.error.
-      }
-    }
+    setAutoCheckState('idle')
   }
 
-  const removeItem = (item: string) => {
-    const remaining = [
-      ...parsed.validation.valid.filter((candidate) => candidate !== item),
-      ...parsed.validation.invalid.map((candidate) => candidate.input).filter((candidate) => candidate !== item),
-    ]
-    updateRawInput(remaining.join('\n'))
+  const toggleItem = (item: string, remove: boolean) => {
+    const entries = [...parsed.validation.valid, ...parsed.validation.invalid.map(({ input }) => input)]
+    const updated = remove ? entries.filter((entry) => entry !== item) : [...entries, item]
+    const structured = 'format' in parsed.validation && (parsed.validation.format === 'json' || parsed.validation.format === 'yaml')
+    updateRawInput(structured ? JSON.stringify(updated) : updated.join('\n'))
   }
+  const removeItem = (item: string) => toggleItem(item, true)
 
   const requestBody = () => ({
     clusterProfileId: selection.clusterProfileId,
-    name: name.trim() || undefined,
     context: selection.context,
+    expectedGeneration: selection.generation,
+    name: effectiveName.trim(),
     mode,
     ...(mode === 'all' ? {} : { rawInput, defaultNamespace: effectiveDefaultNamespace || null }),
   })
@@ -163,8 +171,8 @@ export function NamespaceScopeForm({ selection, csrfToken, sessionError, onSessi
   // list for picking; otherwise the manual paste flow remains the primary
   // path. The client never assumes — the endpoint answers for itself.
   const clusterNamespaces = useQuery({
-    queryKey: ['cluster-namespaces', selection.clusterProfileId, selection.context],
-    queryFn: ({ signal }) => getNamespaces({ limit: 500 }, signal),
+    queryKey: ['cluster-namespace-options', selection.generation],
+    queryFn: ({ signal }) => getNamespaceOptions(signal, selection.generation),
     staleTime: 60_000,
     retry: false,
   })
@@ -185,24 +193,24 @@ export function NamespaceScopeForm({ selection, csrfToken, sessionError, onSessi
     mutationFn: () => editing
       ? updateNamespaceScope(scope.id, {
         ...requestBody(),
-        name: effectiveName,
         version: scope.version,
-        expectedGeneration: selection.generation,
       }, csrfToken!)
-      : createNamespaceScope({ ...requestBody(), name: effectiveName }, csrfToken!),
-    onSuccess: (scope) => {
+      : createNamespaceScope(requestBody(), csrfToken!),
+    onSuccess: (savedScope) => {
       inFlightRef.current?.abort()
       payloadRef.current = ''
-      setName('')
-      setRawInput('')
-      setDefaultNamespace('')
-      setPickerFilter('')
-      setServerValidation(null)
       setAutoCheckState('idle')
-      setModeSwitched(false)
-      setMode('single')
+      if (!editing && !firstScope) {
+        setName(null)
+        setRawInput('')
+        setDefaultNamespace('')
+        setPickerFilter('')
+        setPickerLimit(namespacePickerPageSize)
+        setServerValidation(null)
+        setMode('list')
+      }
       validation.reset()
-      onSaved?.(scope)
+      onSaved?.(savedScope)
     },
   })
 
@@ -241,14 +249,9 @@ export function NamespaceScopeForm({ selection, csrfToken, sessionError, onSessi
   }, [checkPayload, csrfToken, mode, parsed.error, parsed.validation])
 
   const shownModeError = parsed.error ?? validateNamespaceMode(mode, shownValidation)
-
-  // Auto-suggest the scope name from the first valid namespace (derived, not
-  // synced) so the save button is never stranded on an invisible requirement
-  // (F0/U12). An empty field always shows the suggestion — the backend
-  // forbids empty names, so this can only help.
-  const effectiveName = name !== '' ? name : (shownValidation.valid[0] ?? '')
-  const nameError = effectiveName.trim() === '' ? 'Scope name is required — for example: Finance workloads.' : null
-  const hasInput = name.trim() !== '' || rawInput.trim() !== '' || mode === 'all'
+  const effectiveName = name ?? suggestedName
+  const nameError = effectiveName.trim() === '' ? 'Enter a name for this scope.' : null
+  const hasInput = name !== null || rawInput.trim() !== '' || mode === 'all'
 
   const canContactServer = csrfToken !== null && !validation.isPending && !save.isPending
   const canValidate = canContactServer && shownModeError === null && mode !== 'all' && parsed.validation.valid.length > 0
@@ -260,57 +263,122 @@ export function NamespaceScopeForm({ selection, csrfToken, sessionError, onSessi
   const notFoundCount = shownValidation.invalid.filter((entry) => entry.code === 'NAMESPACE_NOT_FOUND').length
   const existence = existenceNote(shownValidation.existence, shownValidation.validCount, notFoundCount)
 
+  const showScopeSettings = !firstScope || wizardStep === 'scope'
+  const showNamespaceSettings = !firstScope || wizardStep === 'namespaces'
+  const hasPicker = clusterNamespaces.isSuccess && clusterNamespaceItems.length > 0
+  const showManualInput = !firstScope || manualEntry || (!hasPicker && !clusterNamespaces.isPending)
+  const showPreviews = !firstScope || showManualInput || shownValidation.invalidCount > 0
+  const moveToStep = (step: typeof wizardStep) => {
+    focusWizardHeading.current = true
+    setWizardStep(step)
+  }
+
+  useEffect(() => {
+    if (!focusWizardHeading.current) return
+    focusWizardHeading.current = false
+    wizardHeading.current?.focus({ preventScroll: true })
+  }, [wizardStep])
+
+  const namespacePicker = hasPicker ? (
+    <div className="grid gap-2 rounded-md border border-kp-overlay-0 bg-kp-surface-1 p-2.5" aria-label="Namespaces in this cluster">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="text-content font-semibold text-kp-text">Namespaces in this cluster ({clusterNamespaceItems.length})</span>
+        <Input aria-label="Filter cluster namespaces" value={pickerFilter} maxLength={63} placeholder="Filter namespaces…" className="w-44" onChange={(event) => {
+          setPickerFilter(event.target.value)
+          setPickerLimit(namespacePickerPageSize)
+        }} />
+      </div>
+      <div className="grid max-h-36 content-start gap-1 overflow-y-auto">
+        {listedNamespaces.slice(0, pickerLimit).map((namespace) => {
+          const picked = shownValidation.valid.includes(namespace.name)
+          return (
+            <button
+              key={namespace.name}
+              type="button"
+              aria-pressed={picked}
+              disabled={parsed.error !== null}
+              onClick={() => toggleItem(namespace.name, picked)}
+              className={`control flex items-center justify-between gap-2 px-2 text-left text-content transition-colors disabled:opacity-50 ${picked ? 'bg-kp-accent-bg font-bold text-kp-mauve' : 'text-kp-subtext hover:bg-kp-surface-3 hover:text-kp-text'}`}
+            >
+              <span className="truncate">{namespace.name}</span>
+              {picked ? <span aria-hidden="true">✓</span> : null}
+            </button>
+          )
+        })}
+        {listedNamespaces.length === 0 ? <p className="m-0 px-2 py-1 text-content text-kp-overlay-text">No namespace matches this filter.</p> : null}
+      </div>
+      {listedNamespaces.length > pickerLimit ? <Button type="button" variant="secondary" className="justify-self-start" onClick={() => setPickerLimit((limit) => limit + namespacePickerPageSize)}>Show more namespaces</Button> : null}
+      <p className="m-0 text-content text-kp-overlay-text" aria-live="polite">{shownValidation.validCount} selected</p>
+    </div>
+  ) : null
+
   return (
     <Card aria-labelledby="scope-editor-title">
       <CardContent className="grid gap-4 p-4">
         <CardHeader>
           <div>
-            <h1 id="scope-editor-title" className="text-title text-kp-text">{editing ? `Edit ${scope.name}` : 'Create a namespace scope'}</h1>
-            <p className="mt-0.5 text-content text-kp-overlay-text">Paste the namespaces you work with, review the parsed list, and save once. Saving is local: it never creates Kubernetes objects.</p>
+            <h1 id="scope-editor-title" className="text-title text-kp-text">{editing ? `Edit ${scope.name}` : firstScope ? 'Create your first namespace scope' : 'Create a namespace scope'}</h1>
+            <p className="mt-0.5 text-content text-kp-overlay-text wrap-anywhere">
+              {firstScope ? <>This scope will open by default in <strong className="text-kp-text">{selection.context}</strong>.</> : 'Choose which namespaces to use in this context.'}
+            </p>
           </div>
-          <span className="text-content text-kp-overlay-text">{selection.generation}</span>
         </CardHeader>
 
-        <div className="grid gap-3 md:grid-cols-[minmax(100px,0.6fr)_minmax(160px,1fr)_minmax(180px,1.4fr)]" aria-label="Scope origin">
-          <label className="grid gap-1"><span className="text-column uppercase tracking-wider text-kp-overlay-text">Profile</span><Input aria-label="Scope cluster profile" value={String(selection.clusterProfileId)} readOnly /></label>
-          <label className="grid gap-1"><span className="text-column uppercase tracking-wider text-kp-overlay-text">Context</span><Input aria-label="Scope context" value={selection.context} readOnly /></label>
-          <label className="grid gap-1"><span className="text-column uppercase tracking-wider text-kp-overlay-text">Name <span aria-hidden="true" className="text-kp-red">*</span></span><Input aria-label="Scope name" aria-invalid={hasInput && nameError !== null} value={effectiveName} maxLength={120} onChange={(event) => setName(event.target.value)} placeholder="Finance workloads" /></label>
-        </div>
+        {firstScope ? (
+          <h2 ref={wizardHeading} tabIndex={-1} className="m-0 text-heading text-kp-text">
+            {showScopeSettings ? 'Step 1 of 2 · Name and mode' : 'Step 2 of 2 · Namespaces'}
+          </h2>
+        ) : null}
 
-        <fieldset className="m-0 flex flex-wrap items-center gap-2 border-0 p-0">
-          <legend className="mb-1.5 w-full text-column uppercase tracking-wider text-kp-overlay-text">Mode</legend>
-          {(['single', 'list', 'all'] as const).map((candidate) => (
-            <label key={candidate} className="relative">
-              <input type="radio" name="scope-mode" value={candidate} checked={mode === candidate} onChange={() => updateMode(candidate)} className="peer absolute opacity-0 pointer-events-none" />
-              <span className={`control inline-flex min-w-16 items-center justify-center border px-2 text-content cursor-pointer transition-colors peer-focus-visible:outline-2 peer-focus-visible:outline-kp-mauve peer-focus-visible:outline-offset-1 ${mode === candidate ? 'border-kp-accent-border bg-kp-accent-bg text-kp-mauve font-bold' : 'border-kp-overlay-1 bg-kp-surface-1 text-kp-subtext hover:bg-kp-surface-3 hover:border-kp-overlay-3 hover:text-kp-text'}`}>{candidate}</span>
-            </label>
-          ))}
-          <small className="w-full text-content text-kp-overlay-text">single: exactly one namespace · list: the pasted set · all: everything the identity may list (stored as no wildcard).</small>
-        </fieldset>
-
-        {mode === 'all' ? (
-          <div className="rounded-r-md border-l-2 border-kp-yellow-border bg-kp-yellow-bg px-3 py-2.5 text-content text-kp-yellow leading-relaxed" role="note">
-            All mode stores no wildcard. The backend will activate only namespaces returned by Kubernetes after confirming list permission.
+        {showScopeSettings ? <>
+          <div className={firstScope ? 'grid max-w-[420px] gap-3' : 'grid gap-3 md:grid-cols-[minmax(180px,1.4fr)_minmax(100px,0.6fr)_minmax(160px,1fr)]'} aria-label="Scope origin">
+            <label className="grid gap-1"><span className="text-content font-semibold text-kp-text">Scope name</span><Input aria-invalid={hasInput && nameError !== null} value={effectiveName} maxLength={120} onChange={(event) => setName(event.target.value)} required /></label>
+            {!firstScope ? <>
+              <label className="grid gap-1"><span className="text-content text-kp-overlay-text">Profile</span><Input aria-label="Scope cluster profile" value={String(selection.clusterProfileId)} readOnly /></label>
+              <label className="grid gap-1"><span className="text-content text-kp-overlay-text">Context</span><Input aria-label="Scope context" value={selection.context} readOnly /></label>
+            </> : null}
           </div>
-        ) : (
+
+          <fieldset className="m-0 grid max-w-[620px] grid-cols-1 gap-2 border-0 p-0 sm:grid-cols-2">
+            <legend className="mb-1.5 text-content font-semibold text-kp-text">Mode</legend>
+            {scopeModes.map(({ value, label, description }) => (
+              <label key={value} className="relative">
+                <input type="radio" name="scope-mode" value={value} checked={mode === value} disabled={value === 'all' && clusterListDenied} onChange={() => updateMode(value)} aria-labelledby={`scope-mode-${value}-label`} aria-describedby={`scope-mode-${value}-description`} className="peer absolute opacity-0 pointer-events-none" />
+                <span className={`grid gap-0.5 rounded-md border px-3 py-2 text-content transition-colors peer-disabled:cursor-not-allowed peer-disabled:opacity-60 peer-enabled:cursor-pointer peer-focus-visible:outline-2 peer-focus-visible:outline-kp-mauve peer-focus-visible:outline-offset-1 ${mode === value ? 'border-kp-accent-border bg-kp-accent-bg' : 'border-kp-overlay-1 bg-kp-surface-1 peer-enabled:hover:border-kp-overlay-3'}`}>
+                  <strong id={`scope-mode-${value}-label`} className={mode === value ? 'text-kp-mauve' : 'text-kp-text'}>{label}</strong>
+                  <small id={`scope-mode-${value}-description`} className="text-content text-kp-overlay-text">{value === 'all' && clusterListDenied ? 'Namespace listing is denied for this identity.' : description}</small>
+                </span>
+              </label>
+            ))}
+          </fieldset>
+        </> : null}
+
+        {showNamespaceSettings && mode === 'all' ? (
+          <p className="m-0 max-w-2xl rounded-md border border-kp-overlay-0 bg-kp-surface-1 px-3 py-2.5 text-content text-kp-subtext" role="note">
+            {firstScope ? <>The default scope <strong className="text-kp-text">{effectiveName}</strong> will use all namespaces returned by Kubernetes. </> : 'This scope uses all namespaces returned by Kubernetes. '}
+            Namespace listing must be allowed for this identity.
+          </p>
+        ) : null}
+        {showNamespaceSettings && mode === 'list' ? (
           <>
+            {firstScope ? namespacePicker : null}
+            {firstScope && !hasPicker && clusterNamespaces.isPending && !manualEntry ? <LoadingState label="Loading namespaces…" layout="inline" /> : null}
+            {firstScope && (hasPicker || clusterNamespaces.isPending) ? (
+              <Button variant="secondary" className="justify-self-start" aria-expanded={showManualInput} onClick={() => setManualEntry(!manualEntry)}>{manualEntry ? 'Hide manual entry' : 'Enter names manually'}</Button>
+            ) : null}
+            {showManualInput ? <>
             <label className="grid gap-1">
-              <span className="text-column uppercase tracking-wider text-kp-overlay-text">Namespace input</span>
+              <span className="text-content font-semibold text-kp-text">Namespace input</span>
               <textarea
                 aria-label="Namespace input"
                 value={rawInput}
                 onChange={(event) => updateRawInput(event.target.value)}
-                rows={8}
+                rows={firstScope ? 3 : 6}
                 placeholder={'payments, billing\ninvoices; observability\ncore'}
                 spellCheck={false}
-                className="min-h-[150px] w-full rounded-md border border-kp-overlay-0 bg-kp-crust px-2.5 py-2 text-content text-kp-text leading-relaxed focus:border-kp-mauve focus:shadow-focus focus:outline-none resize-y"
+                className="w-full resize-y rounded-md border border-kp-overlay-0 bg-kp-crust px-2.5 py-2 text-content leading-relaxed text-kp-text focus:border-kp-mauve focus:shadow-focus focus:outline-none"
               />
             </label>
-            {rawInput.trim() === '' ? (
-              <p className="m-0 rounded-r-md border-l-2 border-kp-blue-border bg-kp-blue-bg px-3 py-2 text-content leading-relaxed text-kp-subtext" role="note">
-                Type or paste your real namespace names in the field above — the gray text there is only an example template. Names appear as chips below with live counters.
-              </p>
-            ) : null}
             <details className="rounded-md border border-kp-overlay-0 bg-kp-surface-1 px-3 py-2">
               <summary className="cursor-pointer text-content text-kp-sky">How to format the list</summary>
               <div className="mt-2 grid gap-1.5 text-content leading-relaxed text-kp-subtext">
@@ -322,48 +390,23 @@ export function NamespaceScopeForm({ selection, csrfToken, sessionError, onSessi
                 <p className="m-0">Lowercase letters, digits, hyphens; 1–63 characters. Invalid names block saving — click a red chip to remove it. Duplicates and empty entries are dropped automatically.</p>
               </div>
             </details>
-            {clusterNamespaces.isSuccess && clusterNamespaceItems.length > 0 ? (
-              <div className="grid gap-2 rounded-md border border-kp-overlay-0 bg-kp-surface-1 p-2.5" aria-label="Namespaces in this cluster">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-column uppercase tracking-wider text-kp-overlay-text">Namespaces in this cluster ({clusterNamespaceItems.length})</span>
-                  <Input aria-label="Filter cluster namespaces" value={pickerFilter} maxLength={63} placeholder="Filter…" className="w-44" onChange={(event) => setPickerFilter(event.target.value)} />
-                </div>
-                <div className="grid max-h-44 content-start gap-1 overflow-y-auto">
-                  {listedNamespaces.map((namespace) => {
-                    const picked = shownValidation.valid.includes(namespace.name)
-                    return (
-                      <button
-                        key={namespace.name}
-                        type="button"
-                        aria-pressed={picked}
-                        onClick={() => picked ? removeItem(namespace.name) : updateRawInput(rawInput === '' ? namespace.name : `${rawInput}\n${namespace.name}`)}
-                        className={`control flex items-center justify-between gap-2 px-2 text-left text-content transition-colors ${picked ? 'bg-kp-accent-bg text-kp-mauve font-bold' : 'text-kp-subtext hover:bg-kp-surface-3 hover:text-kp-text'}`}
-                      >
-                        <span className="truncate">{namespace.name}</span>
-                        {picked ? <span aria-hidden="true">✓</span> : null}
-                      </button>
-                    )
-                  })}
-                  {listedNamespaces.length === 0 ? <p className="m-0 px-2 py-1 text-content text-kp-overlay-text">No namespace matches this filter.</p> : null}
-                  {clusterNamespaceItems.length >= 500 ? <p className="m-0 px-2 py-1 text-column text-kp-overlay-text">Showing the first 500 — filter above or paste the names manually.</p> : null}
-                </div>
-              </div>
-            ) : null}
-            {clusterListDenied ? (
-              <p className="m-0 text-content text-kp-overlay-text" role="note">Namespace listing is denied for this identity — type or paste the names manually.</p>
+            </> : null}
+            {!firstScope ? namespacePicker : null}
+            {clusterListDenied && !existence ? (
+              <p className="m-0 text-content text-kp-overlay-text" role="note">Namespace listing is denied for this identity. Enter the names manually.</p>
             ) : null}
           </>
-        )}
+        ) : null}
 
-        <div className="grid grid-cols-2 gap-2 md:grid-cols-4" aria-label="Namespace validation counters">
+        {showNamespaceSettings && showPreviews ? <div className="grid grid-cols-2 gap-2 md:grid-cols-4" aria-label="Namespace validation counters">
           <div className="rounded-lg border border-kp-overlay-0 bg-kp-surface-1 px-2.5 py-2"><strong className="block text-title text-kp-text">{shownValidation.validCount}</strong><span className="block text-column uppercase tracking-wider text-kp-overlay-text">valid</span></div>
           <div className="rounded-lg border border-kp-overlay-0 bg-kp-surface-1 px-2.5 py-2"><strong className="block text-title text-kp-text">{shownValidation.duplicateCount}</strong><span className="block text-column uppercase tracking-wider text-kp-overlay-text">duplicates removed</span></div>
           <div className="rounded-lg border border-kp-overlay-0 bg-kp-surface-1 px-2.5 py-2"><strong className="block text-title text-kp-text">{shownValidation.discardedEmptyCount}</strong><span className="block text-column uppercase tracking-wider text-kp-overlay-text">empty removed</span></div>
           <div className="rounded-lg border border-kp-overlay-0 bg-kp-surface-1 px-2.5 py-2"><strong className="block text-title text-kp-text">{shownValidation.invalidCount}</strong><span className="block text-column uppercase tracking-wider text-kp-overlay-text">invalid</span></div>
-        </div>
+        </div> : null}
 
-        {mode !== 'all' && (parsed.validation.valid.length > 0 || parsed.validation.invalid.length > 0) ? (
-          <div className="flex min-w-0 flex-wrap gap-1.5" aria-label="Parsed namespaces">
+        {showNamespaceSettings && showPreviews && mode === 'list' && (parsed.validation.valid.length > 0 || parsed.validation.invalid.length > 0) ? (
+          <div className={`flex min-w-0 flex-wrap content-start gap-1.5 ${firstScope ? 'max-h-24 overflow-y-auto' : ''}`} aria-label="Parsed namespaces">
             {shownValidation.valid.slice(0, maximumPreviewChips).map((namespace) => (
               <button key={`valid-${namespace}`} type="button" className="control inline-flex max-w-full items-center gap-1.5 border border-kp-blue-border bg-kp-blue-bg px-2 text-content text-kp-sky cursor-pointer hover:border-kp-overlay-3" onClick={() => removeItem(namespace)} aria-label={`Remove namespace ${namespace}`} title={`Remove namespace ${namespace}`}>
                 <span className="truncate">{namespace}</span><span aria-hidden="true">×</span>
@@ -376,43 +419,42 @@ export function NamespaceScopeForm({ selection, csrfToken, sessionError, onSessi
             ))}
           </div>
         ) : null}
-        {mode !== 'all' && shownValidation.valid.length + shownValidation.invalid.length > maximumPreviewChips ? (
+        {showNamespaceSettings && showPreviews && mode === 'list' && shownValidation.valid.length + shownValidation.invalid.length > maximumPreviewChips ? (
           <p className="m-0 text-content text-kp-overlay-text" role="note">
             Showing the first {maximumPreviewChips} of {shownValidation.validCount + shownValidation.invalidCount} entries; the counters above cover the whole input.
           </p>
         ) : null}
 
-        <label className="grid min-w-0 max-w-[340px] gap-1">
-          <span className="text-column uppercase tracking-wider text-kp-overlay-text">Default namespace</span>
+        {showNamespaceSettings && (!firstScope || mode === 'list' && shownValidation.validCount > 1) ? <label className="grid min-w-0 max-w-[340px] gap-1">
+          <span className="text-content font-semibold text-kp-text">Default namespace</span>
           <Select aria-label="Default namespace" value={effectiveDefaultNamespace} onChange={(event) => setDefaultNamespace(event.target.value)} disabled={shownValidation.valid.length === 0}>
             <option value="">Choose a valid namespace</option>
             {shownValidation.valid.map((namespace) => <option key={namespace} value={namespace}>{namespace}</option>)}
           </Select>
-        </label>
+        </label> : null}
 
-        {modeSwitched ? <p className="m-0 text-content text-kp-sky" role="status">Switched to list mode: more than one namespace was entered.</p> : null}
-        {mode !== 'all' && autoCheckState === 'running' ? <p className="m-0 text-content text-kp-overlay-text" role="status">Checking the names against the cluster…</p> : null}
-        {mode !== 'all' && autoCheckState === 'error' && rawInput.trim() !== '' ? <p className="m-0 text-content text-kp-yellow" role="status">The automatic cluster check could not run — use “Validate with cluster” to retry.</p> : null}
-        {existence ? (
+        {showNamespaceSettings && mode === 'list' && autoCheckState === 'running' ? <p className="m-0 text-content text-kp-overlay-text" role="status">Checking the names against the cluster…</p> : null}
+        {showNamespaceSettings && mode === 'list' && autoCheckState === 'error' && rawInput.trim() !== '' ? <p className="m-0 text-content text-kp-yellow" role="status">The automatic cluster check could not run. Use Validate with cluster to retry.</p> : null}
+        {showNamespaceSettings && existence && (!firstScope || !hasPicker || manualEntry || notFoundCount > 0) ? (
           <p className={`m-0 rounded-r-md border-l-2 px-3 py-2 text-content leading-relaxed ${existence.tone === 'amber' ? 'border-kp-yellow-border bg-kp-yellow-bg text-kp-yellow' : 'border-kp-blue-border bg-kp-blue-bg text-kp-subtext'}`} role="status">
             {existence.text}
           </p>
         ) : null}
-        {serverValidation?.existence.checked === false && serverValidation.existence.reasonCode !== 'LOCAL_VALIDATION_ONLY' ? (
+        {!firstScope && serverValidation?.existence.checked === false && serverValidation.existence.reasonCode !== 'LOCAL_VALIDATION_ONLY' ? (
           <p className="m-0 text-content text-kp-overlay-text" role="status">Existence was not checked: {serverValidation.existence.reasonCode ?? 'permission unavailable'}.</p>
         ) : null}
         {validation.isError ? <p className="m-0 text-content text-kp-red" role="alert">{messageFor(validation.error)}</p> : null}
         {save.isError ? <p className="m-0 text-content text-kp-red" role="alert">{messageFor(save.error)}</p> : null}
-        {save.isSuccess ? <p className="m-0 text-content text-kp-green" role="status">Scope “{save.data.name}” was {editing ? 'updated' : 'saved'}.</p> : null}
+        {!firstScope && save.isSuccess ? <p className="m-0 text-content text-kp-green" role="status">Scope “{save.data.name}” was {editing ? 'updated' : 'saved'}.</p> : null}
 
-        {hasInput && shownModeError ? <p className="m-0 text-content text-kp-red" role="alert">{shownModeError}</p> : null}
+        {showNamespaceSettings && rawInput.trim() !== '' && shownModeError ? <p className="m-0 text-content text-kp-red" role="alert">{shownModeError}</p> : null}
         {allModeBlocked ? (
           <p className="m-0 rounded-r-md border-l-2 border-kp-yellow-border bg-kp-yellow-bg px-3 py-2 text-content leading-relaxed text-kp-yellow" role="alert">
-            All mode requires namespace listing, which is denied for this identity on this cluster — the save would always fail. Use <strong>list</strong> mode and type the namespace names manually.
+            This identity cannot list all namespaces. Choose <strong>List</strong> and enter the names manually.
           </p>
         ) : null}
         {hasInput && nameError ? <p className="m-0 text-content text-kp-red" role="alert">{nameError}</p> : null}
-        {shownValidation.invalid.some((entry) => entry.code === 'NAMESPACE_NOT_FOUND') ? (
+        {showNamespaceSettings && notFoundCount > 0 ? (
           <p className="m-0 rounded-r-md border-l-2 border-kp-yellow-border bg-kp-yellow-bg px-3 py-2 text-content leading-relaxed text-kp-yellow" role="note">
             Names marked <strong>not found</strong> do not exist in the cluster above — click their chips to remove them, or switch to the right cluster. Saving stays blocked while they are listed.
           </p>
@@ -423,17 +465,22 @@ export function NamespaceScopeForm({ selection, csrfToken, sessionError, onSessi
             {onSessionRetry ? <Button variant="secondary" onClick={onSessionRetry}>Retry session</Button> : null}
           </div>
         ) : null}
-        {!csrfToken && !sessionError ? <p className="m-0 text-content text-kp-overlay-text" role="status">Saving unlocks when the local session is ready.</p> : null}
+        {showNamespaceSettings && !csrfToken && !sessionError ? <p className="m-0 text-content text-kp-overlay-text" role="status">Connecting to the local session…</p> : null}
 
         <div className="flex flex-wrap justify-end gap-2">
-          {editing ? <Button variant="secondary" onClick={() => onCancel?.()} disabled={save.isPending}>Cancel edit</Button> : null}
-          <Button variant="secondary" onClick={() => updateRawInput('')} disabled={mode === 'all' || rawInput === ''}>Clear</Button>
-          <Button variant="secondary" onClick={() => validation.mutate()} disabled={!canValidate}>
-            {validation.isPending ? 'Validating…' : 'Validate with cluster'}
-          </Button>
-          <Button onClick={() => save.mutate()} disabled={!canSave} title={canSave ? undefined : (shownModeError ?? 'Waiting for the local session.')}>
-            {save.isPending ? (editing ? 'Updating…' : 'Saving…') : (editing ? 'Update scope' : 'Save scope')}
-          </Button>
+          {firstScope && showScopeSettings ? (
+            <Button onClick={() => moveToStep('namespaces')} disabled={nameError !== null || allModeBlocked}>Continue</Button>
+          ) : <>
+            {firstScope ? <Button variant="secondary" className="mr-auto" onClick={() => moveToStep('scope')} disabled={save.isPending}>Back</Button> : null}
+            {editing ? <Button variant="secondary" onClick={() => onCancel?.()} disabled={save.isPending}>Cancel edit</Button> : null}
+            {(!firstScope || manualEntry) ? <Button variant="secondary" onClick={() => updateRawInput('')} disabled={mode === 'all' || rawInput === ''}>Clear</Button> : null}
+            {(!firstScope || showManualInput && mode === 'list') ? <Button variant="secondary" onClick={() => validation.mutate()} disabled={!canValidate}>
+              {validation.isPending ? 'Validating…' : 'Validate with cluster'}
+            </Button> : null}
+            <Button onClick={() => save.mutate()} disabled={!canSave} title={canSave ? undefined : (nameError ?? shownModeError ?? 'Waiting for the local session.')}>
+              {save.isPending ? (editing ? 'Updating…' : 'Saving…') : editing ? 'Update scope' : firstScope ? 'Create default scope' : 'Save scope'}
+            </Button>
+          </>}
         </div>
       </CardContent>
     </Card>
@@ -446,11 +493,12 @@ export function NamespaceScopeEditor() {
   const [deleteScopeId, setDeleteScopeId] = useState<number | null>(null)
   const [replacementScopeId, setReplacementScopeId] = useState<number | null>(null)
   const [returnToSetup, setReturnToSetup] = useState(false)
+  const [firstCreated, setFirstCreated] = useState<NamespaceScope | null>(null)
   const status = useQuery({ queryKey: ['local-status'], queryFn: ({ signal }) => getStatus(signal), staleTime: 15_000, retry: false })
   const session = useQuery({ queryKey: ['session'], queryFn: ({ signal }) => getSession(signal), staleTime: 5 * 60_000, retry: false })
   const scopes = useQuery({
     queryKey: ['namespace-scopes', status.data?.selection?.generation],
-    queryFn: ({ signal }) => getNamespaceScopes({ limit: 100 }, signal),
+    queryFn: ({ signal }) => getNamespaceScopeOptions(signal),
     enabled: status.data?.selection !== null && status.data?.selection !== undefined,
     retry: false,
   })
@@ -505,8 +553,36 @@ export function NamespaceScopeEditor() {
   if (!selection) {
     return <StatePanel kind="empty" title="Select a context first">Namespace scopes are always bound to an explicit cluster profile and context.</StatePanel>
   }
+  if (scopes.isPending) {
+    return <StatePanel kind="loading" title="Loading namespace scopes">Checking for saved scopes in this context.</StatePanel>
+  }
+  if (scopes.isError) {
+    return <StatePanel kind="error" title="Could not load namespace scopes" action={<Button onClick={() => void scopes.refetch()}>Retry</Button>}>Try loading the saved scopes again.</StatePanel>
+  }
 
-  const scopeList = scopes.data ?? []
+  const scopeList = scopes.data
+  const selectionKey = `${selection.clusterProfileId}:${selection.context}`
+  const sessionError = session.isError ? 'Could not establish a local session. Retry before saving.' : null
+  const retrySession = () => void queryClient.invalidateQueries({ queryKey: ['session'] })
+  if (scopeList.length === 0) {
+    return (
+      <div className="max-w-[720px]">
+        <NamespaceScopeForm
+          key={`${selectionKey}:first`}
+          selection={selection}
+          csrfToken={session.data?.csrfToken ?? null}
+          sessionError={sessionError}
+          onSessionRetry={retrySession}
+          firstScope
+          onSaved={(created) => {
+            setFirstCreated(created)
+            void reconcile()
+          }}
+        />
+      </div>
+    )
+  }
+
   const editingScope = scopeList.find((scope) => scope.id === editingScopeId) ?? null
   const deleteTarget = scopeList.find((scope) => scope.id === deleteScopeId) ?? null
   const deletingActive = deleteTarget?.id === selection.scopeId
@@ -518,13 +594,17 @@ export function NamespaceScopeEditor() {
 
   return (
     <div className="grid max-w-[1040px] gap-4">
+      {firstCreated && scopeList.some((scope) => scope.id === firstCreated.id && scope.clusterProfileId === firstCreated.clusterProfileId && scope.context === firstCreated.context) ? (
+        <p className="m-0 text-content text-kp-green" role="status">Scope “{firstCreated.name}” was saved{firstCreated.isDefault ? ' as the default' : ''}.</p>
+      ) : null}
       <NamespaceScopeForm
-        key={editingScope ? `edit-${editingScope.id}-${editingScope.version}` : 'create'}
+        key={editingScope ? `edit-${editingScope.id}-${editingScope.version}` : `${selectionKey}:create`}
         selection={selection}
         csrfToken={session.data?.csrfToken ?? null}
-        sessionError={session.isError ? 'The local session could not be established — save is disabled until it succeeds.' : null}
-        onSessionRetry={() => queryClient.invalidateQueries({ queryKey: ['session'] })}
+        sessionError={sessionError}
+        onSessionRetry={retrySession}
         scope={editingScope}
+        suggestedName={suggestScopeName(scopeList)}
         onCancel={() => setEditingScopeId(null)}
         onSaved={() => void reconcile()}
       />
@@ -536,9 +616,6 @@ export function NamespaceScopeEditor() {
               <p className="mt-0.5 text-content text-kp-overlay-text">Choose exactly one default for this context. It opens automatically whenever this context becomes active.</p>
             </div>
           </CardHeader>
-          {scopes.isPending ? <LoadingState label="Loading saved scopes…" layout="inline" /> : null}
-          {scopes.isError ? <p className="m-0 text-content text-kp-red" role="status">Saved scopes are temporarily unavailable.</p> : null}
-          {scopeList.length === 0 && scopes.isSuccess ? <p className="m-0 text-content text-kp-overlay-text">No saved scopes for this local installation.</p> : null}
           {scopeList.length > 0 && !scopeList.some((scope) => scope.isDefault) ? (
             <p className="m-0 rounded-r-md border-l-2 border-kp-yellow-border bg-kp-yellow-bg px-3 py-2 text-content text-kp-yellow" role="alert">This context has no default scope. Mark one below before browsing cluster resources.</p>
           ) : null}
@@ -546,7 +623,7 @@ export function NamespaceScopeEditor() {
             <ul className="m-0 grid list-none gap-2 p-0">
               {scopeList.map((scope) => (
                 <li key={scope.id} className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-kp-overlay-0 bg-kp-surface-1 px-3 py-2.5">
-                  <div className="min-w-0"><strong className="block text-content text-kp-text">{scope.name}</strong><small className="block text-content text-kp-overlay-text">{scope.context} · {scope.mode} · {scope.namespaces.length} namespaces</small></div>
+                  <div className="min-w-0"><strong className="block text-content text-kp-text">{scope.name}</strong><small className="block text-content text-kp-overlay-text">{scope.context} · {scope.mode === 'all' ? 'All namespaces' : `${scope.namespaces.length} ${scope.namespaces.length === 1 ? 'namespace' : 'namespaces'}`}</small></div>
                   <div className="flex flex-wrap items-center justify-end gap-2">
                     {scope.isDefault ? <Badge variant="info">default</Badge> : (
                       <Button variant="secondary" disabled={!session.data || actionPending} onClick={() => markDefault.mutate(scope)}>Make default</Button>

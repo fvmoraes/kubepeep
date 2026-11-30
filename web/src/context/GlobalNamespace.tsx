@@ -1,7 +1,7 @@
 import { createContext, useContext, useMemo, useState, type ReactNode } from 'react'
 import { useQuery } from '@tanstack/react-query'
 
-import { getNamespaces, getNamespaceScope } from '../api/client'
+import { getNamespaceOptions, getNamespaceScope } from '../api/client'
 
 interface GlobalNamespaceContextValue {
   /** '' means All — every namespace allowed by the active scope. */
@@ -51,8 +51,8 @@ export function GlobalNamespaceProvider({ generation, scopeId, scopeMode, defaul
     staleTime: 15_000,
   })
   const clusterNamespaces = useQuery({
-    queryKey: ['global-namespace-cluster', generation],
-    queryFn: ({ signal }) => getNamespaces({ limit: 500 }, signal),
+    queryKey: ['cluster-namespace-options', generation],
+    queryFn: ({ signal }) => getNamespaceOptions(signal, generation),
     enabled: scopeMode === 'all',
     staleTime: 60_000,
   })

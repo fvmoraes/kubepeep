@@ -10,8 +10,14 @@ func TestEmbeddedMigrationsAreOrderedAndChecksummed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(loaded) != 5 || loaded[0].Version != 1 || loaded[0].Name != "initial" || loaded[1].Version != 2 || loaded[1].Name != "expand_preferences" || loaded[2].Version != 3 || loaded[2].Name != "namespace_scope_defaults" || loaded[3].Version != 4 || loaded[3].Name != "context_view_preferences" || loaded[4].Version != 5 || loaded[4].Name != "saved_port_forwards" {
+	want := []string{"initial", "expand_preferences", "namespace_scope_defaults", "context_view_preferences", "saved_port_forwards", "removed_cluster_profiles", "pod_history", "dismissed_kubeconfig_files", "pod_history_retention", "history_deployment_retirement"}
+	if len(loaded) != len(want) {
 		t.Fatalf("unexpected migrations: %#v", loaded)
+	}
+	for index, name := range want {
+		if loaded[index].Version != index+1 || loaded[index].Name != name {
+			t.Fatalf("migration %d = %#v, want %s", index+1, loaded[index], name)
+		}
 	}
 	for _, migration := range loaded {
 		if !regexp.MustCompile(`^[0-9a-f]{64}$`).MatchString(migration.Checksum) {

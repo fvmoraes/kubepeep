@@ -9,8 +9,9 @@ import { LoadingState } from '../ui/LoadingState'
 import { DataEntries, SecretData, WorkloadEnvironment } from './WorkloadData'
 import { relatedResources } from './relatedResources'
 import { PodMetrics, WorkloadMetrics } from './WorkloadMetrics'
+import { PodHistory } from './PodHistory'
 import { lazy, Suspense, useState } from 'react'
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ChevronLeft, ChevronRight, X } from 'lucide-react'
 
 import {
@@ -25,6 +26,7 @@ import {
   getEndpointsItem,
   getEndpointSlice,
   getEvents,
+  getResourceHistory,
   getPermissions,
   getHPA,
   getIngress,
@@ -57,6 +59,7 @@ import {
 } from '../../api/client'
 import type {
   PodDetail,
+  PodHistoryEntry,
   ResourceRef,
   WorkloadDetail,
   EventResource,
@@ -75,7 +78,7 @@ import { TableLink } from '../resource/TableLink'
 import { Facts } from '../resource/Facts'
 import { errorMessage } from '../resource/errors'
 import { dateTime } from '../resource/format'
-import { eventBadgeVariant, statusBadgeVariant } from '../resource/status'
+import { eventBadgeVariant, podStatusLabel, statusBadgeVariant } from '../resource/status'
 import { ResourceTabStrip, type ResourceTab } from '../resource/ResourceTabStrip'
 import { resourceRefForKind, resourceKindLabel, workloadKindPath } from '../../navigation/paths'
 import { useResourceWorkspace, type WorkspaceEntry } from './ResourceWorkspaceProvider'
@@ -286,23 +289,38 @@ function ConditionsTable({ conditions }: { conditions: Array<{ type: string; sta
   )
 }
 
-function WorkspaceEvents({ entry, generation }: { entry: WorkspaceEntry; generation: string | undefined }) {
-  const list = useQuery({
-    queryKey: ['workspace-events', generation, entry.collection, entry.kind, entry.namespace, entry.name],
-    queryFn: ({ signal }) => getEvents({ limit: 100, namespaces: entry.namespace ? [entry.namespace] : undefined, objectKind: entry.kind ?? undefined, search: entry.name, sort: 'timestamp', order: 'desc' }, signal, generation),
+function WorkspaceEvents({ entry, generation, uid, history = [] }: { entry: WorkspaceEntry; generation: string | undefined; uid?: string; history?: PodHistoryEntry[] }) {
+  const historyCollection = entry.collection === 'pods' ? 'pods' : entry.kind === 'Deployment' ? 'deployments' : undefined
+  const list = useInfiniteQuery({
+    queryKey: ['workspace-events', generation, entry.collection, entry.kind, entry.namespace, entry.name, uid],
+    queryFn: ({ signal, pageParam }) => getEvents({ limit: 100, continueToken: pageParam || undefined, namespaces: entry.namespace ? [entry.namespace] : undefined, objectKind: entry.kind ?? undefined, objectUid: uid, search: uid ? undefined : entry.name, sort: 'timestamp', order: 'desc' }, signal, generation),
+    initialPageParam: '',
+    getNextPageParam: page => page.page.next || undefined,
     enabled: Boolean(generation),
   })
-  const events: EventResource[] = (list.data?.items ?? []).filter((item) => item.objectName === entry.name && (entry.kind ? item.objectKind === entry.kind : true))
-  if (list.isPending) return <LoadingState label="Loading events…" />
-  if (list.isError) return <p className="text-content text-kp-red" role="alert">{errorMessage(list.error)}</p>
-  if (events.length === 0) return <p className="m-0 text-content text-kp-overlay-text" role="note">No Kubernetes events reference this resource in the current scope.</p>
+  const archived = useInfiniteQuery({
+    queryKey: ['workspace-event-history', generation, historyCollection, entry.namespace, entry.name, uid],
+    queryFn: ({ signal, pageParam }) => getResourceHistory(historyCollection!, entry.namespace!, entry.name, uid!, pageParam, signal, generation!),
+    initialPageParam: '',
+    getNextPageParam: page => page.next || undefined,
+    enabled: Boolean(historyCollection && entry.namespace && uid && generation),
+  })
+  const events: EventResource[] = (list.data?.pages.flatMap(page => page.items) ?? []).filter((item) =>
+    uid ? item.objectUid === uid : item.objectName === entry.name && (!entry.kind || item.objectKind === entry.kind))
+  const liveEventIDs = new Set(events.flatMap(event => event.uid ? [`event/${event.uid}`] : []))
+  const recorded = archived.data?.pages.flatMap(page => page.items ?? []) ?? (archived.isError ? [] : history)
+  const retained = recorded.filter(event => !liveEventIDs.has(event.id))
   return (
-    <div className="overflow-x-auto rounded-lg border border-kp-overlay-0 bg-kp-surface-0">
+    <div className="grid gap-4">
+      {list.isPending ? <LoadingState label="Loading events…" /> : null}
+      {list.isError ? <p className="text-content text-kp-red" role="alert">{errorMessage(list.error)}</p> : null}
+      {!list.isPending && !list.isError && events.length === 0 && retained.length === 0 ? <p className="m-0 text-content text-kp-overlay-text" role="note">No Kubernetes events reference this resource in the current scope.</p> : null}
+      {events.length ? <div className="overflow-x-auto rounded-lg border border-kp-overlay-0 bg-kp-surface-0">
       <table className="w-full border-collapse text-left text-content">
         <thead><tr className="border-b border-kp-overlay-0 text-column uppercase tracking-wider text-kp-overlay-text"><th className="px-2.5 py-1.5 font-bold">Time</th><th className="px-2.5 py-1.5 font-bold">Type</th><th className="px-2.5 py-1.5 font-bold">Reason</th><th className="px-2.5 py-1.5 font-bold">Message</th></tr></thead>
         <tbody>
           {events.map((event, index) => (
-            <tr key={`${event.timestamp ?? index}/${event.reason}`} className="border-b border-kp-overlay-0/50 last:border-0">
+            <tr key={event.uid ?? `${index}/${event.timestamp}/${event.reason}`} className="border-b border-kp-overlay-0/50 last:border-0">
               <td className="px-2.5 py-1.5 whitespace-nowrap text-kp-subtext">{event.timestamp ? dateTime(event.timestamp) : '—'}</td>
               <td className="px-2.5 py-1.5"><Badge variant={eventBadgeVariant(event.type)}>{event.type}</Badge></td>
               <td className="px-2.5 py-1.5 text-kp-text">{event.reason}</td>
@@ -311,6 +329,11 @@ function WorkspaceEvents({ entry, generation }: { entry: WorkspaceEntry; generat
           ))}
         </tbody>
       </table>
+      </div> : null}
+      {list.hasNextPage ? <Button variant="secondary" className="justify-self-start" disabled={list.isFetchingNextPage} onClick={() => void list.fetchNextPage()}>{list.isFetchingNextPage ? 'Loading events…' : 'Load older Kubernetes events'}</Button> : null}
+      {historyCollection && archived.isError ? <p className="m-0 text-content text-kp-red" role="alert">Could not load recorded history. {errorMessage(archived.error)}</p> : null}
+      <PodHistory entries={retained} />
+      {archived.hasNextPage ? <Button variant="secondary" className="justify-self-start" disabled={archived.isFetchingNextPage} onClick={() => void archived.fetchNextPage()}>{archived.isFetchingNextPage ? 'Loading history…' : 'Load older recorded events'}</Button> : null}
     </div>
   )
 }
@@ -509,7 +532,7 @@ function overviewFacts(entry: WorkspaceEntry, detail: WorkspaceDetail): Array<{ 
   if (detail.type === 'pod') {
     const data = detail.data
     return [
-      { label: 'Status', value: data.summary.status },
+      { label: 'Status', value: podStatusLabel(data.summary) },
       { label: 'Ready', value: `${data.summary.ready.current}/${data.summary.ready.desired}` },
       { label: 'Restarts', value: String(data.summary.restarts) },
       { label: 'Node', value: data.summary.node ?? '—' },
@@ -730,7 +753,13 @@ export function ResourceWorkspacePanel() {
       if (!collection) return null
       return <Suspense fallback={<LoadingState label="Opening YAML editor…" />}><ResourceYamlEditor key={entryKey} collection={collection} namespace={activeEntry.namespace} name={activeEntry.name} selection={selection} /></Suspense>
     }
-    if (tab === 'events') return <WorkspaceEvents entry={activeEntry} generation={generation} />
+    if (tab === 'events') {
+      const value = detail.data
+      const eventDetail = !detail.isError && (value?.type === 'pod' || value?.type === 'workload') ? value.data : undefined
+      const uid = eventDetail?.metadata.uid
+      if ((activeEntry.collection === 'pods' || activeEntry.kind === 'Deployment') && !uid) return detailFallback()
+      return <WorkspaceEvents entry={activeEntry} generation={generation} uid={uid} history={eventDetail?.podHistory} />
+    }
       if (tab === 'logs') {
         if (detail.data?.type === 'pod' && selection) return <Suspense fallback={<LoadingState label="Opening logs…" />}><PodLogsPanel key={entryKey} pods={[{ namespace: activeEntry.namespace!, name: activeEntry.name }]} selection={selection} /></Suspense>
           if (detail.data?.type === 'workload' && selection) return <Suspense fallback={<LoadingState label="Opening logs…" />}><WorkloadLogsPanel key={entryKey} detail={detail.data.data} selection={selection} /></Suspense>

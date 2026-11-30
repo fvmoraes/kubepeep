@@ -1,5 +1,5 @@
 import { ArrowDown, ArrowUp, CornerDownLeft, Keyboard, Search, X } from 'lucide-react'
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { useNavigate } from 'react-router'
 
@@ -115,6 +115,7 @@ export function CommandCenter({ routes, getFavorites, getResources, onRefresh }:
     () => availableEntries.filter((entry) => matchesQuery(entry, debouncedQuery)),
     [availableEntries, debouncedQuery],
   )
+  const selectedIndex = Math.min(activeIndex, combinedResults.length - 1)
 
   const open = useCallback((nextView: Exclude<CommandCenterView, null>) => {
     if (view === null && document.activeElement instanceof HTMLElement) {
@@ -174,7 +175,7 @@ export function CommandCenter({ routes, getFavorites, getResources, onRefresh }:
     return () => document.removeEventListener('keydown', onGlobalKeyDown)
   }, [navigate, onRefresh, open, view])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (view === null) return
     const previousOverflow = document.body.style.overflow
     document.body.style.overflow = 'hidden'
@@ -219,26 +220,29 @@ export function CommandCenter({ routes, getFavorites, getResources, onRefresh }:
     }
 
     if (view !== 'commands') return
-    if (event.key === 'Enter' && event.target === inputRef.current) {
+    const input = inputRef.current
+    if (event.key === 'Enter' && input && event.target === input) {
       event.preventDefault()
-      const currentResults = query === debouncedQuery
-        ? combinedResults
-        : availableEntries.filter((entry) => matchesQuery(entry, query))
-      if (currentResults.length > 0) chooseRoute(currentResults[Math.min(activeIndex, currentResults.length - 1)])
+      const value = input.value
+      // The DOM can receive the new text before React updates the results.
+      const route = value === debouncedQuery
+        ? combinedResults[selectedIndex]
+        : availableEntries.find((entry) => matchesQuery(entry, value))
+      if (route) chooseRoute(route)
       return
     }
     if (combinedResults.length === 0) return
     if (event.key === 'ArrowDown') {
       event.preventDefault()
-      setActiveIndex((current) => (current + 1) % combinedResults.length)
+      setActiveIndex((selectedIndex + 1) % combinedResults.length)
     } else if (event.key === 'ArrowUp') {
       event.preventDefault()
-      setActiveIndex((current) => (current - 1 + combinedResults.length) % combinedResults.length)
+      setActiveIndex((selectedIndex - 1 + combinedResults.length) % combinedResults.length)
     }
   }
 
   const resultClass = (index: number) => `control-row min-w-0 w-full flex items-center justify-between gap-4 px-2 py-1.5 text-left cursor-pointer border ${
-    index === activeIndex ? 'bg-kp-surface-3 border-kp-overlay-1' : 'bg-transparent border-transparent'
+    index === selectedIndex ? 'bg-kp-surface-3 border-kp-overlay-1' : 'bg-transparent border-transparent'
   }`
 
   return (
@@ -302,7 +306,7 @@ export function CommandCenter({ routes, getFavorites, getResources, onRefresh }:
                     aria-autocomplete="list"
                     aria-controls={listboxId}
                     aria-expanded="true"
-                    aria-activedescendant={combinedResults.length > 0 ? `${listboxId}-option-${activeIndex}` : undefined}
+                    aria-activedescendant={selectedIndex >= 0 ? `${listboxId}-option-${selectedIndex}` : undefined}
                     autoComplete="off"
                     spellCheck="false"
                     value={query}
@@ -324,7 +328,7 @@ export function CommandCenter({ routes, getFavorites, getResources, onRefresh }:
                         type="button"
                         role="option"
                         tabIndex={-1}
-                        aria-selected={index === activeIndex}
+                        aria-selected={index === selectedIndex}
                         className={resultClass(index)}
                         onMouseEnter={() => setActiveIndex(index)}
                         onFocus={() => setActiveIndex(index)}

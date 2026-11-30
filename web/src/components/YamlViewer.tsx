@@ -1,4 +1,5 @@
 import { APIError, getYAMLDiff, type YAMLDiff } from '../api/client'
+import { YamlDiffContent } from './YamlDiffContent'
 import { Badge, Button, Input } from '../components/ui'
 import { PrismLight as SyntaxHighlighter } from 'react-syntax-highlighter'
 import yaml from 'react-syntax-highlighter/dist/esm/languages/prism/yaml'
@@ -26,6 +27,8 @@ interface YamlViewerProps {
   onLoad: () => void
   diffTarget?: YamlDiffTarget
   actions?: ReactNode
+  initialSearch?: string
+  onSearchChange?: (search: string) => void
 }
 
 type DiffState =
@@ -34,13 +37,14 @@ type DiffState =
   | { kind: 'ready'; diff: YAMLDiff }
   | { kind: 'error'; message: string }
 
-export function YamlViewer({ value, pending, error, onLoad, diffTarget, actions }: YamlViewerProps) {
+export function YamlViewer({ value, pending, error, onLoad, diffTarget, actions, initialSearch = '', onSearchChange }: YamlViewerProps) {
   const [diffState, setDiffState] = useState<DiffState>({ kind: 'idle' })
-  const [search, setSearch] = useState('')
+  const [search, setSearch] = useState(initialSearch)
   const [matchIndex, setMatchIndex] = useState(0)
   const [wrap, setWrap] = useState(false)
   const [copied, setCopied] = useState(false)
   const containerRef = useRef<HTMLDivElement | null>(null)
+  const searchInputRef = useRef<HTMLInputElement>(null)
 
   // Local, in-memory search over the already-fetched document (V5-08): the
   // document never leaves memory and matches are counted across the whole text.
@@ -109,7 +113,13 @@ export function YamlViewer({ value, pending, error, onLoad, diffTarget, actions 
   }
 
   return (
-    <section className="yaml-viewer mt-3 flex flex-col gap-2 border-t border-kp-overlay-0 pt-3" aria-label="Authorized YAML">
+    <section className="yaml-viewer mt-3 flex flex-col gap-2 border-t border-kp-overlay-0 pt-3" aria-label="Authorized YAML" onKeyDownCapture={event => {
+      if (event.nativeEvent.isComposing || event.altKey || event.shiftKey || event.ctrlKey === event.metaKey || event.key.toLowerCase() !== 'f' || !searchInputRef.current) return
+      event.preventDefault()
+      event.stopPropagation()
+      searchInputRef.current.focus({ preventScroll: true })
+      searchInputRef.current.select()
+    }}>
       <div className="flex flex-wrap items-center gap-2"><Button variant="secondary" className="justify-self-start" disabled={pending} onClick={onLoad}>
         {pending ? 'Loading YAML…' : 'Load authorized YAML'}
       </Button>{actions}</div>
@@ -117,7 +127,7 @@ export function YamlViewer({ value, pending, error, onLoad, diffTarget, actions 
       {value !== undefined ? (
         <>
           <div className="flex flex-wrap items-center gap-2" role="search">
-            <Input aria-label="Search in YAML" placeholder="Search in YAML" value={search} maxLength={128} onChange={(event) => { setSearch(event.target.value); setMatchIndex(0) }} onKeyDown={(event) => { if (event.key === 'Enter') { event.preventDefault(); showMatch(event.shiftKey ? -1 : 1) } }} className="w-44" />
+            <Input ref={searchInputRef} aria-label="Search in YAML" aria-keyshortcuts="Control+F Meta+F" title="Find in YAML (Ctrl+F)" placeholder="Search in YAML" value={search} maxLength={128} onChange={(event) => { setSearch(event.target.value); onSearchChange?.(event.target.value); setMatchIndex(0) }} onKeyDown={(event) => { if (event.key === 'Enter') { event.preventDefault(); showMatch(event.shiftKey ? -1 : 1) } }} className="w-44" />
             <small className="text-content text-kp-overlay-text" role="status">{search === '' ? '' : matches.length === 0 ? 'no matches' : `${matchIndex + 1} of ${matches.length}`}</small>
             <Button variant="secondary" disabled={matches.length === 0} onClick={() => showMatch(-1)} aria-label="Previous match">↑</Button>
             <Button variant="secondary" disabled={matches.length === 0} onClick={() => showMatch(1)} aria-label="Next match">↓</Button>
@@ -128,6 +138,7 @@ export function YamlViewer({ value, pending, error, onLoad, diffTarget, actions 
           <div
             ref={containerRef}
             aria-label="YAML document"
+              tabIndex={0}
             className={`yaml-document mono overflow-auto rounded-md border border-kp-overlay-0 bg-kp-crust p-3 text-content leading-relaxed ${wrap ? 'whitespace-pre-wrap' : ''}`}
             role="region"
           >
@@ -189,33 +200,7 @@ export function YamlViewer({ value, pending, error, onLoad, diffTarget, actions 
         </div>
       ) : null}
       {diffState.kind === 'error' ? <p className="text-content text-kp-red">{diffState.message}</p> : null}
-      {diffState.kind === 'ready' ? (
-        diffState.diff.absent ? (
-          <p role="status">No last-applied baseline was found; the resource was not applied through kubectl.</p>
-        ) : (
-          <div
-            aria-label="YAML diff against last-applied"
-            role="region"
-            className="yaml-document overflow-auto rounded-md border border-kp-overlay-0 bg-kp-crust p-3 font-mono text-content leading-relaxed"
-          >
-            {diffState.diff.lines.map((line, index) => (
-              <div
-                key={`${index}-${line.kind}`}
-                className={
-                  line.kind === 'added'
-                    ? 'text-kp-green'
-                    : line.kind === 'removed'
-                      ? 'text-kp-red'
-                      : 'text-kp-overlay-text'
-                }
-              >
-                {line.kind === 'added' ? '+ ' : line.kind === 'removed' ? '- ' : '  '}
-                {line.text}
-              </div>
-            ))}
-          </div>
-        )
-      ) : null}
+      {diffState.kind === 'ready' ? <YamlDiffContent diff={diffState.diff} /> : null}
     </section>
   )
 }

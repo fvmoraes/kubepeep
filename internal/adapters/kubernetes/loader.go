@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"unicode"
@@ -91,6 +92,7 @@ type ResolveRequest struct {
 	ExplicitPath    *string
 	ExplicitContext *string
 	Persisted       *ProfileReference
+	DismissedPaths  []string
 	FirstReconcile  bool
 	// ProfileOnly is used after an explicit local profile selection. It keeps
 	// ambient KUBECONFIG from replacing that profile's ordered source paths.
@@ -245,11 +247,7 @@ func (loader *Loader) Resolve(ctx context.Context, request ResolveRequest) (*Res
 		return nil, SanitizeError(err)
 	}
 
-	paths, source, explicitFile, err := loader.selectSource(request)
-	if err != nil {
-		return nil, err
-	}
-	normalized, err := normalizePaths(paths)
+	normalized, source, explicitFile, err := loader.selectSource(request)
 	if err != nil {
 		return nil, err
 	}
@@ -317,11 +315,29 @@ func (loader *Loader) Resolve(ctx context.Context, request ResolveRequest) (*Res
 }
 
 func (loader *Loader) selectSource(request ResolveRequest) ([]string, Source, bool, error) {
+	dismissed := make(map[string]bool, len(request.DismissedPaths))
+	for _, path := range request.DismissedPaths {
+		dismissed[path] = true
+	}
+	visiblePaths := func(paths []string) ([]string, error) {
+		normalized, err := normalizePaths(paths)
+		if err != nil {
+			return nil, err
+		}
+		return slices.DeleteFunc(normalized, func(path string) bool { return dismissed[path] }), nil
+	}
+	noSource := func() error {
+		return safeError(CodeKubeconfigNotFound, "No kubeconfig is available. Add a source to continue.", false)
+	}
 	if request.ProfileOnly {
 		if request.Persisted == nil || len(request.Persisted.Paths) == 0 {
 			return nil, "", false, safeError(CodeKubeconfigInvalid, "The persisted kubeconfig source is invalid.", false)
 		}
-		return request.Persisted.Paths, SourceProfile, false, nil
+		paths, err := visiblePaths(request.Persisted.Paths)
+		if err == nil && len(paths) == 0 {
+			err = noSource()
+		}
+		return paths, SourceProfile, false, err
 	}
 	if request.ExplicitPath != nil {
 		if *request.ExplicitPath == "" {
@@ -331,26 +347,40 @@ func (loader *Loader) selectSource(request ResolveRequest) ([]string, Source, bo
 		if len(paths) == 0 {
 			return nil, "", false, safeError(CodeKubeconfigInvalid, "The explicit kubeconfig path is invalid.", false)
 		}
-		return paths, SourceExplicit, len(paths) == 1, nil
+		visible, err := visiblePaths(paths)
+		if err == nil && len(visible) == 0 {
+			err = noSource()
+		}
+		return visible, SourceExplicit, len(paths) == 1, err
 	}
 	if value, present := loader.lookupEnv(clientcmd.RecommendedConfigPathEnvVar); present && value != "" {
 		paths := filepath.SplitList(value)
 		if len(paths) == 0 {
 			return nil, "", false, safeError(CodeKubeconfigInvalid, "The KUBECONFIG source is invalid.", false)
 		}
-		return paths, SourceEnvironment, false, nil
+		visible, err := visiblePaths(paths)
+		if err != nil || len(visible) > 0 {
+			return visible, SourceEnvironment, false, err
+		}
 	}
 	if request.Persisted != nil {
 		if len(request.Persisted.Paths) == 0 {
 			return nil, "", false, safeError(CodeKubeconfigInvalid, "The persisted kubeconfig source is invalid.", false)
 		}
-		return request.Persisted.Paths, SourceProfile, false, nil
+		visible, err := visiblePaths(request.Persisted.Paths)
+		if err != nil || len(visible) > 0 {
+			return visible, SourceProfile, false, err
+		}
 	}
 	recommended := loader.recommendedPath()
 	if recommended == "" {
 		return nil, "", false, safeError(CodeKubeconfigNotFound, "No kubeconfig is available.", false)
 	}
-	return []string{recommended}, SourceRecommended, true, nil
+	visible, err := visiblePaths([]string{recommended})
+	if err == nil && len(visible) == 0 {
+		err = noSource()
+	}
+	return visible, SourceRecommended, true, err
 }
 
 func normalizePaths(paths []string) ([]string, error) {

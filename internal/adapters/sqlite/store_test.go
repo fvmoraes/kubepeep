@@ -40,11 +40,19 @@ func TestOpenCreatesCompleteSchemaAndReopensIdempotently(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	embedded, err := migrations.Embedded()
+	if err != nil {
+		t.Fatal(err)
+	}
 	wantTables := []string{
 		"cluster_profile_kubeconfig_files",
 		"cluster_profiles",
+		"dismissed_kubeconfig_files",
 		"namespace_scope_items",
 		"namespace_scopes",
+		"pod_history",
+		"pod_history_deployment_revisions",
+		"pod_history_subjects",
 		"preferences",
 		"schema_migrations",
 	}
@@ -55,8 +63,8 @@ func TestOpenCreatesCompleteSchemaAndReopensIdempotently(t *testing.T) {
 	if err := store.db.QueryRowContext(ctx, "SELECT count(*) FROM schema_migrations").Scan(&migrationCount); err != nil {
 		t.Fatal(err)
 	}
-	if migrationCount != 5 {
-		t.Fatalf("migration count = %d, want 4", migrationCount)
+	if migrationCount != len(embedded) {
+		t.Fatalf("migration count = %d, want %d", migrationCount, len(embedded))
 	}
 	if runtime.GOOS != "windows" {
 		info, err := os.Stat(path)
@@ -79,8 +87,8 @@ func TestOpenCreatesCompleteSchemaAndReopensIdempotently(t *testing.T) {
 	if err := reopened.db.QueryRowContext(ctx, "SELECT count(*) FROM schema_migrations").Scan(&migrationCount); err != nil {
 		t.Fatal(err)
 	}
-	if migrationCount != 5 {
-		t.Fatalf("migration count after reopen = %d, want 4", migrationCount)
+	if migrationCount != len(embedded) {
+		t.Fatalf("migration count after reopen = %d, want %d", migrationCount, len(embedded))
 	}
 }
 

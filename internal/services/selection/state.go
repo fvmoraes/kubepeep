@@ -45,6 +45,35 @@ func (s *State) ActiveProfileID() int64 {
 	return s.binding.ClusterProfileID
 }
 
+// RemoveProfile fences a local removal against context switches. Removing the
+// active source clears its binding and invalidates its generation-scoped work.
+func (s *State) RemoveProfile(ctx context.Context, expectedGeneration string, id int64, remove func(context.Context) error, onClear func(string)) error {
+	intent := s.coordinator.Begin(ctx)
+	defer intent.Cancel()
+	var clear bool
+	_, err := intent.CommitConditional(expectedGeneration, func(transactionContext context.Context) (bool, error) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.binding.Generation != expectedGeneration {
+			return false, ErrGenerationChanged
+		}
+		if err := remove(transactionContext); err != nil {
+			return false, err
+		}
+		clear = s.binding.ClusterProfileID == id
+		return clear, nil
+	}, func(generation string) {
+		if clear {
+			s.mu.Lock()
+			s.binding = namespaces.SelectionBinding{Generation: generation}
+			s.resolution = namespaces.ScopeResolution{}
+			s.mu.Unlock()
+			onClear(generation)
+		}
+	})
+	return mapMutationError(err)
+}
+
 // IfCurrent executes fn while the supplied binding is still the active
 // selection. fn must be short and must not call back into State.
 func (s *State) IfCurrent(binding namespaces.SelectionBinding, fn func()) bool {

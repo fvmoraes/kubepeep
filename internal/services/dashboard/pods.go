@@ -8,7 +8,6 @@ import (
 
 	"github.com/fvmoraes/kubepeep/internal/services/podhealth"
 	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 type PodSnapshot struct {
@@ -175,7 +174,11 @@ type problemCandidate struct {
 }
 
 func ClassifyProblemPod(pod *corev1.Pod, events []NormalizedEvent, owner *ResourceRef, now time.Time) (ProblemPodDTO, bool) {
-	if pod == nil {
+	if pod == nil || pod.Status.Phase == corev1.PodSucceeded {
+		return ProblemPodDTO{}, false
+	}
+	health := podhealth.Assess(pod, now)
+	if health.Transitional() {
 		return ProblemPodDTO{}, false
 	}
 	candidates := make([]problemCandidate, 0)
@@ -198,7 +201,7 @@ func ClassifyProblemPod(pod *corev1.Pod, events []NormalizedEvent, owner *Resour
 			typeCopy := containerType
 			terminated := []*corev1.ContainerStateTerminated{container.State.Terminated, container.LastTerminationState.Terminated}
 			for stateOrder, state := range terminated {
-				if state == nil || state.Reason != "OOMKilled" {
+				if state == nil || state.Reason != "OOMKilled" || (stateOrder == 1 && container.Ready && container.State.Running != nil) {
 					continue
 				}
 				candidates = append(candidates, problemCandidate{
@@ -226,7 +229,7 @@ func ClassifyProblemPod(pod *corev1.Pod, events []NormalizedEvent, owner *Resour
 					})
 				}
 			}
-			if pod.Status.Phase == corev1.PodRunning && !container.Ready && podAgeAtLeast(pod.CreationTimestamp, now, 2*time.Minute) {
+			if health.ProblemReason == "NotReady" && !container.Ready && containerType == ContainerRegular {
 				candidates = append(candidates, problemCandidate{
 					priority:      9,
 					severity:      ProblemWarning,
@@ -244,7 +247,7 @@ func ClassifyProblemPod(pod *corev1.Pod, events []NormalizedEvent, owner *Resour
 
 	for index := range pod.Status.Conditions {
 		condition := pod.Status.Conditions[index]
-		if condition.Type == corev1.PodScheduled && condition.Status == corev1.ConditionFalse && condition.Reason == "Unschedulable" {
+		if health.ProblemReason == "Unschedulable" && condition.Type == corev1.PodScheduled && condition.Status == corev1.ConditionFalse {
 			candidates = append(candidates, problemCandidate{
 				priority: 6,
 				severity: ProblemWarning,
@@ -255,23 +258,29 @@ func ClassifyProblemPod(pod *corev1.Pod, events []NormalizedEvent, owner *Resour
 		}
 	}
 
-	for _, eventMatch := range matchingProblemEvents(pod, events, now) {
-		eventCopy := eventMatch.event
-		candidates = append(candidates, problemCandidate{
-			priority: eventMatch.priority,
-			severity: eventMatch.severity,
-			reason:   stringPointer(sanitizeText(eventCopy.Reason, MaximumStatusBytes)),
-			message:  stringPointer(sanitizeText(eventCopy.Message, MaximumProblemText)),
-			source:   ProblemEvent,
-			event:    &eventCopy,
-		})
+	if health.HasOngoingFailure() {
+		for _, eventMatch := range matchingProblemEvents(pod, events, now) {
+			eventCopy := eventMatch.event
+			candidates = append(candidates, problemCandidate{
+				priority: eventMatch.priority,
+				severity: eventMatch.severity,
+				reason:   stringPointer(sanitizeText(eventCopy.Reason, MaximumStatusBytes)),
+				message:  stringPointer(sanitizeText(eventCopy.Message, MaximumProblemText)),
+				source:   ProblemEvent,
+				event:    &eventCopy,
+			})
+		}
 	}
 
-	if pod.Status.Phase == corev1.PodPending && podAgeAtLeast(pod.CreationTimestamp, now, 5*time.Minute) {
+	if len(candidates) == 0 && health.ProblemReason != "" {
+		reason := pod.Status.Reason
+		if reason == "" && health.ProblemReason != "Pending" {
+			reason = health.ProblemReason
+		}
 		candidates = append(candidates, problemCandidate{
 			priority: 10,
 			severity: ProblemWarning,
-			reason:   stringPointer(sanitizeText(pod.Status.Reason, MaximumStatusBytes)),
+			reason:   stringPointer(sanitizeText(reason, MaximumStatusBytes)),
 			message:  stringPointer(sanitizeText(pod.Status.Message, MaximumProblemText)),
 			source:   ProblemPodStatus,
 		})
@@ -313,17 +322,13 @@ func problemSummary(reason, message *string) string {
 
 func waitingProblem(reason string) (int, ProblemSeverity, bool) {
 	switch reason {
-	case "CrashLoopBackOff", "CreateContainerConfigError", "RunContainerError":
+	case "CrashLoopBackOff", "CreateContainerConfigError", "CreateContainerError", "RunContainerError":
 		return 3, ProblemCritical, true
-	case "ImagePullBackOff", "ErrImagePull":
+	case "ImagePullBackOff", "ErrImagePull", "InvalidImageName":
 		return 5, ProblemWarning, true
 	default:
 		return 0, "", false
 	}
-}
-
-func podAgeAtLeast(created metav1.Time, now time.Time, minimum time.Duration) bool {
-	return !created.IsZero() && !created.Time.After(now) && now.Sub(created.Time) >= minimum
 }
 
 type eventProblemMatch struct {
@@ -333,12 +338,16 @@ type eventProblemMatch struct {
 }
 
 func matchingProblemEvents(pod *corev1.Pod, events []NormalizedEvent, now time.Time) []eventProblemMatch {
+	readySince := podhealth.ReadySince(pod)
 	best := make(map[int]NormalizedEvent)
 	for _, event := range events {
 		if !strings.EqualFold(event.Type, "Warning") || event.RegardingKind != "Pod" || event.Namespace != pod.Namespace || event.RegardingName != pod.Name || event.RegardingUID == "" || event.RegardingUID != pod.UID {
 			continue
 		}
 		if event.ObservedAt.IsZero() || event.ObservedAt.Before(now.Add(-15*time.Minute)) || event.ObservedAt.After(now.Add(time.Minute)) {
+			continue
+		}
+		if !readySince.IsZero() && event.ObservedAt.Before(readySince) {
 			continue
 		}
 		priority := 0
@@ -348,7 +357,7 @@ func matchingProblemEvents(pod *corev1.Pod, events []NormalizedEvent, now time.T
 			priority, severity = 4, ProblemCritical
 		case event.Reason == "FailedScheduling":
 			priority, severity = 7, ProblemWarning
-		case event.Reason == "Unhealthy" && hasCaseInsensitivePrefix(event.Message, "Readiness probe failed"):
+		case event.Reason == "Unhealthy" && (hasCaseInsensitivePrefix(event.Message, "Readiness probe failed") || hasCaseInsensitivePrefix(event.Message, "Startup probe failed")):
 			priority, severity = 8, ProblemWarning
 		default:
 			continue
@@ -601,7 +610,7 @@ func (s *PodService) NamespaceHealth(ctx context.Context, selection Selection) D
 // positive Ready condition, and at least one positively running/ready regular
 // container. Missing or unknown status therefore contributes to Total only.
 func podIsPositivelyHealthy(pod *corev1.Pod) bool {
-	if pod == nil || pod.Status.Phase != corev1.PodRunning {
+	if pod == nil || pod.DeletionTimestamp != nil || pod.Status.Phase != corev1.PodRunning {
 		return false
 	}
 	podReady := false
@@ -617,7 +626,7 @@ func podIsPositivelyHealthy(pod *corev1.Pod) bool {
 	}
 	for index := range pod.Status.ContainerStatuses {
 		status := pod.Status.ContainerStatuses[index]
-		if !status.Ready || status.State.Running == nil {
+		if !status.Ready || status.State.Running == nil || (status.Started != nil && !*status.Started) {
 			return false
 		}
 	}

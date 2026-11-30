@@ -28,6 +28,7 @@ type PodDTO struct {
 	AgeSeconds         int64                        `json:"ageSeconds"`
 	Problematic        bool                         `json:"problematic"`
 	Starting           bool                         `json:"starting"`
+	Terminating        bool                         `json:"terminating,omitempty"`
 	ConfigMaps         []string                     `json:"configMaps,omitempty"`
 	PVCs               []string                     `json:"pvcs,omitempty"`
 }
@@ -53,6 +54,7 @@ type PodDetailDTO struct {
 	InitContainers      []PodContainerDTO   `json:"initContainers"`
 	EphemeralContainers []PodContainerDTO   `json:"ephemeralContainers"`
 	RelatedEvents       []ResourceRef       `json:"relatedEvents"`
+	PodHistory          []PodHistoryEntry   `json:"podHistory,omitempty"`
 }
 
 func (PodDetailDTO) resourceDetailItem() {}
@@ -60,10 +62,9 @@ func (PodDetailDTO) resourceDetailItem() {}
 func ConvertPod(value *corev1.Pod, now time.Time) PodDTO {
 	ready := int64(0)
 	restarts := int64(0)
-	statuses := append(append(append([]corev1.ContainerStatus{}, value.Status.InitContainerStatuses...), value.Status.ContainerStatuses...), value.Status.EphemeralContainerStatuses...)
-	for _, status := range statuses {
-		if status.RestartCount > 0 {
-			restarts += int64(status.RestartCount)
+	for _, statuses := range [][]corev1.ContainerStatus{value.Status.ContainerStatuses, value.Status.InitContainerStatuses, value.Status.EphemeralContainerStatuses} {
+		for _, status := range statuses {
+			restarts += int64(max(status.RestartCount, 0))
 		}
 	}
 	for _, status := range value.Status.ContainerStatuses {
@@ -73,9 +74,10 @@ func ConvertPod(value *corev1.Pod, now time.Time) PodDTO {
 	}
 	owner := directOwner(value.OwnerReferences)
 	status := normalizePodPhase(value.Status.Phase)
-	summary := PodDTO{
+	health := podhealth.Assess(value, now)
+	return PodDTO{
 		ContainerCount:     len(value.Spec.Containers) + len(value.Spec.InitContainers) + len(value.Spec.EphemeralContainers),
-		Containers:         podContainerSummaries(value, now),
+		Containers:         podContainerSummaries(value, health),
 		Namespace:          value.Namespace,
 		Resources:          podBudget(value.Spec),
 		ContainerResources: podContainerBudgets(value.Spec),
@@ -89,52 +91,15 @@ func ConvertPod(value *corev1.Pod, now time.Time) PodDTO {
 		IP:                 nullableString(value.Status.PodIP),
 		Owner:              owner,
 		AgeSeconds:         ageSeconds(value.CreationTimestamp.Time, now),
+		Problematic:        health.ProblemReason != "",
+		Starting:           health.Starting,
+		Terminating:        health.Terminating,
 		ConfigMaps:         podConfigMapRefs(value.Spec),
 		PVCs:               podPVCRefs(value.Spec),
 	}
-	summary.Starting = podStarting(value, summary, now)
-	summary.Problematic = !summary.Starting && podProblematic(value, summary)
-	return summary
 }
 
-func podStarting(value *corev1.Pod, summary PodDTO, now time.Time) bool {
-	if value.Status.Phase != corev1.PodPending && value.Status.Phase != corev1.PodRunning {
-		return false
-	}
-	if summary.Restarts > 0 {
-		return false
-	}
-	for _, condition := range value.Status.Conditions {
-		if condition.Type == corev1.PodScheduled && condition.Status == corev1.ConditionFalse && condition.Reason == "Unschedulable" {
-			return false
-		}
-	}
-	for _, container := range summary.Containers {
-		if container.Status == "problem" {
-			return false
-		}
-	}
-	for _, container := range summary.Containers {
-		if container.Status == "starting" {
-			return true
-		}
-	}
-	for _, container := range value.Status.InitContainerStatuses {
-		if container.State.Terminated == nil && !container.Ready {
-			return true
-		}
-	}
-	for _, container := range value.Status.ContainerStatuses {
-		// Kubernetes keeps Started false until the startup probe succeeds.
-		if container.Started != nil && !*container.Started && container.State.Running != nil {
-			return true
-		}
-	}
-	// Match the dashboard's readiness grace period for a newly created Pod.
-	return summary.Ready.Current < summary.Ready.Desired && !value.CreationTimestamp.IsZero() && now.Sub(value.CreationTimestamp.Time) < 2*time.Minute
-}
-
-func podContainerSummaries(value *corev1.Pod, now time.Time) []PodContainerSummaryDTO {
+func podContainerSummaries(value *corev1.Pod, health podhealth.Assessment) []PodContainerSummaryDTO {
 	result := make([]PodContainerSummaryDTO, 0)
 	appendGroup := func(names []string, statuses []corev1.ContainerStatus, kind string) {
 		byName := make(map[string]corev1.ContainerStatus, len(statuses))
@@ -149,26 +114,19 @@ func podContainerSummaries(value *corev1.Pod, now time.Time) []PodContainerSumma
 			detail := podContainer(ContainerSpecDTO{Name: name}, status, kind)
 			tone := "inactive"
 			switch {
+			case health.Terminating || kind == "ephemeral" && status.State.Running == nil:
+				// A Pod being removed and its optional debug containers do not affect readiness.
+			case health.Starting && !status.Ready && (status.State.Terminated == nil || status.State.Terminated.ExitCode != 0):
+				tone = "starting"
 			case status.State.Running != nil:
 				tone = "running"
-				if !status.Ready && kind != "ephemeral" {
-					if kind == "init" || status.Started != nil && !*status.Started || !value.CreationTimestamp.IsZero() && now.Sub(value.CreationTimestamp.Time) < 2*time.Minute {
-						tone = "starting"
-					} else {
-						tone = "problem"
-					}
+				if !status.Ready && (kind == "regular" || kind == "init") && health.ProblemReason != "" {
+					tone = "problem"
 				}
 			case status.State.Terminated != nil && status.State.Terminated.ExitCode != 0:
 				tone = "problem"
-			case status.State.Waiting != nil:
-				switch status.State.Waiting.Reason {
-				case "", "ContainerCreating", "PodInitializing":
-					tone = "starting"
-				default:
-					tone = "problem"
-				}
-			case status.Name == "" && value.Status.Phase == corev1.PodPending:
-				tone = "starting"
+			case status.State.Waiting != nil && health.ProblemReason != "":
+				tone = "problem"
 			}
 			result = append(result, PodContainerSummaryDTO{Name: name, Type: kind, State: detail.State, Status: tone, Reason: detail.Reason})
 		}
@@ -297,14 +255,6 @@ func directOwner(references []metav1.OwnerReference) *OwnerDTO {
 		return nil
 	}
 	return &OwnerDTO{Kind: selected.Kind, Name: selected.Name, APIVersion: selected.APIVersion, UID: string(selected.UID)}
-}
-
-func podProblematic(value *corev1.Pod, summary PodDTO) bool {
-	var statusGroups [][]corev1.ContainerStatus
-	if value != nil {
-		statusGroups = append(statusGroups, value.Status.InitContainerStatuses, value.Status.ContainerStatuses)
-	}
-	return podhealth.Problematic(summary.Status, summary.Ready.Current, summary.Ready.Desired, summary.Restarts, statusGroups...)
 }
 
 func regularContainerDTOs(specs []corev1.Container, statuses []corev1.ContainerStatus, containerType string) []PodContainerDTO {

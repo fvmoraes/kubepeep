@@ -35,6 +35,28 @@ func testState(t *testing.T) (*State, *Coordinator) {
 	return state, coordinator
 }
 
+func TestRemoveProfileOnlyClearsAnActiveSource(t *testing.T) {
+	state, coordinator := testState(t)
+	before, _ := state.Snapshot()
+	work, _ := coordinator.WorkContext()
+	var removed int
+	remove := func(context.Context) error { removed++; return nil }
+	var cleared string
+	onClear := func(generation string) { cleared = generation }
+	if err := state.RemoveProfile(context.Background(), before.Generation, 2, remove, onClear); err != nil {
+		t.Fatal(err)
+	}
+	if binding, _ := state.Snapshot(); binding != before || cleared != "" || work.Err() != nil {
+		t.Fatalf("inactive removal changed the selection: %#v", binding)
+	}
+	if err := state.RemoveProfile(context.Background(), before.Generation, before.ClusterProfileID, remove, onClear); err != nil {
+		t.Fatal(err)
+	}
+	if binding, resolution := state.Snapshot(); binding != (namespaces.SelectionBinding{Generation: cleared}) || resolution.ScopeID != 0 || cleared == "" || cleared == before.Generation || work.Err() == nil || removed != 2 {
+		t.Fatalf("active removal did not clear scope and release old work: binding=%#v resolution=%#v", binding, resolution)
+	}
+}
+
 func TestInactiveMutationPreservesGenerationAndBinding(t *testing.T) {
 	state, coordinator := testState(t)
 	before, beforeResolution := state.Snapshot()

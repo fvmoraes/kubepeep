@@ -336,6 +336,13 @@ main > .resource-family-nav { flex-shrink: 0; }
 
 /* Dense inventory: one line per cell, with controls in the column headers. */
 .data-table { font-variant-numeric: tabular-nums; }
+.table-header-content { padding-inline-end: 5px; }
+.table-column-resizer { position: absolute; inset: 0 0 0 auto; width: 7px; cursor: col-resize; touch-action: none; }
+.table-column-resizer::after { content: ''; position: absolute; inset: 6px 1px 6px auto; border-inline-end: 1px solid var(--color-kp-overlay-1); }
+.table-column-resizer:is(:hover, :focus-visible)::after { border-color: var(--color-kp-mauve); }
+.table-column-resizer:focus-visible { outline: 1px solid var(--color-kp-mauve); outline-offset: -1px; }
+.table-column-measurement { position: fixed; inset: 0 auto auto 0; width: 0; height: 0; overflow: hidden; visibility: hidden; pointer-events: none; }
+.data-table .table-column-measurement .table-cell-content { width: max-content; max-width: none; }
 table th { font-size: var(--text-column); line-height: var(--text-column--line-height); font-weight: var(--font-weight-bold); }
 .data-table tbody td { white-space: nowrap; font-size: var(--text-content); line-height: 22px; }
 .data-table tbody code, .data-table tbody .mono, .data-table tbody .font-mono { font-family: var(--font-sans); }

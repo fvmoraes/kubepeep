@@ -49,6 +49,7 @@ type ResourceBackendOptions struct {
 	// MemoryBudget bounds cached and live watch snapshots, screen pages and
 	// cursor payloads together. Zero uses the sum of their default budgets.
 	MemoryBudget int64
+	PodHistory   resources.PodHistoryRepository
 }
 
 // CursorMemoryStore is the narrow lifecycle surface required by aggregate
@@ -67,6 +68,12 @@ type ResourceBackend struct {
 	clients           resourceClientProvider
 	authorizer        resources.AuthorizationChecker
 	redactor          resources.TextRedactor
+	podHistory        resources.PodHistoryRepository
+	historySelection  func() (namespaces.SelectionBinding, namespaces.ScopeResolution)
+	historyQueue      chan podHistoryWrite
+	historyDone       chan struct{}
+	historyQueueMu    sync.RWMutex
+	stopHistory       func()
 	now               func() time.Time
 	viewDiscovery     resourceDiscoveryCache
 	jobRunsMu         sync.Mutex
@@ -134,6 +141,7 @@ func NewResourceBackendWithOptions(runtime *Runtime, authorizer resources.Author
 		prefetchCancels:        make(map[uint64]context.CancelFunc),
 		cursorMemory:           options.CursorMemory,
 		memoryBudget:           memoryBudget,
+		podHistory:             options.PodHistory,
 	}
 	backend.watchManager = resources.NewWatchManagerWithConfig(&resourceWatchPort{backend: backend}, resources.WatchManagerConfig{
 		Metrics: options.Metrics, StreamingLists: options.StreamingLists,
@@ -169,6 +177,9 @@ func (backend *ResourceBackend) OnGeneration(next string) {
 }
 
 func (backend *ResourceBackend) Close() {
+	if backend.stopHistory != nil {
+		backend.stopHistory()
+	}
 	backend.stopPrefetch()
 	backend.watchMu.Lock()
 	manager := backend.watchManager
@@ -1623,6 +1634,9 @@ func filterSortEvents(items []resources.EventDTO, options resources.ListOptions)
 			continue
 		}
 		if options.ObjectKind != "" && item.ObjectKind != options.ObjectKind {
+			continue
+		}
+		if options.ObjectUID != "" && item.ObjectUID != options.ObjectUID {
 			continue
 		}
 		if options.Reason != "" && item.Reason != options.Reason {

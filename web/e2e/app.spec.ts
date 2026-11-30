@@ -66,6 +66,10 @@ test('serves the application shell and preserves History API navigation', async 
   await page.route('**/api/v1/resource-discovery', (route) => route.fulfill({ json: {
     data: { resources: [], failures: [], truncated: false }, meta: { generation: 'gen_navigation' },
   } }))
+  await page.route('**/api/v1/namespace-scopes?*', (route) => route.fulfill({ json: {
+    data: [{ id: 1, clusterProfileId: 1, context: 'development', name: 'Restricted', mode: 'list', namespaces: ['allowed'], defaultNamespace: 'allowed', isDefault: true, version: 1 }],
+    meta: { generation: 'gen_navigation' },
+  } }))
   // Navigation is exercised with a resolved scope. Resource routes must not
   // mount while the initial status/default-scope decision is still pending.
   await page.route('**/api/v1/status', async (route) => {

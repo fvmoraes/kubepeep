@@ -3,7 +3,9 @@ package clusterprofiles
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -28,6 +30,113 @@ func testRepository(t *testing.T) (*Repository, *sqlite.Store) {
 	}
 	repository.now = func() time.Time { return time.Date(2026, time.August, 10, 12, 0, 0, 0, time.UTC) }
 	return repository, store
+}
+
+func TestRemovePreservesFileAndPreventsAutomaticReconcile(t *testing.T) {
+	repository, store := testRepository(t)
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "config")
+	const fileContent = "a configuration outside of the application database"
+	if err := os.WriteFile(path, []byte(fileContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	created, _, err := repository.Reconcile(ctx, "Development", []string{path}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, _, err := repository.Reconcile(ctx, "Other", []string{filepath.Join(t.TempDir(), "other")}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	contextName := "development"
+	if _, err := repository.SetContext(ctx, created.ID, &contextName, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := repository.Remove(ctx, created.ID); err != nil {
+		t.Fatal(err)
+	}
+	if bytes, err := os.ReadFile(path); err != nil || string(bytes) != fileContent {
+		t.Fatalf("the source file changed: %v", err)
+	}
+	reopened, err := NewRepository(store.SQLDB())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reopened.Get(ctx, created.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("removed profile remained visible: %v", err)
+	}
+	if _, _, err := reopened.Reconcile(ctx, "Discovered again", []string{path}, false); !errors.Is(err, ErrRemoved) {
+		t.Fatalf("removed profile was rediscovered: %v", err)
+	}
+	if current, err := reopened.Default(ctx); err != nil || current.ID != other.ID {
+		t.Fatalf("default profile = %v, err=%v", current.ID, err)
+	}
+	if restored, _, err := reopened.reconcile(ctx, "Explicit re-import", []string{path}, false, true); err != nil || restored.ID != created.ID || restored.Context == nil || *restored.Context != contextName || restored.IsDefault {
+		t.Fatalf("restored = %#v, err=%v", restored, err)
+	}
+}
+
+func TestRemoveFilePreservesRemainingSourcesAndPositionAcrossReopen(t *testing.T) {
+	repository, store := testRepository(t)
+	ctx := t.Context()
+	directory := t.TempDir()
+	removed, remaining := filepath.Join(directory, "old.yaml"), filepath.Join(directory, "new.yaml")
+	const original = "original kubeconfig contents"
+	if err := os.WriteFile(removed, []byte(original), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	combined, _, err := repository.Reconcile(ctx, "Combined", []string{removed, remaining}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	duplicate, _, err := repository.Reconcile(ctx, "Same file", []string{removed}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldContext := "host-from-the-removed-file"
+	if _, err := repository.SetContext(ctx, combined.ID, &oldContext, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := repository.RemoveFile(ctx, combined.ID, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := repository.RemoveFile(ctx, combined.ID, 0); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("a stale file position could remove the remaining file: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := sqlite.Open(ctx, store.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	repository, err = NewRepository(reopened.SQLDB())
+	if err != nil {
+		t.Fatal(err)
+	}
+	current, err := repository.Default(ctx)
+	if err != nil || current.ID != combined.ID || !slices.Equal(current.Paths, []string{remaining}) || current.Context != nil {
+		t.Fatalf("the remaining default profile was not preserved: %+v, %v", current, err)
+	}
+	if files := ToDTO(current, "").KubeconfigFiles; len(files) != 1 || files[0].Position != 1 {
+		t.Fatalf("visible file position changed: %+v", files)
+	}
+	if _, err := repository.Get(ctx, duplicate.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("the same path remained visible in another profile: %v", err)
+	}
+	if got, _, err := repository.Reconcile(ctx, "Remaining discovered config", []string{remaining}, false); err != nil || got.ID != combined.ID {
+		t.Fatalf("remaining files lost the existing profile: %+v, %v", got, err)
+	}
+	if _, _, err := repository.Reconcile(ctx, "Reordered discovery", []string{remaining, removed}, false); !errors.Is(err, ErrRemoved) {
+		t.Fatalf("a reordered source rediscovered a dismissed path: %v", err)
+	}
+	if got, _, err := repository.reconcile(ctx, "Explicit re-import", []string{removed}, false, true); err != nil || got.ID != duplicate.ID {
+		t.Fatalf("explicit re-add did not restore the existing source: %+v, %v", got, err)
+	}
+	if data, err := os.ReadFile(removed); err != nil || string(data) != original {
+		t.Fatalf("the kubeconfig file on disk changed: %v", err)
+	}
 }
 
 func TestReconcileUsesOrderedPathIdentityAndNeverStoresFingerprint(t *testing.T) {

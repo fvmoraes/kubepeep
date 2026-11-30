@@ -58,6 +58,7 @@ func Register(applicationRouter *router.Router, dependencies Dependencies) {
 		profiles := NewClusterProfiles(dependencies.Profiles)
 		apiRouter.GET("/cluster/profiles", profiles.List)
 		apiRouter.POST("/cluster/profiles/import", profiles.Import)
+		apiRouter.DELETE("/cluster/profiles/{id}", profiles.Remove)
 		apiRouter.GET("/cluster/profile", profiles.Active)
 	}
 	if dependencies.Contexts != nil {
@@ -113,9 +114,11 @@ func Register(applicationRouter *router.Router, dependencies Dependencies) {
 		}
 		apiRouter.GET("/workloads", resourceHandler.Workloads)
 		apiRouter.GET("/workloads/{kind}/{namespace}/{name}", resourceHandler.WorkloadDetail)
+		apiRouter.GET("/workloads/deployments/{namespace}/{name}/history", resourceHandler.DeploymentHistory)
 		apiRouter.GET("/workloads/{kind}/{namespace}/{name}/yaml", resourceHandler.WorkloadYAML)
 		apiRouter.GET("/pods", resourceHandler.Pods)
 		apiRouter.GET("/pods/{namespace}/{name}", resourceHandler.PodDetail)
+		apiRouter.GET("/pods/{namespace}/{name}/history", resourceHandler.PodHistory)
 		apiRouter.GET("/pods/{namespace}/{name}/yaml", resourceHandler.PodYAML)
 		apiRouter.GET("/pods/{namespace}/{name}/logs", resourceHandler.PodLogs)
 		apiRouter.GET("/events", resourceHandler.Events)
@@ -212,6 +215,8 @@ func Register(applicationRouter *router.Router, dependencies Dependencies) {
 			apiRouter.POST("/workloads/{kind}/{namespace}/{name}/restart", actions.Restart)
 			apiRouter.PUT("/workloads/{kind}/{namespace}/{name}/scale", actions.Scale)
 			apiRouter.PUT("/workloads/{kind}/{namespace}/{name}/yaml", actions.UpdateDeploymentYAML)
+			apiRouter.GET("/workloads/deployments/{namespace}/{name}/rollback", actions.DeploymentRollback)
+			apiRouter.POST("/workloads/deployments/{namespace}/{name}/rollback", actions.DeploymentRollback)
 			apiRouter.PUT("/workloads/{kind}/{namespace}/{name}/suspend", actions.UpdateCronJobSuspend)
 			apiRouter.POST("/workloads/{kind}/{namespace}/{name}/trigger", actions.TriggerCronJob)
 			apiRouter.DELETE("/workloads/{kind}/{namespace}/{name}", actions.DeleteWorkload)
@@ -310,6 +315,9 @@ func allowedMethods(path string) (string, bool) {
 	case apiPrefix + "/namespace-scopes":
 		return "GET, HEAD, POST", true
 	}
+	if id, ok := strings.CutPrefix(path, profilesPath+"/"); ok {
+		return "DELETE", id != "" && !strings.Contains(id, "/")
+	}
 	if actionAllow, actionKnown := actionAllowedMethods(path); actionKnown {
 		if resourceAllow, resourceKnown := resourceAllowedMethods(path); resourceKnown {
 			return mergeAllowMethods(actionAllow, resourceAllow), true
@@ -364,6 +372,8 @@ func resourceAllowedMethods(path string) (string, bool) {
 		return "GET, HEAD", true
 	case len(parts) == 4 && parts[0] == "workloads":
 		return "GET, HEAD", true
+	case len(parts) == 5 && parts[0] == "workloads" && parts[1] == "deployments" && parts[4] == "history":
+		return "GET, HEAD", true
 	case len(parts) == 5 && parts[0] == "workloads" && parts[4] == "yaml":
 		if parts[1] == "deployments" {
 			return "GET, HEAD, PUT", true
@@ -373,7 +383,7 @@ func resourceAllowedMethods(path string) (string, bool) {
 		return "GET, HEAD", true
 	case len(parts) == 3 && parts[0] == "pods":
 		return "GET, HEAD", true
-	case len(parts) == 4 && parts[0] == "pods" && (parts[3] == "yaml" || parts[3] == "logs"):
+	case len(parts) == 4 && parts[0] == "pods" && (parts[3] == "yaml" || parts[3] == "logs" || parts[3] == "history"):
 		return "GET, HEAD", true
 	case len(parts) == 5 && parts[0] == "pods" && parts[3] == "logs" && parts[4] == "stream":
 		return "GET", true
@@ -438,6 +448,8 @@ func actionAllowedMethods(path string) (string, bool) {
 	switch {
 	case len(parts) == 5 && parts[0] == "workloads" && parts[4] == "restart":
 		return "POST", true
+	case len(parts) == 5 && parts[0] == "workloads" && parts[1] == "deployments" && parts[4] == "rollback":
+		return "GET, HEAD, POST", true
 	case len(parts) == 5 && parts[0] == "workloads" && parts[4] == "scale":
 		return "PUT", true
 	case len(parts) == 5 && parts[0] == "workloads" && parts[4] == "suspend":

@@ -12,6 +12,7 @@ func TestNormalizeSelectorsUsesConservativeResourceMatrix(t *testing.T) {
 	}{
 		{name: "pod node pushdown", collection: CollectionPods, options: ListOptions{Node: "worker-1"}, wantField: "spec.nodeName=worker-1"},
 		{name: "event exact pushdown", collection: CollectionEvents, options: ListOptions{ObjectKind: "Pod", Reason: "Unhealthy"}, wantField: "involvedObject.kind=Pod,reason=Unhealthy"},
+		{name: "event object UID pushdown", collection: CollectionEvents, options: ListOptions{ObjectUID: "selected-uid"}, wantField: "involvedObject.uid=selected-uid"},
 		{name: "unsupported service field", collection: CollectionServices, options: ListOptions{FieldSelector: "spec.clusterIP=10.0.0.1"}, wantErr: true},
 		{name: "invalid label grammar", collection: CollectionPods, options: ListOptions{LabelSelector: "app in ("}, wantErr: true},
 	}

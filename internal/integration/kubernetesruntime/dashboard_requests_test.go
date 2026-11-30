@@ -11,6 +11,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	kubefake "k8s.io/client-go/kubernetes/fake"
 	kubetesting "k8s.io/client-go/testing"
 
@@ -171,5 +172,69 @@ func TestDashboardProblemsBoundsAllCollectors(t *testing.T) {
 	block := backend.Problems(ctx, dashboardTestBinding(), namespaces.ScopeResolution{Namespaces: []string{"payments"}})
 	if elapsed := time.Since(started); elapsed > time.Second || block.Complete || len(block.Errors) == 0 {
 		t.Fatalf("collectors escaped the block budget: elapsed=%s complete=%v errors=%v", elapsed, block.Complete, block.Errors)
+	}
+}
+
+func TestDashboardDiagnosticsPodWarningsRespectReadinessRecovery(t *testing.T) {
+	t.Parallel()
+	now := time.Unix(10000, 0)
+	readyAt := now.Add(-time.Minute)
+	objects := []runtime.Object{
+		&corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "payments", Name: "recovered", UID: "recovered", CreationTimestamp: metav1.NewTime(now.Add(-time.Hour))},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning, Conditions: []corev1.PodCondition{{
+				Type: corev1.PodReady, Status: corev1.ConditionTrue, LastTransitionTime: metav1.NewTime(readyAt),
+			}}},
+		},
+		&corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "payments", Name: "completed", UID: "completed"},
+			Status:     corev1.PodStatus{Phase: corev1.PodSucceeded, ContainerStatuses: []corev1.ContainerStatus{{RestartCount: 5}}},
+		},
+		&corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "payments", Name: "failing", UID: "failing", CreationTimestamp: metav1.NewTime(now.Add(-time.Hour))},
+			Status:     corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: []corev1.ContainerStatus{{Name: "api", Ready: false}}},
+		},
+	}
+	want := map[string]bool{"NotReady": true}
+	for _, warning := range []struct {
+		name, pod string
+		uid       types.UID
+		observed  time.Time
+		present   bool
+	}{
+		{name: "old-recovered", pod: "recovered", uid: "recovered", observed: readyAt.Add(-time.Second)},
+		{name: "old-recovered-by-name", pod: "recovered", observed: readyAt.Add(-time.Second)},
+		{name: "recent-recovered", pod: "recovered", uid: "recovered", observed: now},
+		{name: "unknown-time", pod: "recovered", uid: "recovered"},
+		{name: "different-pod-uid", pod: "recovered", uid: "old-pod", observed: readyAt.Add(-time.Second)},
+		{name: "completed", pod: "completed", uid: "completed", observed: now},
+		{name: "uncorrelated", pod: "another-pod", observed: now},
+		{name: "ongoing-warning", pod: "failing", uid: "failing", observed: now, present: true},
+		{name: "failing-name-without-uid", pod: "failing", observed: now},
+	} {
+		objects = append(objects, &corev1.Event{
+			ObjectMeta:     metav1.ObjectMeta{Namespace: "payments", Name: warning.name, UID: types.UID(warning.name)},
+			InvolvedObject: corev1.ObjectReference{Kind: "Pod", Namespace: "payments", Name: warning.pod, UID: warning.uid},
+			Reason:         warning.name,
+			Type:           corev1.EventTypeWarning,
+			LastTimestamp:  metav1.NewTime(warning.observed),
+		})
+		if warning.present {
+			want[warning.name] = true
+		}
+	}
+	provider, _, _ := dashboardTestClients(t, objects...)
+	backend := newDashboardBackend(provider, &dashboardAuthorizationStub{}, dashboard.QueryBudget{})
+	defer backend.requests.Close()
+	backend.now = func() time.Time { return now }
+	block := backend.Problems(t.Context(), dashboardTestBinding(), namespaces.ScopeResolution{Namespaces: []string{"payments"}})
+	if len(block.Value) != len(want) {
+		t.Fatalf("diagnostics produced %d problems, want %d: %+v", len(block.Value), len(want), block.Value)
+	}
+	for _, problem := range block.Value {
+		if problem.Reason == nil || !want[*problem.Reason] {
+			t.Fatalf("unexpected diagnostics problem: %+v", problem)
+		}
+		delete(want, *problem.Reason)
 	}
 }

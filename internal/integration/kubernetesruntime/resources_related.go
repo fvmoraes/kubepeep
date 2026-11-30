@@ -3,6 +3,7 @@ package kubernetesruntime
 import (
 	"context"
 	"sort"
+	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
@@ -57,11 +58,12 @@ func (backend *ResourceBackend) cronJobHistory(ctx context.Context, binding name
 	}
 }
 
-func (backend *ResourceBackend) relatedPodEvents(ctx context.Context, binding namespaces.SelectionBinding, client kubeclient.Interface, pod *corev1.Pod) []resources.ResourceRef {
+func (backend *ResourceBackend) relatedPodEvents(ctx context.Context, binding namespaces.SelectionBinding, client kubeclient.Interface, pod *corev1.Pod, subject resources.PodHistorySubject, now time.Time) []resources.ResourceRef {
 	if client == nil || pod == nil || pod.Namespace == "" || pod.Name == "" || pod.UID == "" {
 		return []resources.ResourceRef{}
 	}
 	refs := make([]resources.ResourceRef, 0, 100)
+	var history []resources.PodHistoryEntry
 	seen := map[string]struct{}{}
 	add := func(apiGroup, kind string, object metav1.Object) {
 		if object.GetNamespace() != pod.Namespace || object.GetName() == "" || object.GetUID() == "" || len(refs) >= 100 {
@@ -83,6 +85,11 @@ func (backend *ResourceBackend) relatedPodEvents(ctx context.Context, binding na
 				event := &list.Items[index]
 				if event.InvolvedObject.UID == pod.UID && event.InvolvedObject.Kind == "Pod" && event.InvolvedObject.Namespace == pod.Namespace && event.InvolvedObject.Name == pod.Name {
 					add("", "Event", event)
+					if backend.podHistory != nil {
+						if _, entry := backend.corePodHistoryEvent(event, now); entry.ID != "" {
+							history = append(history, entry)
+						}
+					}
 				}
 			}
 		}
@@ -94,10 +101,16 @@ func (backend *ResourceBackend) relatedPodEvents(ctx context.Context, binding na
 				event := &list.Items[index]
 				if event.Regarding.UID == pod.UID && event.Regarding.Kind == "Pod" && event.Regarding.Namespace == pod.Namespace && event.Regarding.Name == pod.Name {
 					add(eventsv1.SchemeGroupVersion.Group, "Event", event)
+					if backend.podHistory != nil {
+						if _, entry := backend.v1PodHistoryEvent(event, now); entry.ID != "" {
+							history = append(history, entry)
+						}
+					}
 				}
 			}
 		}
 	}
+	backend.recordPodHistory(ctx, binding, subject, history, now)
 	sortResourceRefs(refs)
 	return refs
 }
@@ -116,6 +129,8 @@ func (backend *ResourceBackend) relatedWorkload(ctx context.Context, binding nam
 	historyComplete := true
 	var namespace string
 	var podOwnerUIDs map[types.UID]struct{}
+	var deploymentUID string
+	var deploymentOwnerRevisions map[string]int64
 	var podSelector string
 	add := func(apiGroup, kind string, object metav1.Object) {
 		if len(refs) == maximumWorkloadRelated || object.GetName() == "" || object.GetUID() == "" {
@@ -126,12 +141,18 @@ func (backend *ResourceBackend) relatedWorkload(ctx context.Context, binding nam
 	switch object := value.(type) {
 	case *appsv1.Deployment:
 		namespace, podSelector = object.Namespace, labelSelector(object.Spec.Selector)
+		deploymentUID = string(object.UID)
 		podOwnerUIDs = map[types.UID]struct{}{}
+		deploymentOwnerRevisions = map[string]int64{}
 		if backend.canListNamespace(requestContext, binding, namespace, "apps", "replicasets") {
 			for _, replicaSet := range listReplicaSets(requestContext, clients.kubernetes, namespace, podSelector) {
 				if ownedBy(replicaSet.OwnerReferences, object.UID) {
 					add("apps", "ReplicaSet", &replicaSet)
 					podOwnerUIDs[replicaSet.UID] = struct{}{}
+					if backend.podHistory != nil && object.UID != "" && deploymentOwnerUID(&replicaSet) == string(object.UID) {
+						deploymentOwnerRevisions[string(replicaSet.UID)] = podHistoryRevision(&replicaSet)
+						backend.linkPodHistory(requestContext, binding, &replicaSet)
+					}
 				}
 			}
 		}
@@ -162,11 +183,25 @@ func (backend *ResourceBackend) relatedWorkload(ctx context.Context, binding nam
 		return refs, jobs, false
 	}
 	if len(refs) < maximumWorkloadRelated && len(podOwnerUIDs) > 0 && backend.canListNamespace(requestContext, binding, namespace, "", "pods") {
+		now := backend.now().UTC()
+		var observations []resources.PodHistoryObservation
 		for _, pod := range listPods(requestContext, clients.kubernetes, namespace, podSelector) {
+			if len(refs) == maximumWorkloadRelated {
+				break
+			}
 			if ownedByAny(pod.OwnerReferences, podOwnerUIDs) {
 				add("", "Pod", &pod)
+				if backend.podHistory != nil && deploymentOwnerRevisions != nil && pod.UID != "" {
+					subject := podHistorySubject(&pod)
+					if revision, owned := deploymentOwnerRevisions[subject.ReplicaSetUID]; owned {
+						subject.DeploymentUID = deploymentUID
+						subject.Revision = revision
+						observations = append(observations, resources.PodHistoryObservation{Subject: subject, Entries: podStatusEntries(&pod, now)})
+					}
+				}
 			}
 		}
+		backend.recordPodHistoryBatch(requestContext, binding, observations, now)
 	}
 	sortResourceRefs(refs)
 	if len(refs) > maximumWorkloadRelated {

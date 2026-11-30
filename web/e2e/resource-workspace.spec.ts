@@ -136,6 +136,124 @@ test('changing context restores its own default before the first resource query'
   expect(namespaces).not.toContain('payments')
 })
 
+test('inventory columns resize independently and fit their header and content', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.goto('/pods')
+  const name = page.getByRole('columnheader', { name: 'Pod', exact: true })
+  const status = page.getByRole('columnheader', { name: 'Status', exact: true })
+  const resize = name.getByRole('button', { name: 'Resize Pod column' })
+  await expect(resize).toBeVisible()
+  const initial = (await name.boundingBox())!.width
+  const statusWidth = (await status.boundingBox())!.width
+  const handle = (await resize.boundingBox())!
+  await page.mouse.move(handle.x + handle.width / 2, handle.y + handle.height / 2)
+  await page.mouse.down()
+  await page.mouse.move(handle.x + handle.width / 2 - 100, handle.y + handle.height / 2, { steps: 5 })
+  await page.mouse.up()
+  await expect.poll(async () => (await name.boundingBox())!.width).toBeLessThan(initial - 90)
+  expect((await status.boundingBox())!.width).toBeCloseTo(statusWidth, 0)
+  const narrowWidth = (await name.boundingBox())!.width
+  await resize.dblclick()
+  await expect.poll(async () => (await name.boundingBox())!.width).toBeGreaterThan(narrowWidth)
+  const podButton = page.getByRole('button', { name: `Open Pod ${pod.name} in payments` })
+  await expect.poll(() => podButton.evaluate(button => button.scrollWidth <= button.clientWidth + 1)).toBe(true)
+  const fitted = (await name.boundingBox())!.width
+  await resize.focus()
+  await resize.press('ArrowRight')
+  await expect.poll(async () => (await name.boundingBox())!.width).toBeGreaterThan(fitted)
+})
+
+test('column autofit includes the actual content of offscreen virtual rows', async ({ page }) => {
+  const longestReason = 'Node scheduling was delayed by the cloud provider while waiting for new capacity. '.repeat(4).trim()
+  const events = Array.from({ length: 165 }, (_, index) => ({
+    name: `event-${index}`,
+    uid: `uid-${index}`,
+    namespace: 'payments',
+    objectNamespace: 'payments',
+    objectAPIVersion: 'v1',
+    objectKind: 'Pod',
+    objectName: `app-${index}`,
+    timestamp: '2026-10-07T14:00:00Z',
+    reason: index === 163 ? longestReason : 'Scheduled',
+    message: 'Fixture event',
+    count: 1,
+    source: 'default-scheduler',
+    type: 'Normal',
+  }))
+  await page.route('**/api/v1/events?*', route => {
+    const nextPage = new URL(route.request().url()).searchParams.get('continue') === 'more-events'
+    return route.fulfill({ json: {
+      data: nextPage ? events.slice(100) : events.slice(0, 100),
+      meta: { generation, page: nextPage ? collection : { ...collection, complete: false, next: 'more-events' } },
+    } })
+  })
+  await page.goto('/events')
+  const scroll = page.locator('.data-table').first()
+  const table = scroll.locator('table').first()
+  const header = table.getByRole('columnheader', { name: 'Type / reason', exact: true })
+  const handle = header.getByRole('button', { name: 'Resize Type / reason column' })
+  const longest = table.getByText(longestReason, { exact: true })
+  await expect(handle).toBeVisible()
+  await page.getByRole('button', { name: 'Load next page', exact: true }).click()
+  await expect(table).toHaveAttribute('aria-rowcount', '166')
+  await expect(longest).toHaveCount(0)
+  const initial = (await header.boundingBox())!.width
+  await handle.dblclick()
+  await expect.poll(async () => (await header.boundingBox())!.width).toBeGreaterThan(initial)
+  await scroll.evaluate(element => { element.scrollTop = element.scrollHeight })
+  await expect(longest).toBeAttached()
+  await expect.poll(() => longest.evaluate(element => {
+    const cell = element.closest('.table-cell-content')!
+    return cell.scrollWidth <= cell.clientWidth + 1
+  })).toBe(true)
+})
+
+test('Deployment image rollback reviews the exact changes and requires both confirmations', async ({ page }) => {
+  let applied = 0
+  await page.route('**/api/v1/resources/deployments/payments/api/yaml-diff', route => route.fulfill({ json: {
+    data: { absent: false, truncated: false, lines: [{ kind: 'added', text: 'serviceAccountName: reordered-worker' }] }, meta: { generation },
+  } }))
+  await page.route('**/api/v1/workloads/deployments/payments/api/rollback', async route => {
+    if (route.request().method() === 'GET') {
+      await route.fulfill({ json: { data: {
+        uid: metadata.uid, resourceVersion: '17', currentRevision: 4, previousRevision: 3, generation, reviewToken: 'reviewed-plan',
+        images: [{ container: 'api', init: false, current: 'example/api:4', previous: 'example/api:3' }],
+        currentConfigMaps: ['config-new'], previousConfigMaps: ['config-old'], otherDifferences: ['ConfigMap references'],
+        settings: [{ field: 'containers.api.env.LOG_LEVEL.configMapKey', current: 'config-new/current', previous: 'config-old/previous' }],
+      } } })
+      return
+    }
+    applied++
+    expect(route.request().headers()['x-kubepeep-csrf']).toBe('csrf_workspace')
+    expect(route.request().postDataJSON()).toMatchObject({
+      confirmed: true, action: 'rollbackDeployment', reviewToken: 'reviewed-plan', expectedGeneration: generation,
+      target: { namespace: 'payments', kind: 'Deployment', name: 'api' },
+    })
+    await route.fulfill({ json: { data: { accepted: true, action: 'rollbackDeployment', resourceVersion: '18', generation } } })
+  })
+  await page.goto('/workloads/deployments/payments/api')
+  await page.getByRole('tab', { name: 'Actions', exact: true }).click()
+  await page.getByRole('button', { name: 'Review image rollback' }).click()
+  const dialog = page.getByRole('alertdialog', { name: 'Roll back Deployment images' })
+  await expect(dialog).toContainText('example/api:4')
+  await expect(dialog).toContainText('example/api:3')
+  await expect(dialog).toContainText('config-old')
+  await dialog.getByText('Compare settings with revision 3').click()
+  await expect(dialog.getByRole('rowheader', { name: 'containers.api.env.LOG_LEVEL.configMapKey' })).toBeVisible()
+  await expect(dialog.getByRole('cell', { name: 'config-old/previous' })).toBeVisible()
+  await dialog.getByText('Changes since last apply').click()
+  await expect(dialog.getByRole('region', { name: 'YAML diff against last-applied' })).toContainText('serviceAccountName: reordered-worker')
+  const confirm = dialog.getByRole('button', { name: 'Roll back images' })
+  await expect(confirm).toBeDisabled()
+  await dialog.getByRole('checkbox').check()
+  await expect(confirm).toBeDisabled()
+  expect(applied).toBe(0)
+  await dialog.getByRole('textbox', { name: 'Type api to confirm' }).fill('api')
+  await confirm.click()
+  await expect(page.getByText('Image rollback accepted', { exact: true })).toBeVisible()
+  expect(applied).toBe(1)
+})
+
 test('menus, common filters, HPA bars and resizing stay consistent', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 1000 })
   await page.goto('/pods')
@@ -809,8 +927,34 @@ for (const target of [
     await page.getByRole('tab', { name: 'YAML', exact: true }).click()
     expect(reads).toBe(0)
     await page.getByRole('button', { name: 'Load authorized YAML' }).click()
+    if (target.kind === 'Pod') {
+      await page.getByRole('region', { name: 'YAML document', exact: true }).focus()
+      await page.keyboard.press('Control+f')
+      const viewerSearch = page.getByRole('textbox', { name: 'Search in YAML', exact: true })
+      await expect(viewerSearch).toBeFocused()
+      await viewerSearch.fill('before')
+    }
     await page.getByRole('button', { name: 'Edit YAML', exact: true }).click()
     const editor = page.getByLabel(`${target.kind} YAML`, { exact: true })
+    if (target.kind === 'Pod') {
+      const find = page.getByRole('textbox', { name: 'Find in YAML', exact: true })
+      const cancel = page.getByRole('button', { name: 'Cancel editing', exact: true })
+      await expect(find).toHaveValue('before')
+      await editor.press('Control+f')
+      await expect(find).toBeFocused()
+      await page.getByRole('button', { name: 'Close find and replace', exact: true }).click()
+      await cancel.press('Control+f')
+      await expect(find).toBeFocused()
+      await expect(find).toHaveValue('before')
+      await page.getByRole('button', { name: 'Close find and replace', exact: true }).click()
+      await cancel.press('Control+h')
+      const replacement = page.getByRole('textbox', { name: 'Replace with', exact: true })
+      await expect(replacement).toBeFocused()
+      await replacement.pressSequentially('after')
+      await page.getByRole('button', { name: 'Replace all', exact: true }).click()
+      await expect(editor).toContainText('after')
+      await page.getByRole('button', { name: 'Close find and replace', exact: true }).click()
+    }
     const draft = document.replace('"before"', '"after"') + '\n# editable line\n'.repeat(100)
     await editor.fill(draft)
     const save = page.getByRole('button', { name: `Save ${target.kind}`, exact: true })
@@ -1138,6 +1282,10 @@ for (const colored of [false, true]) {
       if (revision) await new Promise(resolve => setTimeout(resolve, 100))
       await route.fulfill({ json: { data: { csrfToken: 'csrf', generation: selected().generation } } })
     })
+    await page.route('**/api/v1/namespace-scopes?*', (route) => route.fulfill({ json: {
+      data: [{ id: 1, clusterProfileId: 1, context, name: 'Payments', mode: 'list', namespaces: ['payments'], defaultNamespace: 'payments', isDefault: true, version: 1 }],
+      meta: { generation: selected().generation },
+    } }))
     await page.route('**/api/v1/contexts/select', async (route) => {
       await new Promise(resolve => setTimeout(resolve, 100))
       context = route.request().postDataJSON().context
@@ -1166,6 +1314,61 @@ for (const colored of [false, true]) {
   })
 }
 
+
+test('keeps Events on the selected UID and pages recorded Pod and Deployment history', async ({ page }) => {
+  const observedAt = '2026-10-02T10:00:00Z'
+  const restart = { id: 'restart/main/2', podUid: 'current-pod-uid', podName: pod.name, kind: 'restart', occurredAt: observedAt, observedAt, reason: 'OOMKilled', count: 2, exitCode: 137, container: 'main' }
+  const archive = { id: 'event/older-event', podUid: 'previous-pod-uid', podName: 'api-previous-pod', kind: 'event', occurredAt: observedAt, observedAt, reason: 'Scheduled', count: 1, eventType: 'Normal', message: 'Assigned the previous Pod to its node.' }
+  const deploymentEvent = { ...archive, id: 'event/scale-up', podUid: metadata.uid, podName: 'api', objectKind: 'Deployment', reason: 'ScalingReplicaSet', message: 'Scaled the previous ReplicaSet.' }
+  const olderRestart = { ...restart, id: 'restart/main/1', count: 1, reason: 'Completed', exitCode: 0 }
+
+  await page.route(`**/api/v1/pods/payments/${pod.name}`, route => route.fulfill({ json: {
+    data: { metadata: { ...metadata, name: pod.name, uid: restart.podUid }, summary: pod, conditions: [], containers: [], initContainers: [], ephemeralContainers: [], relatedEvents: [], podHistory: [restart] }, meta: { generation },
+  } }))
+  await page.route('**/api/v1/workloads/deployments/payments/api', route => route.fulfill({ json: {
+    data: { ...metadata, metadata, kind: 'Deployment', status: 'Healthy', conditions: [], containers: [], related: [], podHistory: [restart, archive] }, meta: { generation },
+  } }))
+  await page.route(`**/api/v1/pods/payments/${pod.name}/history?*`, route => {
+    const parameters = new URL(route.request().url()).searchParams
+    expect(parameters.get('uid')).toBe(restart.podUid)
+    return route.fulfill({ json: { data: parameters.get('cursor') === 'older-restarts' ? { items: [olderRestart] } : { items: [restart], next: 'older-restarts' }, meta: { generation } } })
+  })
+  await page.route('**/api/v1/workloads/deployments/payments/api/history?*', route => {
+    expect(new URL(route.request().url()).searchParams.get('uid')).toBe(metadata.uid)
+    return route.fulfill({ json: { data: { items: [restart, archive, deploymentEvent] }, meta: { generation } } })
+  })
+  await page.route('**/api/v1/events?*', route => {
+    const parameters = new URL(route.request().url()).searchParams
+    const targetUID = parameters.get('objectUid')
+    if (!targetUID) return route.fallback()
+    expect([restart.podUid, metadata.uid]).toContain(targetUID)
+    const firstPage = !parameters.get('continue')
+    const event = { objectKind: 'Pod', objectName: pod.name, namespace: 'payments', timestamp: observedAt, reason: 'Ready', type: 'Normal', count: 1, source: 'kubelet' }
+    const data = targetUID === metadata.uid ? [] : firstPage ? [
+      { ...event, uid: 'new-event', objectUid: restart.podUid, message: 'Current Pod is ready.' },
+      { ...event, uid: 'previous-event', objectUid: 'previous-pod-uid', message: 'Previous Pod with the same name.' },
+    ] : [{ ...event, uid: 'older-live-event', objectUid: restart.podUid, message: 'Current Pod was scheduled.' }]
+    return route.fulfill({ json: { data, meta: { generation, page: { ...collection, next: targetUID === restart.podUid && firstPage ? 'older-live' : '' } } } })
+  })
+
+  await page.goto(`/pods/payments/${pod.name}`)
+  await page.getByRole('tab', { name: 'Events', exact: true }).click()
+  const history = page.getByRole('region', { name: 'Recorded Pod history' })
+  await expect(history.getByText('Container restarted', { exact: true })).toBeVisible()
+  await expect(history.getByText('main · OOMKilled · Exit code 137 · Restart count 2')).toBeVisible()
+  await expect(page.getByText('Current Pod is ready.')).toBeVisible()
+  await expect(page.getByText('Previous Pod with the same name.')).toHaveCount(0)
+  await page.getByRole('button', { name: 'Load older Kubernetes events' }).click()
+  await expect(page.getByText('Current Pod was scheduled.')).toBeVisible()
+  await page.getByRole('button', { name: 'Load older recorded events' }).click()
+  await expect(history.getByText('main · Completed · Exit code 0 · Restart count 1')).toBeVisible()
+
+  await page.goto('/workloads/deployments/payments/api')
+  await page.getByRole('tab', { name: 'Events', exact: true }).click()
+  await expect(history.getByText('api-previous-pod', { exact: true })).toBeVisible()
+  await expect(history.getByText(archive.message)).toBeVisible()
+  await expect(history.getByText(deploymentEvent.message)).toBeVisible()
+})
 
 test('events link to built-in and custom objects and can be acknowledged without deleting them', async ({ page }, testInfo) => {
   const writes: string[] = []

@@ -100,14 +100,21 @@ func (repository *NamespaceScopeRepository) Create(ctx context.Context, draft na
 		} else if conflict {
 			return namespaces.ErrConflict
 		}
+		var firstScope bool
+		if err := connection.QueryRowContext(ctx, `
+			SELECT NOT EXISTS (
+				SELECT 1 FROM namespace_scopes WHERE cluster_profile_id = ? AND context_name = ?
+			)`, draft.ClusterProfileID, draft.Context).Scan(&firstScope); err != nil {
+			return fmt.Errorf("sqlite namespace scopes: check first scope: %w", err)
+		}
 
 		now := repository.now().UTC().UnixMilli()
 		result, err := connection.ExecContext(ctx, `
 			INSERT INTO namespace_scopes (
 				cluster_profile_id, context_name, name, mode, default_namespace,
-				version, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, 1, ?, ?)`,
-			draft.ClusterProfileID, draft.Context, draft.Name, string(draft.Mode), nullableString(draft.DefaultNamespace), now, now)
+				is_default, version, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+			draft.ClusterProfileID, draft.Context, draft.Name, string(draft.Mode), nullableString(draft.DefaultNamespace), firstScope, now, now)
 		if err != nil {
 			return mapScopeWriteError(err)
 		}
@@ -124,7 +131,7 @@ func (repository *NamespaceScopeRepository) Create(ctx context.Context, draft na
 		created = namespaces.Scope{
 			ID: id, ClusterProfileID: draft.ClusterProfileID, Context: draft.Context,
 			Name: draft.Name, Mode: draft.Mode, Namespaces: append([]string(nil), draft.Namespaces...),
-			DefaultNamespace: copyNamespacePointer(draft.DefaultNamespace), IsDefault: false, Version: 1,
+			DefaultNamespace: copyNamespacePointer(draft.DefaultNamespace), IsDefault: firstScope, Version: 1,
 			CreatedAt: time.UnixMilli(now).UTC(), UpdatedAt: time.UnixMilli(now).UTC(),
 		}
 		return nil
