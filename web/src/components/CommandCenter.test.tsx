@@ -254,6 +254,20 @@ describe('CommandCenter', () => {
     expect(trigger).toHaveFocus()
   })
 
+  it('opens the match for the input value before React processes the change', () => {
+    const resource = { path: '/custom-resources/sample.example.com/v1/widgets35/n', label: 'Widget35', description: 'Pinned custom resource', keywords: ['wdgt35'] }
+    renderCommandCenter({ getResources: () => [resource], initialEntries: ['/workloads/custom'] })
+    fireEvent.click(screen.getByRole('button', { name: 'Open command center' }))
+    const search = screen.getByRole<HTMLInputElement>('combobox', { name: 'Search pages and resources' })
+    expect(screen.getByRole('option', { name: /Overview/, selected: true })).toBeVisible()
+    expect(screen.getByRole('option', { name: /Widget35/ })).toBeVisible()
+
+    search.value = 'wdgt35'
+    fireEvent.keyDown(search, { key: 'Enter' })
+
+    expect(screen.getByTestId('current-path')).toHaveTextContent(resource.path)
+  })
+
   it('traps Tab focus and restores the opener after Escape', () => {
     renderCommandCenter()
     const trigger = screen.getByRole('button', { name: 'Open command center' })

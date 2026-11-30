@@ -110,11 +110,14 @@ test('pinning keeps catalog scroll and adds the filtered resource to Ctrl+K', as
   await dialog.getByRole('button', { name: 'Close resource discovery' }).click()
 
   await page.keyboard.press('Control+k')
-  const command = page.getByRole('combobox', { name: 'Search pages and resources' })
+  const commandCenter = page.getByRole('dialog', { name: 'Command center' })
+  const command = commandCenter.getByRole('combobox', { name: 'Search pages and resources' })
   await command.fill('wdgt35')
-  await expect(page.getByRole('option', { name: /Widget35/ })).toBeVisible()
+  await expect(commandCenter.getByRole('option')).toHaveCount(1)
+  await expect(commandCenter.getByRole('option', { name: /Widget35/, selected: true })).toBeVisible()
   await command.press('Enter')
   await expect(page).toHaveURL(/\/custom-resources\/sample\.example\.com\/v1\/widgets35\/n$/)
+  await expect(page.getByRole('table', { name: 'Widget35 resources' })).toBeVisible()
 })
 
 test('pins native cluster resources, reorders views and isolates contexts', async ({ page }) => {
