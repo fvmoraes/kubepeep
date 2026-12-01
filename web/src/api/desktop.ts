@@ -2,6 +2,7 @@ import { Cancel, Invoke, InvokeCancelable, PlatformInfo, type InvokeResult } fro
 
 declare global {
   interface Window {
+    runtime?: { ClipboardSetText?: (text: string) => Promise<boolean> }
     go?: {
       desktop?: {
         Bridge?: {

@@ -227,20 +227,37 @@ test('column autofit includes the actual content of offscreen virtual rows', asy
 })
 
 test('Deployment image rollback reviews the exact changes and requires both confirmations', async ({ page }) => {
+  const name = 'payments-reconciliation-worker-for-international-settlements'
+  const container = 'international-settlement-and-reconciliation-worker'
+  const image = 'us-central1-docker.pkg.dev/example-payments/production/international-settlement-and-reconciliation-worker'
+  const currentImage = `${image}@sha256:${'d748ad04'.repeat(8)}`
+  const previousImage = `${image}@sha256:${'ff31c629'.repeat(8)}`
+  const setting = `containers.${container}.env.RECONCILIATION_LOG_LEVEL.configMapKey`
+  const diffLine = `  serviceAccountName: ${name}-service-account`
   let applied = 0, diffReads = 0
-  await page.route('**/api/v1/resources/deployments/payments/api/yaml-diff', (route) => {
+  await page.setViewportSize({ width: 390, height: 740 })
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText: async (value: string) => { sessionStorage.setItem('copied-deployment-name', value) } },
+    })
+  })
+  await page.route(`**/api/v1/workloads/deployments/payments/${name}`, (route) => route.fulfill({ json: {
+    data: { metadata: { ...metadata, name }, kind: 'Deployment', ready: 1, desired: 1, available: 1, updated: 1, status: 'Healthy', selector: {}, conditions: [], containers: [spec], related: [] },
+    meta: { generation },
+  } }))
+  await page.route(`**/api/v1/resources/deployments/payments/${name}/yaml-diff`, (route) => {
     diffReads++
     return route.fulfill({ json: {
-      data: { absent: false, truncated: false, lines: [{ kind: 'added', text: '  serviceAccountName: reordered-worker' }] }, meta: { generation },
+      data: { absent: false, truncated: false, lines: [{ kind: 'added', text: diffLine }] }, meta: { generation },
     } })
   })
-  await page.route('**/api/v1/workloads/deployments/payments/api/rollback', async route => {
+  await page.route(`**/api/v1/workloads/deployments/payments/${name}/rollback`, async route => {
     if (route.request().method() === 'GET') {
       await route.fulfill({ json: { data: {
         uid: metadata.uid, resourceVersion: '17', currentRevision: 4, previousRevision: 3, generation, reviewToken: 'reviewed-plan',
-        images: [{ container: 'api', init: false, current: 'example/api:4', previous: 'example/api:3' }],
+        images: [{ container, init: false, current: currentImage, previous: previousImage }],
         currentConfigMaps: ['config-new'], previousConfigMaps: ['config-old'], otherDifferences: ['ConfigMap references'],
-        settings: [{ field: 'containers.api.env.LOG_LEVEL.configMapKey', current: 'config-new/current', previous: 'config-old/previous' }],
+        settings: [{ field: setting, current: 'config-new/current', previous: 'config-old/previous' }],
       } } })
       return
     }
@@ -248,37 +265,66 @@ test('Deployment image rollback reviews the exact changes and requires both conf
     expect(route.request().headers()['x-kubepeep-csrf']).toBe('csrf_workspace')
     expect(route.request().postDataJSON()).toMatchObject({
       confirmed: true, action: 'rollbackDeployment', reviewToken: 'reviewed-plan', expectedGeneration: generation,
-      target: { namespace: 'payments', kind: 'Deployment', name: 'api' },
+      target: { namespace: 'payments', kind: 'Deployment', name },
     })
     await route.fulfill({ json: { data: { accepted: true, action: 'rollbackDeployment', resourceVersion: '18', generation } } })
   })
-  await page.goto('/workloads/deployments/payments/api')
+  await page.goto(`/workloads/deployments/payments/${name}`)
   await page.getByRole('tab', { name: 'Actions', exact: true }).click()
   await page.getByRole('button', { name: 'Review image rollback' }).click()
   const dialog = page.getByRole('alertdialog', { name: 'Roll back Deployment images' })
-  await expect(dialog).toContainText('example/api:4')
-  await expect(dialog).toContainText('example/api:3')
+  await expect(dialog).toContainText(currentImage)
+  await expect(dialog).toContainText(previousImage)
   await expect(dialog).toContainText('config-old')
+  await expect(dialog).toContainText(name)
+  const copyName = dialog.getByRole('button', { name: /^(Copy name|Copied)$/ })
+  await copyName.click()
+  expect(await page.evaluate(() => sessionStorage.getItem('copied-deployment-name'))).toBe(name)
   await dialog.getByText('Compare settings with revision 3').click()
-  await expect(dialog.getByRole('rowheader', { name: 'containers.api.env.LOG_LEVEL.configMapKey' })).toBeVisible()
+  await expect(dialog.getByRole('rowheader', { name: setting })).toBeVisible()
   await expect(dialog.getByRole('cell', { name: 'config-old/previous' })).toBeVisible()
   const compare = dialog.getByText('Changes since last apply')
   const diff = dialog.getByRole('region', { name: 'YAML diff against last-applied' })
   expect(diffReads).toBe(0)
   await compare.click()
-  await expect(diff).toContainText('serviceAccountName: reordered-worker')
+  await expect(diff).toContainText(diffLine.trim())
   await expect(diff).toHaveCSS('white-space', 'pre')
   await expect(diff).toHaveCSS('font-size', '14px')
-  expect(await diff.textContent()).toBe('+   serviceAccountName: reordered-worker')
+  expect(await diff.textContent()).toBe(`+ ${diffLine}`)
   expect(diffReads).toBe(1)
+  await diff.scrollIntoViewIfNeeded()
+  await expect(dialog.getByText(currentImage, { exact: true })).not.toBeInViewport()
+  await expect(copyName).toBeInViewport({ ratio: 1 })
+  await page.evaluate(() => {
+    window.runtime = {
+      ClipboardSetText: async (value: string) => {
+        sessionStorage.setItem('native-copied-deployment-name', value)
+        return true
+      },
+    }
+  })
+  await copyName.click()
+  expect(await page.evaluate(() => sessionStorage.getItem('native-copied-deployment-name'))).toBe(name)
+  const confirm = dialog.getByRole('button', { name: 'Roll back images' })
+  await expect(confirm).toBeInViewport({ ratio: 1 })
+  expect(await dialog.evaluate(element => element.scrollWidth - element.clientWidth)).toBeLessThanOrEqual(1)
   await compare.click()
   await expect(diff).toHaveCount(0)
-  const confirm = dialog.getByRole('button', { name: 'Roll back images' })
   await expect(confirm).toBeDisabled()
+  const confirmationText = dialog.getByRole('textbox', { name: 'Type ROLLBACK to confirm', exact: true })
+  await expect(dialog.getByText('Uppercase and lowercase both work.', { exact: true })).toBeVisible()
+  await confirmationText.fill('ROLLBACK')
+  await expect(confirm).toBeDisabled()
+  await confirmationText.fill(name)
   await dialog.getByRole('checkbox').check()
   await expect(confirm).toBeDisabled()
   expect(applied).toBe(0)
-  await dialog.getByRole('textbox', { name: 'Type api to confirm' }).fill('api')
+  await confirmationText.fill('ROLLBACK')
+  await expect(confirm).toBeEnabled()
+  await confirmationText.fill('RollBack')
+  await expect(confirm).toBeEnabled()
+  await confirmationText.fill('rollback')
+  await expect(confirm).toBeEnabled()
   await confirm.click()
   await expect(page.getByText('Image rollback accepted', { exact: true })).toBeVisible()
   expect(applied).toBe(1)

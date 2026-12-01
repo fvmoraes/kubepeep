@@ -2,7 +2,7 @@ import { PortForwardList } from './PortForwardList'
 import { saveForwardRecipe } from '../api/portForwards'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { Copy, Minus, Plus } from 'lucide-react'
+import { Minus, Plus } from 'lucide-react'
 
 import {
   APIError,
@@ -38,6 +38,7 @@ import type {
 } from '../api/types'
 import { Badge, Button, Input, Select } from './ui'
 import { ConfirmDialog } from './ui/ConfirmDialog'
+import { CopyValueButton } from './ui/CopyValueButton'
 import { useToast } from './ui/Toast'
 import { YamlDiffContent } from './YamlDiffContent'
 import { workloadActionCatalog, type WorkloadActionID } from './workloadActionCatalog'
@@ -109,27 +110,6 @@ async function csrfForGeneration(generation: string, signal: AbortSignal): Promi
   return sharedCsrfForGeneration(generation, signal)
 }
 
-function CopyValueButton({ label, value }: { label: string; value: string }) {
-  const [copied, setCopied] = useState(false)
-  return (
-    <Button
-      variant="ghost"
-      data-tip={`Copy ${label}`}
-      onClick={async () => {
-        try {
-          await navigator.clipboard.writeText(value)
-          setCopied(true)
-          window.setTimeout(() => setCopied(false), 1500)
-        } catch {
-          setCopied(false)
-        }
-      }}
-    >
-      <Copy size={12} aria-hidden="true" />{copied ? 'Copied' : label}
-    </Button>
-  )
-}
-
 function LastAppliedRollbackDiff({ namespace, name, plan }: { namespace: string; name: string; plan: DeploymentRollbackPlan }) {
   const [open, setOpen] = useState(false)
   const diff = useQuery({
@@ -152,7 +132,7 @@ function LastAppliedRollbackDiff({ namespace, name, plan }: { namespace: string;
 
 function RollbackChanges({ plan, namespace, name }: { plan: DeploymentRollbackPlan; namespace: string; name: string }) {
   return (
-    <div className="grid gap-2">
+    <div className="grid grid-cols-1 gap-2">
       <p className="m-0">Review the images from revision {plan.previousRevision} for the Deployment currently at revision {plan.currentRevision}.</p>
       <ul className="m-0 grid list-none gap-2 p-0">
         {plan.images.map(image => <li key={`${image.init}/${image.container}`} className="rounded-md border border-kp-overlay-0 px-2.5 py-1.5">
@@ -174,8 +154,12 @@ function RollbackChanges({ plan, namespace, name }: { plan: DeploymentRollbackPl
       {plan.settings?.length ? <details>
         <summary className="cursor-pointer font-medium text-kp-text">Compare settings with revision {plan.previousRevision}</summary>
         <div className="max-h-52 overflow-auto">
-          <table className="w-full border-collapse text-left text-content">
-            <thead><tr>{['Field', 'Current', 'Previous'].map(label => <th key={label} className="p-1" scope="col">{label}</th>)}</tr></thead>
+          <table className="w-full table-fixed border-collapse text-left text-content">
+            <thead><tr>
+              <th className="w-1/2 p-1" scope="col">Field</th>
+              <th className="p-1" scope="col">Current</th>
+              <th className="p-1" scope="col">Previous</th>
+            </tr></thead>
             <tbody>{plan.settings.map(setting => <tr key={setting.field} className="border-t border-kp-overlay-0 align-top">
               <th scope="row" className="break-all p-1 font-mono text-kp-text">{setting.field}</th>
               <td className="break-all p-1">{setting.current || '—'}</td>
@@ -488,7 +472,7 @@ export function WorkloadActions({ detail, selection }: { detail: WorkloadDetail;
         resources={[{ kind: detail.kind, namespace: detail.metadata.namespace, name: detail.metadata.name }]}
         consequenceNote={confirmAction === 'restart' ? 'Managed Pods are recreated according to the controller strategy; availability may change during rollout.' : 'Dependent objects managed by this controller (such as ReplicaSets, Pods and Jobs) are garbage-collected by Kubernetes after deletion. This action cannot be undone.'}
         confirmLabel={`${confirmAction === 'restart' ? 'Restart' : 'Delete'} ${detail.kind}`}
-        requireTypingName={confirmAction === 'delete' ? detail.metadata.name : undefined}
+        confirmationText={confirmAction === 'delete' ? detail.metadata.name : undefined}
         pending={remove.isPending || restart.isPending}
         onConfirm={() => confirmAction === 'restart' ? restart.mutate() : remove.mutate()}
         onCancel={() => setConfirmAction(null)}
@@ -497,10 +481,11 @@ export function WorkloadActions({ detail, selection }: { detail: WorkloadDetail;
         open
         title="Roll back Deployment images"
         description={<RollbackChanges plan={rollbackPlan} namespace={detail.metadata.namespace} name={detail.metadata.name} />}
-        resources={[{ kind: 'Deployment', namespace: detail.metadata.namespace, name: detail.metadata.name }]}
+        resources={[{ kind: 'Deployment', namespace: detail.metadata.namespace, name: detail.metadata.name, copyName: true }]}
         consequenceNote="Kubernetes will replace Pods according to the Deployment strategy. This rollback applies only the reviewed image changes."
         acknowledgementLabel="I reviewed the image changes and understand that Pods will be replaced."
-        requireTypingName={detail.metadata.name}
+        confirmationText="ROLLBACK"
+        ignoreConfirmationCase
         confirmLabel="Roll back images"
         pending={rollback.isPending}
         onConfirm={() => rollback.mutate(rollbackPlan)}
