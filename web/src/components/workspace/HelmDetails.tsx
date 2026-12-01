@@ -64,11 +64,11 @@ export function HelmDocumentEditor({driver,namespace,name,format,selection}:{dri
   }catch(error){if(!request.signal.aborted)setError(error)}
   finally{if(!request.signal.aborted){setPending(false);setConfirming(false)}}
  }
- return <section ref={shortcutScope} className="resource-yaml-editor gap-3" aria-label={`Helm ${format}`}>
+ return <section ref={shortcutScope} className="resource-yaml-editor grid gap-2" aria-label={`Helm ${format}`}>
   <p className="m-0 text-content text-kp-subtext">{format==='values'?'Stored YAML values; Base64 strings stay encoded. Saving upgrades the current chart and runs its hooks.':'Manifest stored by Helm; it may differ from live changes. Open a related resource to edit its live YAML.'}</p>
   {!document?<p className="m-0 text-content text-kp-overlay-text">Load YAML to reveal this document, which may contain sensitive values. It is kept only while this tab is open.</p>:null}
   {saved?<p role="status" className="text-content text-kp-green">Helm revision {saved} applied. Load YAML to inspect the new values.</p>:null}
-  {!editing?<YamlViewer value={document?.document} pending={pending} error={error?new Error(helmError(error)):null} onLoad={()=>void load()} initialSearch={search} onSearchChange={setSearch} actions={document&&format==='values'?<Button disabled={pending} onClick={()=>{setDraft(document.document);setEditing(true);setError(undefined)}}>Edit values</Button>:undefined}/>:<>
+  {!editing?<YamlViewer value={document?.document} pending={pending} error={error?new Error(helmError(error)):null} onLoad={()=>void load()} actions={document&&format==='values'?<Button disabled={pending} onClick={()=>{setDraft(document.document);setEditing(true);setError(undefined)}}>Edit values</Button>:undefined}/>:<>
    <div className="flex flex-wrap gap-2"><Button disabled={pending||draft===document?.document} onClick={review}>Review and apply values</Button><Button variant="secondary" disabled={pending} onClick={()=>{setEditing(false);setDraft('');setError(undefined)}}>Cancel editing</Button></div>
    <label id={`${id}-label`} className="text-content font-bold" htmlFor={id}>Helm values YAML · revision {document?.revision}</label>
    <YamlCodeEditor id={id} value={draft} disabled={pending} onChange={setDraft} initialSearch={search} onSearchChange={setSearch} shortcutScope={shortcutScope} shortcutsEnabled={!confirming}/>

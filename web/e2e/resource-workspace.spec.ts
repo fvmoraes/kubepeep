@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test'
+import { expect, test, type Locator, type Page } from '@playwright/test'
 import { readFile } from 'node:fs/promises'
 import { gatewayCollections } from '../src/navigation/gateway'
 
@@ -9,6 +9,24 @@ const spec = { name: 'api', image: 'example/api:1', ports: [], resources: budget
 const pod = { namespace: 'payments', name: 'api-with-a-long-name-abcdef', ready: { current: 1, desired: 1 }, restarts: 0, status: 'Running', node: 'worker-1', ip: '10.0.0.1', owner: { kind: 'Deployment', name: 'api' }, ageSeconds: 60, problematic: false, resources: budget, containerResources: { api: budget }, secrets: ['credentials'], configMaps: ['settings'] }
 const yaml = 'apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: api\n  namespace: payments\n  uid: uid-api\n  resourceVersion: "17"\nspec:\n  replicas: 1\n'
 const collection = { limit: 100, next: '', complete: true, truncated: false, filterScope: 'collection' }
+
+async function expectAuthorizedYaml(panel: Locator, content: string, reads: () => number) {
+  await panel.getByRole('tab', { name: 'YAML', exact: true }).click()
+  const load = panel.getByRole('button', { name: 'Load authorized YAML', exact: true })
+  const document = panel.getByRole('region', { name: 'YAML document', exact: true })
+  await expect(load).toBeEnabled()
+  await expect(document).toHaveCount(0)
+  expect(reads()).toBe(0)
+  await load.click()
+  await expect(document).toContainText(content)
+  expect(reads()).toBe(1)
+  await expect(document.locator('code')).toHaveCSS('font-size', '14px')
+  await expect(panel.getByRole('textbox', { name: /^(Search|Find) in YAML$/ })).toHaveCount(0)
+  const tools = panel.getByRole('group', { name: 'YAML document tools' })
+  await expect(tools.getByRole('button', { name: 'Wrap', exact: true })).toBeVisible()
+  await expect(tools.getByRole('button', { name: 'Copy YAML to clipboard' })).toBeVisible()
+  await expect(tools.getByRole('button', { name: 'Download YAML' })).toBeVisible()
+}
 
 async function expectFixedSplit(page: Page) {
   const viewportHeight = page.viewportSize()!.height
@@ -209,10 +227,13 @@ test('column autofit includes the actual content of offscreen virtual rows', asy
 })
 
 test('Deployment image rollback reviews the exact changes and requires both confirmations', async ({ page }) => {
-  let applied = 0
-  await page.route('**/api/v1/resources/deployments/payments/api/yaml-diff', route => route.fulfill({ json: {
-    data: { absent: false, truncated: false, lines: [{ kind: 'added', text: 'serviceAccountName: reordered-worker' }] }, meta: { generation },
-  } }))
+  let applied = 0, diffReads = 0
+  await page.route('**/api/v1/resources/deployments/payments/api/yaml-diff', (route) => {
+    diffReads++
+    return route.fulfill({ json: {
+      data: { absent: false, truncated: false, lines: [{ kind: 'added', text: '  serviceAccountName: reordered-worker' }] }, meta: { generation },
+    } })
+  })
   await page.route('**/api/v1/workloads/deployments/payments/api/rollback', async route => {
     if (route.request().method() === 'GET') {
       await route.fulfill({ json: { data: {
@@ -241,8 +262,17 @@ test('Deployment image rollback reviews the exact changes and requires both conf
   await dialog.getByText('Compare settings with revision 3').click()
   await expect(dialog.getByRole('rowheader', { name: 'containers.api.env.LOG_LEVEL.configMapKey' })).toBeVisible()
   await expect(dialog.getByRole('cell', { name: 'config-old/previous' })).toBeVisible()
-  await dialog.getByText('Changes since last apply').click()
-  await expect(dialog.getByRole('region', { name: 'YAML diff against last-applied' })).toContainText('serviceAccountName: reordered-worker')
+  const compare = dialog.getByText('Changes since last apply')
+  const diff = dialog.getByRole('region', { name: 'YAML diff against last-applied' })
+  expect(diffReads).toBe(0)
+  await compare.click()
+  await expect(diff).toContainText('serviceAccountName: reordered-worker')
+  await expect(diff).toHaveCSS('white-space', 'pre')
+  await expect(diff).toHaveCSS('font-size', '14px')
+  expect(await diff.textContent()).toBe('+   serviceAccountName: reordered-worker')
+  expect(diffReads).toBe(1)
+  await compare.click()
+  await expect(diff).toHaveCount(0)
   const confirm = dialog.getByRole('button', { name: 'Roll back images' })
   await expect(confirm).toBeDisabled()
   await dialog.getByRole('checkbox').check()
@@ -404,10 +434,9 @@ test('contains list, logs, environment and YAML scrolling inside the fixed split
   await panel.getByRole('button', { name: 'Load authorized YAML' }).click()
   const document = panel.getByRole('region', { name: 'YAML document' })
   await expect(document).toContainText('document line 199')
-  await panel.getByRole('textbox', { name: 'Search in YAML' }).fill('document line 199')
-  await panel.getByRole('button', { name: 'Next match' }).click()
-  expect(await document.evaluate((element) => element.scrollTop)).toBeGreaterThan(0)
-  await expect(document.locator('mark')).toBeInViewport()
+  await document.hover()
+  await page.mouse.wheel(0, 500)
+  await expect.poll(() => document.evaluate((element) => element.scrollTop)).toBeGreaterThan(0)
   expect(await tab.evaluate((element) => element.scrollTop)).toBe(0)
   expect(await panel.locator('.workspace-body').evaluate((element) => element.scrollTop)).toBe(0)
   expect(await list.evaluate((element) => element.scrollTop)).toBe(listScroll)
@@ -639,6 +668,16 @@ test('YAML editing preserves syntax colors, undo and the full document beyond th
     element.dispatchEvent(new ClipboardEvent('paste', { clipboardData, bubbles: true, cancelable: true }))
   }, document)
   await expect.poll(() => editor.locator('.cm-line').count()).toBeLessThan(300)
+  const find = page.getByRole('textbox', { name: 'Find in YAML', exact: true })
+  const search = page.getByRole('search', { name: 'Find and replace in YAML' })
+  await editor.press('Control+f')
+  await find.fill('no-such-yaml-value')
+  await find.press('Enter')
+  await expect(search.getByRole('status')).toHaveText('No matches.')
+  await find.fill('comment')
+  await search.getByRole('button', { name: 'Select all', exact: true }).click()
+  await expect(search.getByRole('status')).toHaveText('Too many matches to select at once.')
+  await find.press('Escape')
   const scroller = page.locator('.yaml-editor .cm-scroller')
   await scroller.evaluate(element => { element.scrollTop = element.scrollHeight })
   await expect(editor).toContainText('# comment 4999')
@@ -862,15 +901,19 @@ const inventoryExamples: Array<{ path: string; api: string; row: Record<string, 
 ]
 
 for (const example of inventoryExamples) {
-  test(`${example.path} loads selected data and shares full list / 70% overlay behavior`, async ({ page }) => {
+  test(`${example.path} shares authorized YAML and fixed overlay behavior`, async ({ page }) => {
     const identity = { ...metadata, ...(example.cluster ? { namespace: undefined } : {}) }
     const row = { ...identity, ageSeconds: 60, ...example.row }
-    let detailReads = 0
+    let detailReads = 0, yamlReads = 0
     await page.route(`**/api/v1/${example.api}?*`, (route) => route.fulfill({ json: { data: [row], meta: { generation, page: collection } } }))
     await page.route(`**/api/v1/${example.api}/**`, (route) => {
       detailReads++
       expect(new URL(route.request().url()).pathname).toBe(`/api/v1/${example.api}/${example.cluster ? '' : 'payments/'}api`)
       return route.fulfill({ json: { data: { metadata: identity, ...(example.nested ? { summary: row } : row), ...example.detail }, meta: { generation } } })
+    })
+    await page.route(`**/api/v1/resources/${example.api}/${example.cluster ? '' : 'payments/'}api/yaml`, (route) => {
+      yamlReads++
+      return route.fulfill({ json: { data: { yaml, kind: 'Deployment', generation } } })
     })
     await page.goto(example.path)
     const table = page.getByRole('table').first()
@@ -891,6 +934,7 @@ for (const example of inventoryExamples) {
       await expect(panel.getByRole('tabpanel')).toContainText(example.expected)
       await expectFixedSplit(page)
       expect((await inventory.boundingBox())!.height).toBeCloseTo(initial.height, 0)
+      if (iteration === 0) await expectAuthorizedYaml(panel, 'name: api', () => yamlReads)
       await panel.getByRole('button', { name: 'Close resource workspace' }).click()
       await expect(panel).toHaveCount(0)
       await expect(page.locator('.resource-detail-slot')).toBeHidden()
@@ -909,7 +953,8 @@ for (const target of [
   { collection: 'cluster-roles', kind: 'ClusterRole', name: 'system:discovery', namespace: null, path: '/access/cluster-roles/system%3Adiscovery', apiVersion: 'rbac.authorization.k8s.io/v1' },
 ]) {
   test(`${target.kind} YAML edits in the fixed detail pane and retains conflicts`, async ({ page }, testInfo) => {
-    const document = JSON.stringify({ apiVersion: target.apiVersion, kind: target.kind, metadata: { name: target.name, ...(target.namespace ? { namespace: target.namespace } : {}), uid: 'uid-api', resourceVersion: '17', labels: { edit: 'before' } } }, null, 2)
+    const labels = target.kind === 'Pod' ? { edit: 'before', editToo: 'before' } : { edit: 'before' }
+    const document = JSON.stringify({ apiVersion: target.apiVersion, kind: target.kind, metadata: { name: target.name, ...(target.namespace ? { namespace: target.namespace } : {}), uid: 'uid-api', resourceVersion: '17', labels } }, null, 2)
     let reads = 0, writes = 0
     await page.route(`**/api/v1/resources/${target.collection}/**/yaml`, async (route) => {
       if (route.request().method() === 'PUT') {
@@ -927,33 +972,80 @@ for (const target of [
     await page.getByRole('tab', { name: 'YAML', exact: true }).click()
     expect(reads).toBe(0)
     await page.getByRole('button', { name: 'Load authorized YAML' }).click()
-    if (target.kind === 'Pod') {
-      await page.getByRole('region', { name: 'YAML document', exact: true }).focus()
-      await page.keyboard.press('Control+f')
-      const viewerSearch = page.getByRole('textbox', { name: 'Search in YAML', exact: true })
-      await expect(viewerSearch).toBeFocused()
-      await viewerSearch.fill('before')
-    }
+    const preview = page.getByRole('region', { name: 'YAML document', exact: true })
+    await expect(preview).toBeVisible()
+    await expect(page.getByRole('textbox', { name: 'Search in YAML', exact: true })).toHaveCount(0)
+    const previewFont = target.kind === 'Pod' ? await preview.locator('code').evaluate((element) => {
+      const { fontFamily, fontSize, lineHeight } = getComputedStyle(element)
+      return { fontFamily, fontSize, lineHeight }
+    }) : undefined
     await page.getByRole('button', { name: 'Edit YAML', exact: true }).click()
     const editor = page.getByLabel(`${target.kind} YAML`, { exact: true })
     if (target.kind === 'Pod') {
       const find = page.getByRole('textbox', { name: 'Find in YAML', exact: true })
       const cancel = page.getByRole('button', { name: 'Cancel editing', exact: true })
-      await expect(find).toHaveValue('before')
+      const findActions = page.getByRole('group', { name: 'Find actions' })
+      const replaceActions = page.getByRole('group', { name: 'Replace actions' })
+      const selected = editor.locator('.cm-searchMatch-selected')
+      const close = page.getByRole('button', { name: 'Close find and replace', exact: true })
+      await expect(find).toHaveAttribute('placeholder', 'Ctrl+F / Ctrl+H')
+      await expect(find).toHaveCSS('font-size', '14px')
+      await expect(find).toHaveCSS('height', '28px')
+      await expect(findActions).toHaveCount(0)
+      await expect(replaceActions).toHaveCount(0)
+      expect(previewFont).toMatchObject({ fontSize: '14px', lineHeight: '21px' })
+      expect(previewFont?.fontFamily).toContain('Roboto Mono')
+      expect(await editor.locator('.cm-line').first().evaluate((element) => {
+        const { fontFamily, fontSize, lineHeight } = getComputedStyle(element)
+        return { fontFamily, fontSize, lineHeight }
+      })).toEqual(previewFont)
       await editor.press('Control+f')
       await expect(find).toBeFocused()
-      await page.getByRole('button', { name: 'Close find and replace', exact: true }).click()
+      await find.fill('before')
+      await findActions.getByRole('button', { name: 'Next', exact: true }).click()
+      const firstMatch = editor.locator('.cm-line').filter({ hasText: '"edit":' })
+      const secondMatch = editor.locator('.cm-line').filter({ hasText: '"editToo":' })
+      await expect(firstMatch.locator('.cm-searchMatch-selected')).toHaveText('before')
+      await findActions.getByRole('button', { name: 'Next', exact: true }).click()
+      await expect(secondMatch.locator('.cm-searchMatch-selected')).toHaveText('before')
+      await findActions.getByRole('button', { name: 'Previous', exact: true }).click()
+      await expect(firstMatch.locator('.cm-searchMatch-selected')).toHaveText('before')
+      await findActions.getByRole('button', { name: 'Select all', exact: true }).click()
+      await expect(selected).toHaveCount(2)
+      await close.click()
+      await expect(findActions).toHaveCount(0)
       await cancel.press('Control+f')
       await expect(find).toBeFocused()
       await expect(find).toHaveValue('before')
-      await page.getByRole('button', { name: 'Close find and replace', exact: true }).click()
+      const showReplace = page.getByRole('button', { name: 'Show replace', exact: true })
+      await showReplace.click()
+      await expect(replaceActions).toBeVisible()
+      await page.getByRole('button', { name: 'Hide replace', exact: true }).click()
+      await expect(replaceActions).toHaveCount(0)
+      await expect(find).toBeFocused()
       await cancel.press('Control+h')
       const replacement = page.getByRole('textbox', { name: 'Replace with', exact: true })
       await expect(replacement).toBeFocused()
-      await replacement.pressSequentially('after')
-      await page.getByRole('button', { name: 'Replace all', exact: true }).click()
-      await expect(editor).toContainText('after')
-      await page.getByRole('button', { name: 'Close find and replace', exact: true }).click()
+      await replacement.fill('after')
+      const findBox = (await find.boundingBox())!
+      const nextBox = (await findActions.getByRole('button', { name: 'Next', exact: true }).boundingBox())!
+      expect(findBox.width).toBeLessThanOrEqual(192)
+      expect(nextBox.y).toBe(findBox.y)
+      await page.screenshot({ path: testInfo.outputPath('yaml-search-desktop.png') })
+      await page.setViewportSize({ width: 390, height: 844 })
+      await expect(find).toBeInViewport()
+      await expect(replacement).toBeInViewport()
+      await expect(replaceActions.getByRole('button', { name: 'Replace all', exact: true })).toBeInViewport()
+      await page.screenshot({ path: testInfo.outputPath('yaml-search-mobile.png') })
+      await page.setViewportSize({ width: 1440, height: 900 })
+      await replaceActions.getByRole('button', { name: 'Replace', exact: true }).click()
+      await expect(firstMatch).toContainText('after')
+      await expect(secondMatch).toContainText('before')
+      await replaceActions.getByRole('button', { name: 'Replace all', exact: true }).click()
+      await expect(secondMatch).toContainText('after')
+      await replacement.press('Escape')
+      await expect(replaceActions).toHaveCount(0)
+      await expect(editor).toBeFocused()
     }
     const draft = document.replace('"before"', '"after"') + '\n# editable line\n'.repeat(100)
     await editor.fill(draft)
@@ -986,16 +1078,24 @@ for (const target of [
 }
 
 for (const [kind, plural] of [['Deployment', 'deployments'], ['ReplicaSet', 'replicasets'], ['DaemonSet', 'daemonsets'], ['StatefulSet', 'statefulsets'], ['Job', 'jobs'], ['CronJob', 'cronjobs']]) {
-  test(`${kind} loads its own detail including nullable workload arrays`, async ({ page }) => {
+  test(`${kind} loads its own detail and authorized YAML including nullable workload arrays`, async ({ page }) => {
     const row = { ...metadata, kind, ready: 1, desired: 1, available: 1, updated: 1, status: 'Healthy', ageSeconds: 60 }
+    let yamlReads = 0
     await page.route('**/api/v1/workloads?*', (route) => route.fulfill({ json: { data: [row], meta: { generation, page: collection } } }))
     await page.route(`**/api/v1/workloads/${plural}/payments/api`, (route) => route.fulfill({ json: { data: { ...row, metadata, containers: [spec], conditions: null, related: null }, meta: { generation } } }))
+    await page.route(`**/api/v1/resources/${plural}/payments/api/yaml`, (route) => {
+      yamlReads++
+      return route.fulfill({ json: { data: { yaml: yaml.replace('kind: Deployment', `kind: ${kind}`), kind, generation } } })
+    })
     await page.goto(`/workloads/kind/${plural}`)
     await page.getByRole('button', { name: `Open ${kind} api in payments`, exact: true }).click()
     const panel = page.locator('.workspace-panel')
     await expect(panel.getByRole('tabpanel')).toContainText('example/api:1')
     await expect(panel).toHaveAttribute('aria-label', `${kind} api`)
     await expectFixedSplit(page)
+    await expectAuthorizedYaml(panel, `kind: ${kind}`, () => yamlReads)
+    await panel.getByRole('button', { name: 'Edit YAML', exact: true }).click()
+    await expect(panel.getByRole('textbox', { name: 'Find in YAML', exact: true })).toHaveAttribute('placeholder', 'Ctrl+F / Ctrl+H')
     await panel.getByRole('button', { name: 'Close resource workspace' }).click()
     await expect(panel).toHaveCount(0)
     await page.reload()

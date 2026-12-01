@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 import type { SelectionSummary } from '../../api/types'
 import { ResourceYamlEditor } from './ResourceYamlEditor'
@@ -93,6 +93,33 @@ it('aborts an in-flight YAML read on unmount and leaves no payload in query cach
   view.unmount()
   expect(signal?.aborted).toBe(true)
   expect(JSON.stringify(client.getQueryCache().getAll().map((query) => query.state.data))).not.toContain('original-value')
+})
+
+it('cancels a pending diff on close and ignores its response after reopening', async () => {
+  const { fetchMock } = setup()
+  const open = screen.getByRole('button', { name: 'Diff vs last-applied' })
+  expect(open).toBeDisabled()
+  fireEvent.click(screen.getByRole('button', { name: 'Load authorized YAML' }))
+  await waitFor(() => expect(open).toBeEnabled())
+
+  let finishClosedRequest!: (response: Response) => void
+  const closedRequest = new Promise<Response>((resolve) => { finishClosedRequest = resolve })
+  fetchMock.mockReturnValueOnce(closedRequest)
+  fireEvent.click(open)
+  await waitFor(() => expect(fetchMock.mock.lastCall?.[0]).toBe('/api/v1/resources/pods/payments/sample/yaml-diff'))
+  const signal = fetchMock.mock.lastCall?.[1]?.signal
+  expect(signal?.aborted).toBe(false)
+  expect(screen.getByText('Computing diff…')).toBeVisible()
+  fireEvent.click(screen.getByRole('button', { name: 'Close diff' }))
+  expect(signal?.aborted).toBe(true)
+  expect(open).toHaveAttribute('aria-expanded', 'false')
+
+  fetchMock.mockResolvedValueOnce(json({ absent: false, truncated: false, lines: [{ kind: 'added', text: 'new comparison' }] }))
+  fireEvent.click(open)
+  const diff = await screen.findByRole('region', { name: 'YAML diff against last-applied' })
+  await act(async () => finishClosedRequest(json({ absent: true, truncated: false, lines: [] })))
+  expect(diff).toBeVisible()
+  expect(diff).toHaveTextContent('new comparison')
 })
 
 it('preserves Base64 exactly and refuses to silently save UTF-8 in Secret.data', async () => {
