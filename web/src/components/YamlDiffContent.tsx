@@ -7,7 +7,8 @@ export function YamlDiffContent({ diff }: { diff: YAMLDiff }) {
     <div
       aria-label="YAML diff against last-applied"
       role="region"
-      className="yaml-document max-h-64 overflow-auto rounded-md border border-kp-overlay-0 bg-kp-crust p-3 font-mono text-content leading-relaxed"
+      tabIndex={0}
+      className="yaml-document mono max-h-64 overflow-auto whitespace-pre rounded-md border border-kp-overlay-0 bg-kp-crust p-3 text-content"
     >
       {diff.lines.map((line, index) => (
         <div key={`${index}-${line.kind}`} className={line.kind === 'added' ? 'text-kp-green' : line.kind === 'removed' ? 'text-kp-red' : 'text-kp-overlay-text'}>

@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test'
+import { readFile } from 'node:fs/promises'
 
 // Shared mock fabric for the post-MVP features: global resource search
 // (F7-04), saved favorites (F7-01) and the YAML diff against last-applied
@@ -146,7 +147,7 @@ test('favorite star persists through the allowlisted preferences PUT (F7-01)', a
   await expect(page.getByRole('option', { name: /deployment · payments|pod · payments/i }).first()).toBeVisible()
 })
 
-test('yaml diff renders added and removed lines and the absent baseline state (F7-02)', async ({ page }) => {
+test('yaml diff preserves indentation and closes on demand or YAML reload (F7-02)', async ({ page }) => {
   await page.goto('/pods')
   await expect(page.getByRole('heading', { name: 'Pods' })).toBeVisible()
   await page.waitForTimeout(300)
@@ -155,21 +156,93 @@ test('yaml diff renders added and removed lines and the absent baseline state (F
   await expect(page).toHaveURL(/\/pods\/payments\/api-abc$/)
   await expect(page.getByRole('region', { name: 'Pod api-abc' })).toBeVisible()
   await page.getByRole('tab', { name: 'YAML' }).click()
-  await page.getByRole('button', { name: 'Load authorized YAML' }).click()
-  await expect(page.getByLabel('YAML document')).toBeVisible()
+  const load = page.getByRole('button', { name: 'Load authorized YAML' })
+  const preview = page.getByLabel('YAML document', { exact: true })
+  const openDiff = page.getByRole('button', { name: 'Diff vs last-applied' })
+  const closeDiff = page.getByRole('button', { name: 'Close diff' })
+  await load.click()
+  await expect(preview).toContainText('resourceVersion: "17"')
 
-  await page.getByRole('button', { name: 'Diff vs last-applied' }).click()
+  await openDiff.click()
   const diff = page.getByLabel('YAML diff against last-applied')
   await expect(diff).toBeVisible()
-  await expect(diff).toContainText('-   example: "1"')
-  await expect(diff).toContainText('+   example: "2"')
+  expect(await diff.locator(':scope > div').allTextContents()).toEqual(['  metadata:', '-   example: "1"', '+   example: "2"'])
+  await expect(diff).toHaveCSS('white-space', 'pre')
+  await expect(diff).toHaveCSS('font-size', '14px')
+  await expect(diff).toHaveCSS('line-height', '21px')
+
+  await closeDiff.click()
+  await expect(diff).toHaveCount(0)
+  await expect(preview).toBeVisible()
+
+  await openDiff.click()
+  await expect(diff).toBeVisible()
+  let finishReload!: () => void
+  const reload = new Promise<void>((resolve) => { finishReload = resolve })
+  await page.route('**/api/v1/resources/pods/payments/api-abc/yaml', async (route) => {
+    await reload
+    return route.fulfill({ json: { data: {
+      generation, kind: 'Pod', updateCapability: 'yaml.pods.update', yaml: 'apiVersion: v1\nkind: Pod\nmetadata:\n  resourceVersion: "18"\n',
+    }, meta } })
+  })
+  await load.click()
+  try {
+    await expect(page.getByRole('button', { name: 'Loading YAML…' })).toBeDisabled()
+    await expect(diff).toHaveCount(0)
+    await expect(openDiff).toBeDisabled()
+  } finally {
+    finishReload()
+  }
+  await expect(preview).toContainText('resourceVersion: "18"')
+  await expect(diff).toHaveCount(0)
+  await expect(openDiff).toHaveAttribute('aria-expanded', 'false')
 
   await page.route('**/api/v1/resources/pods/payments/api-abc/yaml-diff', async (route) => {
     await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ data: { absent: true, truncated: false, lines: [] }, meta }) })
   })
-  await page.getByRole('button', { name: 'Diff vs last-applied' }).click()
-  await expect(page.getByText('No last-applied baseline was found.')).toBeVisible()
+  await openDiff.click()
+  const baselineMissing = page.getByText('No last-applied baseline was found.')
+  await expect(baselineMissing).toBeVisible()
   await expect(diff).toHaveCount(0)
+  await closeDiff.click()
+  await expect(baselineMissing).toHaveCount(0)
+})
+
+test('YAML preview wraps long values and copies or downloads the original text', async ({ page }) => {
+  const yaml = `apiVersion: v1\nkind: Pod\nmetadata:\n  annotations:\n    longValue: ${'A'.repeat(1000)}\n`
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText: async (value: string) => { sessionStorage.setItem('copied-yaml-test', value) } },
+    })
+  })
+  await page.route('**/api/v1/resources/pods/payments/api-abc/yaml', (route) => route.fulfill({ json: { data: {
+    generation, kind: 'Pod', updateCapability: 'yaml.pods.update', yaml,
+  }, meta } }))
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.goto('/pods/payments/api-abc')
+  await page.getByRole('tab', { name: 'YAML' }).click()
+  await page.getByRole('button', { name: 'Load authorized YAML' }).click()
+  const preview = page.getByRole('region', { name: 'YAML document', exact: true })
+  const overflow = () => preview.locator('code').evaluate((code) => {
+    const scrollContainer = code.parentElement!
+    return scrollContainer.scrollWidth - scrollContainer.clientWidth
+  })
+  await expect.poll(overflow).toBeGreaterThan(100)
+  await page.getByRole('button', { name: 'Wrap', exact: true }).click()
+  await expect.poll(overflow).toBeLessThanOrEqual(1)
+
+  const copy = page.getByRole('button', { name: 'Copy YAML to clipboard' })
+  await copy.click()
+  await expect(copy).toHaveText('Copied')
+  expect(await page.evaluate(() => sessionStorage.getItem('copied-yaml-test'))).toBe(yaml)
+  const downloading = page.waitForEvent('download')
+  await page.getByRole('button', { name: 'Download YAML' }).click()
+  const download = await downloading
+  expect(download.suggestedFilename()).toBe('resource.yaml')
+  expect(await readFile((await download.path())!, 'utf8')).toBe(yaml)
+
+  await page.getByRole('button', { name: 'Unwrap', exact: true }).click()
+  await expect.poll(overflow).toBeGreaterThan(100)
 })
 
 test('bulk namespace paste previews counts and saves one scope without cluster discovery (U12)', async ({ page, context }) => {

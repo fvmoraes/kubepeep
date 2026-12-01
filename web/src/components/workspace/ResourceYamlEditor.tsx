@@ -101,7 +101,7 @@ export function ResourceYamlEditor({ collection, namespace, name, selection }: {
     {saved ? <p role="status" className="text-content text-kp-green">{saved} saved. Load YAML to inspect the new version.</p> : null}
     {!editing ? <>
       {collection === 'secrets' && !original ? <p className="m-0 text-content text-kp-overlay-text">Load YAML to reveal this Secret’s full document. It is kept only while this tab is open.</p> : null}
-      <YamlViewer value={original?.yaml} initialSearch={search} onSearchChange={setSearch} pending={pending} error={error ? new Error(errorMessage(error)) : null} onLoad={() => void load()} diffTarget={namespace && diffCollections.has(collection) ? { collection, namespace, name, generation: selection.generation } : undefined} actions={original ? <>
+      <YamlViewer value={original?.yaml} pending={pending} error={error ? new Error(errorMessage(error)) : null} onLoad={() => void load()} diffTarget={namespace && diffCollections.has(collection) ? { collection, namespace, name, generation: selection.generation } : undefined} actions={original ? <>
         <Button disabled={!canEdit || pending} onClick={() => { setDraft(original.yaml); setEditing(true); setError(null) }}>Edit YAML</Button>
         {!canEdit ? <span className="text-content text-kp-overlay-text">{permissions.isPending ? 'Checking update permission…' : permissions.isError ? 'Update permission could not be confirmed.' : 'Read only · update permission required.'}</span> : null}
         {!canEdit && !permissions.isPending ? <Button variant="secondary" disabled={permissions.isFetching} onClick={() => void permissions.refetch()}>Check permission again</Button> : null}

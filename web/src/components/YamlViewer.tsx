@@ -1,12 +1,14 @@
 import { APIError, getYAMLDiff, type YAMLDiff } from '../api/client'
 import { YamlDiffContent } from './YamlDiffContent'
-import { Badge, Button, Input } from '../components/ui'
+import { Badge, Button } from './ui'
 import { PrismLight as SyntaxHighlighter } from 'react-syntax-highlighter'
 import yaml from 'react-syntax-highlighter/dist/esm/languages/prism/yaml'
 import vscDarkPlus from 'react-syntax-highlighter/dist/esm/styles/prism/vsc-dark-plus'
-import { useMemo, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 
 SyntaxHighlighter.registerLanguage('yaml', yaml)
+
+const yamlTypography = { fontFamily: 'inherit', fontSize: 'inherit', lineHeight: 'inherit' }
 
 function formatError(error: unknown): string {
   if (error instanceof APIError) return `${error.code}: ${error.message}`
@@ -27,8 +29,6 @@ interface YamlViewerProps {
   onLoad: () => void
   diffTarget?: YamlDiffTarget
   actions?: ReactNode
-  initialSearch?: string
-  onSearchChange?: (search: string) => void
 }
 
 type DiffState =
@@ -37,47 +37,13 @@ type DiffState =
   | { kind: 'ready'; diff: YAMLDiff }
   | { kind: 'error'; message: string }
 
-export function YamlViewer({ value, pending, error, onLoad, diffTarget, actions, initialSearch = '', onSearchChange }: YamlViewerProps) {
+export function YamlViewer({ value, pending, error, onLoad, diffTarget, actions }: YamlViewerProps) {
   const [diffState, setDiffState] = useState<DiffState>({ kind: 'idle' })
-  const [search, setSearch] = useState(initialSearch)
-  const [matchIndex, setMatchIndex] = useState(0)
   const [wrap, setWrap] = useState(false)
   const [copied, setCopied] = useState(false)
-  const containerRef = useRef<HTMLDivElement | null>(null)
-  const searchInputRef = useRef<HTMLInputElement>(null)
-
-  // Local, in-memory search over the already-fetched document (V5-08): the
-  // document never leaves memory and matches are counted across the whole text.
-  const lines = useMemo(() => (value ?? '').split('\n'), [value])
-  const matches = useMemo(() => {
-    if (search === '') return [] as Array<{ line: number; index: number }>
-    const needle = search.toLowerCase()
-    const found: Array<{ line: number; index: number }> = []
-    lines.forEach((line, lineIndex) => {
-      let cursor = line.toLowerCase().indexOf(needle)
-      while (cursor !== -1) {
-        found.push({ line: lineIndex, index: cursor })
-        if (found.length >= 2000) return
-        cursor = line.toLowerCase().indexOf(needle, cursor + needle.length)
-      }
-    })
-    return found
-  }, [lines, search])
-
-  function jumpTo(match: { line: number; index: number }) {
-    const container = containerRef.current
-    if (!container) return
-    const target = container.querySelectorAll('[data-yaml-line]')[match.line] as HTMLElement | undefined
-    if (!target) return
-    container.scrollTop += target.getBoundingClientRect().top - container.getBoundingClientRect().top - (container.clientHeight - target.offsetHeight) / 2
-  }
-
-  function showMatch(step: number) {
-    if (matches.length === 0) return
-    const next = (matchIndex + step + matches.length) % matches.length
-    setMatchIndex(next)
-    jumpTo(matches[next])
-  }
+  const diffRequest = useRef<AbortController | null>(null)
+  const diffExpanded = diffState.kind !== 'idle'
+  useEffect(() => () => diffRequest.current?.abort(), [])
 
   async function copyDocument() {
     if (value === undefined) return
@@ -101,87 +67,60 @@ export function YamlViewer({ value, pending, error, onLoad, diffTarget, actions,
     URL.revokeObjectURL(url)
   }
 
-  async function loadDiff() {
+  function closeDiff() {
+    diffRequest.current?.abort()
+    diffRequest.current = null
+    setDiffState({ kind: 'idle' })
+  }
+
+  async function toggleDiff() {
+    if (diffExpanded) {
+      closeDiff()
+      return
+    }
     if (!diffTarget) return
+    const request = new AbortController()
+    diffRequest.current = request
     setDiffState({ kind: 'pending' })
     try {
-      const diff = await getYAMLDiff(diffTarget.collection, diffTarget.namespace, diffTarget.name, undefined, diffTarget.generation)
-      setDiffState({ kind: 'ready', diff })
+      const diff = await getYAMLDiff(diffTarget.collection, diffTarget.namespace, diffTarget.name, request.signal, diffTarget.generation)
+      if (!request.signal.aborted) setDiffState({ kind: 'ready', diff })
     } catch (cause) {
-      setDiffState({ kind: 'error', message: formatError(cause) })
+      if (!request.signal.aborted) setDiffState({ kind: 'error', message: formatError(cause) })
+    } finally {
+      if (diffRequest.current === request) diffRequest.current = null
     }
   }
 
   return (
-    <section className="yaml-viewer mt-3 flex flex-col gap-2 border-t border-kp-overlay-0 pt-3" aria-label="Authorized YAML" onKeyDownCapture={event => {
-      if (event.nativeEvent.isComposing || event.altKey || event.shiftKey || event.ctrlKey === event.metaKey || event.key.toLowerCase() !== 'f' || !searchInputRef.current) return
-      event.preventDefault()
-      event.stopPropagation()
-      searchInputRef.current.focus({ preventScroll: true })
-      searchInputRef.current.select()
-    }}>
-      <div className="flex flex-wrap items-center gap-2"><Button variant="secondary" className="justify-self-start" disabled={pending} onClick={onLoad}>
+    <section className="yaml-viewer mt-3 flex flex-col gap-2 border-t border-kp-overlay-0 pt-3" aria-label="Authorized YAML">
+      <div className="flex flex-wrap items-center gap-2"><Button variant="secondary" className="justify-self-start" disabled={pending} onClick={() => { closeDiff(); onLoad() }}>
         {pending ? 'Loading YAML…' : 'Load authorized YAML'}
       </Button>{actions}</div>
-      {error ? <p className="text-content text-kp-red">{formatError(error)}</p> : null}
+      {error ? <p role="alert" className="text-content text-kp-red">{formatError(error)}</p> : null}
       {value !== undefined ? (
         <>
-          <div className="flex flex-wrap items-center gap-2" role="search">
-            <Input ref={searchInputRef} aria-label="Search in YAML" aria-keyshortcuts="Control+F Meta+F" title="Find in YAML (Ctrl+F)" placeholder="Search in YAML" value={search} maxLength={128} onChange={(event) => { setSearch(event.target.value); onSearchChange?.(event.target.value); setMatchIndex(0) }} onKeyDown={(event) => { if (event.key === 'Enter') { event.preventDefault(); showMatch(event.shiftKey ? -1 : 1) } }} className="w-44" />
-            <small className="text-content text-kp-overlay-text" role="status">{search === '' ? '' : matches.length === 0 ? 'no matches' : `${matchIndex + 1} of ${matches.length}`}</small>
-            <Button variant="secondary" disabled={matches.length === 0} onClick={() => showMatch(-1)} aria-label="Previous match">↑</Button>
-            <Button variant="secondary" disabled={matches.length === 0} onClick={() => showMatch(1)} aria-label="Next match">↓</Button>
+          <div className="yaml-viewer-tools flex flex-wrap items-center gap-2" role="group" aria-label="YAML document tools">
             <Button variant="secondary" onClick={() => setWrap((current) => !current)} aria-pressed={wrap}>{wrap ? 'Unwrap' : 'Wrap'}</Button>
             <Button variant="secondary" onClick={() => void copyDocument()} aria-label="Copy YAML to clipboard">{copied ? 'Copied' : 'Copy'}</Button>
             <Button variant="secondary" onClick={downloadDocument} aria-label="Download YAML">Download</Button>
           </div>
           <div
-            ref={containerRef}
             aria-label="YAML document"
-              tabIndex={0}
-            className={`yaml-document mono overflow-auto rounded-md border border-kp-overlay-0 bg-kp-crust p-3 text-content leading-relaxed ${wrap ? 'whitespace-pre-wrap' : ''}`}
+            tabIndex={0}
+            className="yaml-document mono overflow-auto rounded-md border border-kp-overlay-0 bg-kp-crust p-3 text-content"
             role="region"
           >
-            {search === '' ? (
-              <SyntaxHighlighter
-                language="yaml"
-                PreTag="div"
-                style={vscDarkPlus}
-                wrapLongLines={wrap}
-                codeTagProps={{ style: { fontFamily: 'inherit' } }}
-                customStyle={{ background: 'transparent', margin: 0, padding: 0, fontFamily: 'inherit' }}
-              >
-                {value}
-              </SyntaxHighlighter>
-            ) : (
-              <div>
-                {lines.map((line, lineIndex) => {
-                  const needle = search.toLowerCase()
-                  const lower = line.toLowerCase()
-                  const segments: Array<{ text: string; match: boolean }> = []
-                  let cursor = 0
-                  let at = needle === '' ? -1 : lower.indexOf(needle)
-                  while (at !== -1) {
-                    if (at > cursor) segments.push({ text: line.slice(cursor, at), match: false })
-                    segments.push({ text: line.slice(at, at + needle.length), match: true })
-                    cursor = at + needle.length
-                    at = lower.indexOf(needle, cursor)
-                  }
-                  if (segments.length === 0 || cursor < line.length) segments.push({ text: line.slice(cursor), match: false })
-                  return (
-                    <div key={lineIndex} data-yaml-line={lineIndex} className={wrap ? 'whitespace-pre-wrap' : 'whitespace-pre'}>
-                      {segments.map((segment, partIndex) =>
-                        segment.match ? (
-                          <mark key={partIndex} className="bg-kp-accent-border text-kp-text">{segment.text}</mark>
-                        ) : (
-                          <span key={partIndex}>{segment.text}</span>
-                        ),
-                      )}
-                    </div>
-                  )
-                })}
-              </div>
-            )}
+            <SyntaxHighlighter
+              language="yaml"
+              PreTag="div"
+              style={vscDarkPlus}
+              wrapLongLines={wrap}
+              codeTagProps={{ style: { ...yamlTypography, overflowWrap: wrap ? 'anywhere' : undefined } }}
+              customStyle={{ background: 'transparent', margin: 0, padding: 0, ...yamlTypography }}
+            >
+              {value}
+            </SyntaxHighlighter>
           </div>
         </>
       ) : (
@@ -191,15 +130,17 @@ export function YamlViewer({ value, pending, error, onLoad, diffTarget, actions,
         <div className="flex flex-wrap items-center gap-2">
           <Button
             variant="secondary"
-            disabled={value === undefined || diffState.kind === 'pending'}
-            onClick={() => void loadDiff()}
+            disabled={value === undefined || pending}
+            aria-expanded={diffExpanded}
+            onClick={() => void toggleDiff()}
           >
-            {diffState.kind === 'pending' ? 'Computing diff…' : 'Diff vs last-applied'}
+            {diffExpanded ? 'Close diff' : 'Diff vs last-applied'}
           </Button>
+          {diffState.kind === 'pending' ? <span role="status" className="text-content text-kp-overlay-text">Computing diff…</span> : null}
           {diffState.kind === 'ready' && diffState.diff.truncated ? <Badge variant="warning">truncated</Badge> : null}
         </div>
       ) : null}
-      {diffState.kind === 'error' ? <p className="text-content text-kp-red">{diffState.message}</p> : null}
+      {diffState.kind === 'error' ? <p role="alert" className="text-content text-kp-red">{diffState.message}</p> : null}
       {diffState.kind === 'ready' ? <YamlDiffContent diff={diffState.diff} /> : null}
     </section>
   )

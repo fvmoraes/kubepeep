@@ -254,8 +254,8 @@ main > .resource-family-nav { flex-shrink: 0; }
 .workspace-tab-content :is(.yaml-viewer, .resource-yaml-editor) { display: flex; flex-direction: column; min-height: 0; }
 .workspace-tab-content .yaml-viewer { flex: 1; margin: 0; padding: 0; border: 0; }
 .workspace-tab-content :is(.yaml-viewer, .resource-yaml-editor) > * { flex-shrink: 0; }
-.workspace-tab-content .yaml-viewer [role=search] { flex-wrap: nowrap; overflow-x: auto; padding: 2px; }
-.workspace-tab-content .yaml-viewer [role=search] > * { flex-shrink: 0; }
+.workspace-tab-content .yaml-viewer-tools { flex-wrap: nowrap; overflow-x: auto; padding: 2px; }
+.workspace-tab-content .yaml-viewer-tools > * { flex-shrink: 0; }
 .workspace-tab-content :is(.yaml-document, .yaml-editor) { flex: 1 1 0; min-height: 0; resize: none; overscroll-behavior: contain; }
 .workspace-tab-content .resource-yaml-editor > .yaml-viewer { flex: 1 1 0; }
 
@@ -330,6 +330,7 @@ main > .resource-family-nav { flex-shrink: 0; }
 .resource-usage[data-tone="danger"] .resource-usage-track > span { background: var(--color-kp-red); }
 .yaml-editor { width: 100%; min-height: 400px; height: 50vh; overflow: hidden; border: 1px solid var(--color-kp-overlay-1); border-radius: var(--radius-md); }
 .yaml-editor:focus-within { border-color: var(--color-kp-mauve); }
+.yaml-editor .yaml-search-input { max-width: 12rem; flex: 1 1 8rem; }
 .release-notice { flex-shrink: 0; padding-top: 6px; text-align: right; font-size: var(--text-content); color: var(--color-kp-sky); }
 .release-notice a:hover { text-decoration: underline; }
 

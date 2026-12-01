@@ -32,5 +32,8 @@ export function DynamicYAML({ entry, generation }: { entry: WorkspaceEntry; gene
     catch (error) { if (!request.signal.aborted) setError(error) }
     finally { if (!request.signal.aborted) setPending(false) }
   }
-  return <><p className="m-0 text-content text-kp-overlay-text">Read-only resource YAML. Values keep their original encoding. The document loads only when requested.</p><YamlViewer value={value} pending={pending} error={error} onLoad={() => void load()} /></>
+  return <section className="resource-yaml-editor grid gap-2" aria-label="Resource YAML viewer">
+    <p className="m-0 text-content text-kp-overlay-text">Read-only resource YAML. Values keep their original encoding.</p>
+    <YamlViewer value={value} pending={pending} error={error} onLoad={() => void load()} />
+  </section>
 }

@@ -2,6 +2,7 @@ import { expect, test, type Page } from '@playwright/test'
 import type { DynamicResource, Preferences } from '../src/api/types'
 
 const sql: DynamicResource = { group: 'sql.cnrm.cloud.google.com', version: 'v1beta1', resource: 'sqldatabases', kind: 'SQLDatabase', namespaced: true, shortNames: ['sqldb'] }
+const sqlYaml = 'apiVersion: sql.cnrm.cloud.google.com/v1beta1\nkind: SQLDatabase\nmetadata:\n  name: billing\nspec:\n  value: c2VjcmV0\n' + '# scroll fixture\n'.repeat(100)
 const node: DynamicResource = { group: '', version: 'v1', resource: 'nodes', kind: 'Node', namespaced: false, shortNames: ['no'] }
 const emptyPreferences = (): Preferences => ({ version: 1, ui: { language: 'en' }, logs: { wrap: false, timestamps: true, tailLines: 200 }, dashboard: { logScanWindow: '15m', sectionOrder: ['summary'], hiddenSections: [] }, filters: { pods: { version: 1, items: [] }, workloads: { version: 1, items: [] }, events: { version: 1, items: [] }, logs: { version: 1, items: [] } }, columns: { hidden: {} }, customViews: [] })
 const pageMeta = { limit: 100, next: '', complete: true, truncated: false, filterScope: 'collection' }
@@ -19,7 +20,7 @@ async function mockViews(page: Page, catalog = [sql, node]) {
     else if (path.startsWith('/api/v1/dynamic-resources/')) {
       const parts = path.split('/'); const isNode = parts[6] === 'nodes'
       const item = { name: isNode ? 'worker-1' : 'billing', namespace: isNode ? undefined : 'payments', kind: isNode ? 'Node' : 'SQLDatabase', uid: 'u1', resourceVersion: 'rv1', ageSeconds: 180, columns: [{ name: 'Name', type: 'string', format: 'name' }, { name: 'Status', type: 'string' }, { name: 'Instance', type: 'string' }, { name: 'Message', type: 'string', priority: 1 }], cells: [isNode ? 'worker-1' : 'billing', 'Ready', 'production-db', 'Private networking enabled'] }
-      if (path.endsWith('/yaml')) { state.documents++; data = { yaml: 'apiVersion: sql.cnrm.cloud.google.com/v1beta1\nkind: SQLDatabase\nmetadata:\n  name: billing\nspec:\n  value: c2VjcmV0\n', generation } }
+      if (path.endsWith('/yaml')) { state.documents++; data = { yaml: isNode ? 'apiVersion: v1\nkind: Node\nmetadata:\n  name: worker-1\n' : sqlYaml, generation } }
       else if (parts.length === 8) { state.inventory.push(url); data = [item] } else data = item
     }
     else if (path === '/api/v1/pods') data = [{ name: 'api-with-a-very-long-resource-name', namespace: 'payments', status: 'Running', ready: { current: 1, desired: 1 }, restarts: 0, containerCount: 1, containers: [{ name: 'api', state: 'running', ready: true }], node: 'worker-1', ageSeconds: 20 }]
@@ -66,10 +67,22 @@ test('discover, pin and inspect CRDs with printer columns and a fixed overlay', 
   expect(state.documents).toBe(0)
   await page.screenshot({ path: testInfo.outputPath('custom-detail-desktop.png') })
   await page.getByRole('tab', { name: 'YAML', exact: true }).click()
+  const preview = page.getByRole('region', { name: 'YAML document', exact: true })
+  const previewCode = preview.locator('code')
+  await expect(preview).toHaveCount(0)
   expect(state.documents).toBe(0)
   await page.getByRole('button', { name: 'Load authorized YAML' }).click()
-  await expect(page.getByText('value: c2VjcmV0', { exact: false })).toBeVisible()
+  await expect(preview).toContainText('value: c2VjcmV0')
+  expect(state.documents).toBe(1)
+  await expect(previewCode).toHaveCSS('font-family', /Roboto Mono/)
+  await expect(previewCode).toHaveCSS('font-size', '14px')
+  await expect(previewCode.locator('span[style*="color:"]').first()).toBeVisible()
+  await expect(page.getByRole('textbox', { name: /^(Search|Find) in YAML$/ })).toHaveCount(0)
   await expect(page.getByRole('button', { name: /Apply|Edit YAML/ })).toHaveCount(0)
+  await preview.hover()
+  await page.mouse.wheel(0, 240)
+  await expect.poll(() => preview.evaluate(element => element.scrollTop)).toBeGreaterThan(0)
+  expect(await page.locator('.workspace-tab-content').evaluate(element => element.scrollTop)).toBe(0)
   await page.getByRole('button', { name: 'Close resource workspace' }).click()
   await expect(page.locator('.resource-detail-slot')).not.toBeVisible()
   await page.reload()
@@ -136,6 +149,18 @@ test('pins native cluster resources, reorders views and isolates contexts', asyn
   await page.getByRole('navigation', { name: 'Pinned resource views' }).getByRole('link', { name: 'Node core' }).click()
   await expect(page.getByRole('button', { name: 'Open Node worker-1' })).toBeVisible()
   expect(state.inventory.at(-1)?.searchParams.has('namespace')).toBe(false)
+  await page.getByRole('button', { name: 'Open Node worker-1' }).click()
+  await page.getByRole('tab', { name: 'YAML', exact: true }).click()
+  const preview = page.getByRole('region', { name: 'YAML document', exact: true })
+  await expect(preview).toHaveCount(0)
+  expect(state.documents).toBe(0)
+  await page.getByRole('button', { name: 'Load authorized YAML', exact: true }).click()
+  await expect(preview).toContainText('kind: Node')
+  await expect(preview.locator('code')).toHaveCSS('font-size', '14px')
+  await expect(page.getByRole('textbox', { name: /^(Search|Find) in YAML$/ })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'Edit YAML', exact: true })).toHaveCount(0)
+  expect(state.documents).toBe(1)
+  await page.getByRole('button', { name: 'Close resource workspace' }).click()
   await page.getByRole('button', { name: 'Manage Node core v1' }).click()
   await page.getByRole('button', { name: 'Move left', exact: true }).click()
   await expect.poll(() => state.preferences.customViews?.[0].items[0].kind).toBe('Node')
