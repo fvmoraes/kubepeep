@@ -203,7 +203,7 @@ func (handler *Dashboard) Metrics(w http.ResponseWriter, r *http.Request) {
 	}
 	result.Value.Pods = podsBlock.Value
 	result.Complete, result.Truncated = podsBlock.Complete, podsBlock.Truncated
-	rebuildMetricRanks(&result.Value)
+	result.Value.RebuildRanks()
 	handler.writeResult(w, r, binding, resolution, result, page)
 }
 
@@ -332,6 +332,9 @@ func totalDashboardFailure(value any) error {
 	}
 	if _, ok := codes[dashboard.CodeUpstreamTimeout]; ok {
 		return api.NewHTTPError(http.StatusGatewayTimeout, dashboard.CodeUpstreamTimeout, "Dashboard collection timed out.", nil, nil)
+	}
+	if _, ok := codes[dashboard.CodeUpstreamThrottled]; ok {
+		return api.NewHTTPError(http.StatusTooManyRequests, dashboard.CodeUpstreamThrottled, "The Metrics API is throttling collection.", nil, nil)
 	}
 	if _, ok := codes[dashboard.CodeFeatureUnavailable]; ok {
 		return api.NewHTTPError(http.StatusServiceUnavailable, dashboard.CodeFeatureUnavailable, "The optional Kubernetes feature is unavailable.", nil, nil)
@@ -679,13 +682,9 @@ func filterMetrics(block *dashboard.DashboardBlockDTO[dashboard.MetricsDTO], que
 }
 
 func compareMetrics(left, right dashboard.PodMetricDTO, field, order string) int {
-	var leftValue, rightValue int64
-	switch field {
-	case "cpu":
-		leftValue, rightValue = left.CPUMillicores, right.CPUMillicores
-	case "memory":
-		leftValue, rightValue = left.MemoryBytes, right.MemoryBytes
-	}
+	// A missing sample sorts below any measured value so expired points never
+	// float to the top of a desc table.
+	leftValue, rightValue := metricSortValue(left, field), metricSortValue(right, field)
 	if leftValue != rightValue {
 		comparison := 1
 		if leftValue < rightValue {
@@ -703,31 +702,19 @@ func compareMetrics(left, right dashboard.PodMetricDTO, field, order string) int
 	return comparison
 }
 
-func rebuildMetricRanks(value *dashboard.MetricsDTO) {
-	ranks := make([]dashboard.MetricRankDTO, 0, len(value.Pods))
-	for _, pod := range value.Pods {
-		ranks = append(ranks, dashboard.MetricRankDTO{Namespace: pod.Namespace, Pod: pod.Pod, CPUMillicores: pod.CPUMillicores, MemoryBytes: pod.MemoryBytes})
-	}
-	value.TopCPU = append([]dashboard.MetricRankDTO(nil), ranks...)
-	sort.Slice(value.TopCPU, func(left, right int) bool {
-		if value.TopCPU[left].CPUMillicores != value.TopCPU[right].CPUMillicores {
-			return value.TopCPU[left].CPUMillicores > value.TopCPU[right].CPUMillicores
+func metricSortValue(pod dashboard.PodMetricDTO, field string) int64 {
+	value := int64(-1)
+	switch field {
+	case "cpu":
+		if pod.CPUMillicores != nil {
+			value = *pod.CPUMillicores
 		}
-		return value.TopCPU[left].Namespace+"\x00"+value.TopCPU[left].Pod < value.TopCPU[right].Namespace+"\x00"+value.TopCPU[right].Pod
-	})
-	value.TopMemory = append([]dashboard.MetricRankDTO(nil), ranks...)
-	sort.Slice(value.TopMemory, func(left, right int) bool {
-		if value.TopMemory[left].MemoryBytes != value.TopMemory[right].MemoryBytes {
-			return value.TopMemory[left].MemoryBytes > value.TopMemory[right].MemoryBytes
+	case "memory":
+		if pod.MemoryBytes != nil {
+			value = *pod.MemoryBytes
 		}
-		return value.TopMemory[left].Namespace+"\x00"+value.TopMemory[left].Pod < value.TopMemory[right].Namespace+"\x00"+value.TopMemory[right].Pod
-	})
-	if len(value.TopCPU) > 10 {
-		value.TopCPU = value.TopCPU[:10]
 	}
-	if len(value.TopMemory) > 10 {
-		value.TopMemory = value.TopMemory[:10]
-	}
+	return value
 }
 
 func containsFolded(search string, values ...string) bool {

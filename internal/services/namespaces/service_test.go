@@ -111,7 +111,8 @@ func TestCreateAllFailsClosedWhenNamespaceListIsDenied(t *testing.T) {
 
 func TestSelectAllUsesExactlyTheCatalogOrderAndPrefersGlobal(t *testing.T) {
 	repository := newFakeRepository()
-	repository.scopes[7] = Scope{ID: 7, ClusterProfileID: 1, Context: "development", Name: "Everything", Mode: ScopeModeAll, Version: 1}
+	initial := "payments"
+	repository.scopes[7] = Scope{ID: 7, ClusterProfileID: 1, Context: "development", Name: "Everything", Mode: ScopeModeAll, Version: 1, DefaultNamespace: &initial}
 	coordinator := &fakeCoordinator{binding: SelectionBinding{ClusterProfileID: 1, Context: "development", ActiveScopeID: 3, Generation: "gen_41"}}
 	service := NewService(repository, coordinator, catalogFunc(func(context.Context, SelectionBinding) ([]string, error) {
 		return []string{"zeta", "alpha", "payments"}, nil
@@ -122,9 +123,31 @@ func TestSelectAllUsesExactlyTheCatalogOrderAndPrefersGlobal(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertStrings(t, resolution.Namespaces, []string{"zeta", "alpha", "payments"})
-	if !resolution.PreferGlobal || result.Generation != "gen_42" || coordinator.lastMutation.Activation.ScopeID != 7 {
+	if !resolution.PreferGlobal || result.Generation != "gen_42" || coordinator.lastMutation.Activation.ScopeID != 7 ||
+		resolution.DefaultNamespace == nil || *resolution.DefaultNamespace != initial {
 		t.Fatalf("resolution=%#v result=%#v mutation=%#v", resolution, result, coordinator.lastMutation)
 	}
+}
+
+func TestAllScopeValidatesInitialNamespaceOnWriteAndActivation(t *testing.T) {
+	t.Parallel()
+	initial := "removed"
+	repository := newFakeRepository()
+	binding := SelectionBinding{ClusterProfileID: 1, Context: "development", Generation: "gen_41"}
+	service := NewService(repository, &fakeCoordinator{binding: binding}, catalogFunc(func(context.Context, SelectionBinding) ([]string, error) {
+		return []string{"default", "billing"}, nil
+	}))
+	request := ScopeWriteRequest{ClusterProfileID: 1, Context: "development", Name: "Everything", Mode: ScopeModeAll,
+		DefaultNamespace: &initial, ExpectedGeneration: binding.Generation}
+	if _, err := service.Create(t.Context(), request); !errors.Is(err, ErrValidation) {
+		t.Fatalf("write accepted namespace outside the catalog: %v", err)
+	}
+	saved := Scope{ClusterProfileID: 1, Context: "development", Mode: ScopeModeAll, DefaultNamespace: &initial}
+	resolved, err := service.ResolveForOperation(t.Context(), binding, saved)
+	if err != nil || resolved.DefaultNamespace != nil || !resolved.PreferGlobal {
+		t.Fatalf("activation did not recover from a removed initial namespace: %+v, %v", resolved, err)
+	}
+	assertStrings(t, resolved.Namespaces, []string{"default", "billing"})
 }
 
 func TestSelectRejectsScopeFromAnotherProfileContext(t *testing.T) {

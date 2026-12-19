@@ -30,6 +30,7 @@ type DashboardBackend struct {
 	logBudget     dashboard.LogBudget
 	now           func() time.Time
 	discovery     *metricsDiscoveryCache
+	retention     *dashboard.MetricsRetention
 	metrics       *observability.Registry
 	resources     *ResourceBackend
 	requests      *resourcecore.RequestCoalescer
@@ -60,6 +61,7 @@ func newDashboardBackend(clients dashboardClientProvider, authorizer authorizati
 		clients: clients, authorization: authorizer,
 		queryBudget: queryBudget.Normalized(), logBudget: dashboard.DefaultLogBudget(), now: time.Now,
 		discovery:   newMetricsDiscoveryCache(defaultDiscoveryCacheTTL, time.Now),
+		retention:   dashboard.NewMetricsRetention(time.Now),
 		requests:    resourcecore.NewRequestCoalescer(),
 		scanCounter: dashboard.EmptyCounter(dashboard.CounterNotCollected),
 	}
@@ -277,8 +279,24 @@ func (backend *DashboardBackend) Events(ctx context.Context, binding namespaces.
 }
 
 func (backend *DashboardBackend) Metrics(ctx context.Context, binding namespaces.SelectionBinding, resolution namespaces.ScopeResolution) dashboard.DashboardBlockDTO[dashboard.MetricsDTO] {
-	service, _ := backend.service(binding)
-	return service.PodMetrics(ctx, dashboardSelection(binding, resolution))
+	selection := dashboardSelection(binding, resolution)
+	namespaces := canonicalDashboardNamespaces(selection.Namespaces)
+	value, err := backend.requests.Do(ctx, podMetricsCoalesceKey(binding, namespaces), func(shared context.Context) (any, error) {
+		_, adapter := backend.service(binding)
+		service := dashboard.NewMetricsService(adapter, adapter, nil, backend.queryBudget).WithRetention(backend.retention)
+		return service.Collect(shared, selection), nil
+	})
+	if err != nil {
+		return dashboard.MetricsCollectionError(len(namespaces), err)
+	}
+	return value.(dashboard.DashboardBlockDTO[dashboard.MetricsDTO])
+}
+
+// podMetricsCoalesceKey deduplicates only overlapping work: one collection per
+// generation and namespace set. It intentionally excludes scope name so two
+// scopes resolving to the same universe share the single upstream fan-out.
+func podMetricsCoalesceKey(binding namespaces.SelectionBinding, namespaces []string) string {
+	return "pod-metrics\x00" + binding.Generation + "\x00" + strings.Join(namespaces, "\x00")
 }
 
 func (backend *DashboardBackend) Diagnostics(ctx context.Context, binding namespaces.SelectionBinding, resolution namespaces.ScopeResolution) dashboard.DiagnosticsDTO {
@@ -586,7 +604,6 @@ func (backend *DashboardBackend) service(binding namespaces.SelectionBinding) (*
 		Workloads: dashboard.NewWorkloadService(adapter, nil, backend.queryBudget),
 		Events:    dashboard.NewEventService(adapter, backend.queryBudget),
 		Logs:      dashboard.NewLogService(adapter, adapter, nil, backend.logBudget),
-		Metrics:   dashboard.NewMetricsService(adapter, adapter, nil, backend.queryBudget),
 	}, adapter
 }
 

@@ -60,9 +60,8 @@ export function GlobalNamespaceProvider({ generation, scopeId, scopeMode, defaul
   const { options: available, degraded, loading } = useMemo(() => {
     if (scopeMode === 'all') {
       if (clusterNamespaces.isPending) return { options: [] as string[], degraded: false, loading: true }
-      if (clusterNamespaces.isError) return { options: [] as string[], degraded: true, loading: false }
       const names = (clusterNamespaces.data ?? []).map((namespace) => namespace.name).filter(Boolean).sort((left, right) => left.localeCompare(right))
-      return { options: names, degraded: false, loading: false }
+      return { options: names, degraded: clusterNamespaces.isError, loading: false }
     }
     if (scopeDetail.isPending && scopeId != null) return { options: [] as string[], degraded: false, loading: true }
     if (scopeDetail.isError) return { options: [] as string[], degraded: true, loading: false }
@@ -70,15 +69,16 @@ export function GlobalNamespaceProvider({ generation, scopeId, scopeMode, defaul
     return { options: names, degraded: false, loading: false }
   }, [clusterNamespaces.isError, clusterNamespaces.isPending, clusterNamespaces.data, scopeDetail.isError, scopeDetail.isPending, scopeDetail.data, scopeId, scopeMode])
 
-  const initialNamespace = defaultNamespace ?? scopeDetail.data?.defaultNamespace
-    ?? (available.includes('default') ? 'default' : available[0]) ?? ''
+  const preferred = defaultNamespace ?? scopeDetail.data?.defaultNamespace
+  const initialNamespace = preferred && (scopeMode !== 'all' || loading || available.includes(preferred))
+    ? preferred : (available.includes('default') ? 'default' : available[0]) ?? ''
   const options = useMemo(() => initialNamespace
     ? [initialNamespace, ...available.filter((name) => name !== initialNamespace)]
     : available, [available, initialNamespace])
   // An unavailable explicit choice falls back to the default, never to All.
   const value = rawValue === undefined || rawValue !== '' && !loading && !degraded && !options.includes(rawValue)
     ? initialNamespace : rawValue
-  const ready = value !== '' || rawValue === ''
+  const ready = value !== '' || rawValue === '' || scopeMode === 'all' && !loading && !degraded
 
   const contextValue = useMemo<GlobalNamespaceContextValue>(() => ({ value, options, loading, ready, degraded, setValue: setRawValue }), [degraded, loading, ready, options, value])
   return <GlobalNamespaceContext.Provider value={contextValue}>{children}</GlobalNamespaceContext.Provider>

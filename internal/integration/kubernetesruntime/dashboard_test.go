@@ -12,12 +12,14 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	fakediscovery "k8s.io/client-go/discovery/fake"
 	kubefake "k8s.io/client-go/kubernetes/fake"
+	metadatafake "k8s.io/client-go/metadata/fake"
 	kubetesting "k8s.io/client-go/testing"
 	metricstypes "k8s.io/metrics/pkg/apis/metrics/v1beta1"
 	metricsfake "k8s.io/metrics/pkg/client/clientset/versioned/fake"
@@ -146,13 +148,22 @@ func dashboardTestClients(t *testing.T, objects ...runtime.Object) (*fixedDashbo
 		TypeMeta:   metav1.TypeMeta{APIVersion: "metrics.k8s.io/v1beta1", Kind: "PodMetrics"},
 		ObjectMeta: metav1.ObjectMeta{Namespace: "payments", Name: "api"},
 		Window:     metav1.Duration{Duration: time.Minute},
+		Timestamp:  metav1.Now(),
+		Containers: []metricstypes.ContainerMetrics{{Name: "app", Usage: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("10m")}}},
 	}
 	metricsClient := metricsfake.NewSimpleClientset()
 	metricsClient.PrependReactor("list", "pods", func(kubetesting.Action) (bool, runtime.Object, error) {
 		return true, &metricstypes.PodMetricsList{Items: []metricstypes.PodMetrics{metric}}, nil
 	})
+	metadataClient := metadatafake.NewSimpleMetadataClient(runtime.NewScheme())
+	metadataClient.PrependReactor("list", "pods", func(kubetesting.Action) (bool, runtime.Object, error) {
+		item := &metav1.PartialObjectMetadata{ObjectMeta: metav1.ObjectMeta{
+			Namespace: "payments", Name: "api", UID: "test-api", CreationTimestamp: metav1.NewTime(metric.Timestamp.Add(-time.Minute)),
+		}}
+		return true, &metav1.List{Items: []runtime.RawExtension{{Object: item}}}, nil
+	})
 	provider := &fixedDashboardClients{set: dashboardClientSet{
-		kubernetes: kubernetesClient, streaming: kubernetesClient, metrics: metricsClient,
+		kubernetes: kubernetesClient, streaming: kubernetesClient, metrics: metricsClient, metadata: metadataClient,
 	}}
 	return provider, kubernetesClient, metricsClient
 }

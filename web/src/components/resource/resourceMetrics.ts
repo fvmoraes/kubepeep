@@ -1,13 +1,164 @@
 import { useAutoRefreshQueryOptions } from './AutoRefreshProvider'
-import { useMemo } from 'react'
-import { useQuery } from '@tanstack/react-query'
+import { useEffect, useMemo, useState } from 'react'
+import { useQueries, useQuery } from '@tanstack/react-query'
 import { getDashboardMetrics, getHPAs, getWorkloads } from '../../api/client'
-import type { CollectionResult, HorizontalPodAutoscaler, HPAResourceTarget, Pod, PodMetric, ResourceBudget, Workload } from '../../api/types'
+import type { CollectionResult, ContainerMetric, DashboardMetrics, HorizontalPodAutoscaler, HPAResourceTarget, Pod, PodMetric, ResourceBudget, Workload } from '../../api/types'
 
-// One shared observation per generation; a stale health badge cannot block it.
-export function useResourceMetrics(generation?: string) {
+const retentionMs = 120_000
+// O backend aceita até 100 valores de `namespace` num bloco de dashboard.
+// Além disso, uma única coleta do escopo inteiro custa menos do que uma
+// consulta por namespace.
+export const maximumRowMetricNamespaces = 100
+
+export function useResourceMetrics(generation?: string, namespace?: string) {
   const autoRefresh = useAutoRefreshQueryOptions()
-  return useQuery({ queryKey: ['resource-metrics', generation], queryFn: ({ signal }) => getDashboardMetrics(signal, generation), enabled: Boolean(generation), staleTime: 5_000, ...autoRefresh })
+  const query = useQuery({
+    queryKey: ['dashboard', 'metrics', generation, namespace],
+    queryFn: ({ signal }) => getDashboardMetrics(signal, generation, namespace),
+    enabled: Boolean(generation),
+    staleTime: 10_000,
+    retry: false,
+    ...autoRefresh,
+    refetchInterval: autoRefresh.refetchInterval === false ? false : 15_000,
+  })
+  const [clock, setClock] = useState(() => {
+    const now = Date.now()
+    return { generation, now, initialDeadline: now + retentionMs }
+  })
+  useEffect(() => {
+    if (clock.generation === generation) return
+    const timer = window.setTimeout(() => {
+      const now = Date.now()
+      setClock({ generation, now, initialDeadline: now + retentionMs })
+    }, 0)
+    return () => window.clearTimeout(timer)
+  }, [clock.generation, generation])
+  const observed = query.data?.block.value
+  const now = Math.max(clock.now, query.dataUpdatedAt)
+  const view = useMemo(() => expireMetrics(observed, now, clock.initialDeadline), [observed, now, clock.initialDeadline])
+  useEffect(() => {
+    if (!Number.isFinite(view.nextExpiry)) return
+    const timer = window.setTimeout(() => setClock((current) => ({ ...current, now: Date.now() })), Math.max(0, view.nextExpiry - Date.now()))
+    return () => window.clearTimeout(timer)
+  }, [view.nextExpiry, clock.now])
+  const data = query.data && view.value ? { ...query.data, block: { ...query.data.block, value: view.value } } : undefined
+  return { ...query, data, waitingForFirstSample: view.waiting }
+}
+
+export interface RowMetrics {
+  /** Amostras válidas por `namespace/pod`, já expiradas no cliente. */
+  metricsByPod: Map<string, PodMetric>
+  /** Namespaces cuja primeira coleta ainda não devolveu nada. */
+  pendingNamespaces: Set<string>
+  /** Alguma coleta falhou ou devolveu erros parciais. */
+  unavailable: boolean
+}
+
+// Coleta de métricas para as linhas carregadas de uma tabela: uma consulta por
+// namespace presente nas linhas (até maximumRowMetricNamespaces) ou uma única
+// coleta do escopo quando as linhas são mais dispersas do que isso. Cada
+// namespace refresca de forma independente — paginar não refaz o trabalho já
+// feito e amostras permanecem exibidas durante o refetch em background.
+export function useRowMetrics(generation: string | undefined, namespaces: string[]): RowMetrics {
+  const autoRefresh = useAutoRefreshQueryOptions()
+  const needed = useMemo(() => [...new Set(namespaces)].sort(), [namespaces])
+  const perNamespace = needed.length > 0 && needed.length <= maximumRowMetricNamespaces
+  const targets = useMemo(() => (perNamespace ? needed : ['']), [perNamespace, needed])
+  const queries = useQueries({
+    queries: targets.map((namespace) => {
+      const requested = perNamespace ? namespace : undefined
+      return {
+        queryKey: ['dashboard', 'metrics', generation, requested],
+        queryFn: ({ signal }: { signal: AbortSignal }) => getDashboardMetrics(signal, generation, requested),
+        enabled: Boolean(generation),
+        staleTime: 10_000,
+        retry: false,
+        ...autoRefresh,
+        refetchInterval: autoRefresh.refetchInterval === false ? false : 15_000,
+      }
+    }),
+  })
+  const [clock, setClock] = useState(() => {
+    const now = Date.now()
+    return { generation, now, initialDeadline: now + retentionMs }
+  })
+  useEffect(() => {
+    if (clock.generation === generation) return
+    const timer = window.setTimeout(() => {
+      const now = Date.now()
+      setClock({ generation, now, initialDeadline: now + retentionMs })
+    }, 0)
+    return () => window.clearTimeout(timer)
+  }, [clock.generation, generation])
+  const latestUpdate = queries.reduce((latest, query) => Math.max(latest, query.dataUpdatedAt), 0)
+  const now = Math.max(clock.now, latestUpdate)
+  const merged = useMemo(() => {
+    const metricsByPod = new Map<string, PodMetric>()
+    const pendingNamespaces = new Set<string>()
+    const next = { value: now < clock.initialDeadline ? clock.initialDeadline : Infinity }
+    let unavailable = false
+    queries.forEach((query, index) => {
+      const response = query.data
+      if (!response) {
+        if (perNamespace) pendingNamespaces.add(targets[index])
+        else needed.forEach((namespace) => pendingNamespaces.add(namespace))
+        return
+      }
+      unavailable = unavailable || query.isError || response.block.errors.length > 0
+      for (const pod of expirePods(response.block.value.pods, now, next)) {
+        metricsByPod.set(`${pod.namespace}/${pod.pod}`, pod)
+      }
+    })
+    return { metricsByPod, pendingNamespaces, unavailable, nextExpiry: next.value }
+    // `queries` e `targets` mudam de identidade a cada render; o memo é
+    // recomputado por render, o que é barato perto da reconciliação da tabela.
+  }, [queries, targets, needed, perNamespace, now, clock.initialDeadline])
+  useEffect(() => {
+    if (!Number.isFinite(merged.nextExpiry)) return
+    const timer = window.setTimeout(() => setClock((current) => ({ ...current, now: Date.now() })), Math.max(0, merged.nextExpiry - Date.now()))
+    return () => window.clearTimeout(timer)
+  }, [merged.nextExpiry, clock.now])
+  return { metricsByPod: merged.metricsByPod, pendingNamespaces: merged.pendingNamespaces, unavailable: merged.unavailable }
+}
+
+function expireMetrics(value: DashboardMetrics | undefined, now: number, initialDeadline: number) {
+  const next = { value: initialDeadline > now ? initialDeadline : Infinity }
+  const pods = expirePods(value?.pods, now, next)
+  const byPod = new Map(pods.map((pod) => [`${pod.namespace}/${pod.pod}`, pod]))
+  const rank = (entries: DashboardMetrics['topCPU'], field: 'cpuMillicores' | 'memoryBytes') => entries.flatMap((entry) => {
+    const pod = byPod.get(`${entry.namespace}/${entry.pod}`)
+    if (!pod) return [entry]
+    return pod[field] === undefined ? [] : [{ ...entry, cpuMillicores: pod.cpuMillicores, memoryBytes: pod.memoryBytes }]
+  })
+  return {
+    value: value && pods && { ...value, pods, topCPU: rank(value.topCPU, 'cpuMillicores'), topMemory: rank(value.topMemory, 'memoryBytes') },
+    waiting: now < initialDeadline && !pods.some((pod) => pod.sampledAt || pod.cpuMillicores !== undefined || pod.memoryBytes !== undefined),
+    nextExpiry: next.value,
+  }
+}
+
+// Remove pontos cujo timestamp + 120s já passou. Ausência de timestamp é
+// tratada como válida: fixtures e provedores sem proveniência não são punidos.
+function expirePods(pods: PodMetric[] | undefined, now: number, next: { value: number }): PodMetric[] {
+  const expire = <T extends Pick<ContainerMetric, 'cpuMillicores' | 'memoryBytes' | 'cpuSampledAt' | 'memorySampledAt'>>(point: T, common?: string): T => {
+    const valid = (timestamp?: string) => {
+      if (!timestamp) return true
+      const deadline = Date.parse(timestamp) + retentionMs
+      if (!(deadline > now)) return false
+      next.value = Math.min(next.value, deadline)
+      return true
+    }
+    return {
+      ...point,
+      cpuMillicores: point.cpuMillicores !== undefined && valid(point.cpuSampledAt ?? common) ? point.cpuMillicores : undefined,
+      memoryBytes: point.memoryBytes !== undefined && valid(point.memorySampledAt ?? common) ? point.memoryBytes : undefined,
+    }
+  }
+  return pods?.map((pod) => ({ ...expire(pod, pod.sampledAt), containers: pod.containers.map((container) => expire(container, pod.sampledAt)) })) ?? []
+}
+
+export function matchesPodMetric(sample: PodMetric | undefined, uid?: string) {
+  return sample && sample.uid === uid ? sample : undefined
 }
 
 async function boundedCatalog<T>(fetchPage: (cursor?: string) => Promise<CollectionResult<T>>) {

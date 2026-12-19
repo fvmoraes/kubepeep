@@ -6,7 +6,7 @@ const podMetadata = { ...metadata, name: 'api-pod', uid: 'uid-api-pod' }
 const budget = { cpuRequestMillicores: 500, cpuLimitMillicores: 1000, memoryRequestBytes: 134217728, memoryLimitBytes: 268435456 }
 const container = { name: 'api', image: 'example/api:1', ports: [], resources: budget, environment: [], envFrom: [] }
 const pod = { ...podMetadata, ready: { current: 1, desired: 1 }, restarts: 0, status: 'Running', node: 'worker-1', ageSeconds: 60, resources: budget, owner: { kind: 'Deployment', name: 'api' }, secrets: [], configMaps: [] }
-const related = [{ kind: 'Pod', namespace: 'payments', name: 'api-pod' }, { kind: 'ReplicaSet', namespace: 'payments', name: 'api-rs' }, { kind: 'Job', namespace: 'payments', name: 'backup-job' }]
+const related = [{ kind: 'Pod', namespace: 'payments', name: 'api-pod', uid: podMetadata.uid }, { kind: 'ReplicaSet', namespace: 'payments', name: 'api-rs' }, { kind: 'Job', namespace: 'payments', name: 'backup-job' }]
 const conditions = [{ type: 'Available', status: 'True', reason: 'MinimumReplicasAvailable', message: 'Ready', lastTransitionTime: '2026-10-01T00:00:00Z' }]
 const service = { ...metadata, type: 'ClusterIP', clusterIPs: ['10.0.0.25'], ports: [{ name: 'http', protocol: 'TCP', port: 8080, targetPort: { value: 8080, isInt: true } }], selector: { app: 'api' }, ageSeconds: 60 }
 const ingress = { ...metadata, className: 'nginx', hosts: ['api.example.test'], tlsHosts: ['api.example.test'], paths: [{ host: 'api.example.test', path: '/v1', pathType: 'Prefix', backend: { serviceName: 'api', servicePort: { value: 8080 } } }], ageSeconds: 60 }
@@ -41,7 +41,7 @@ test.beforeEach(async ({ page }) => {
       data = path === '/api/v1/workloads' ? [value] : value
     }
     else if (path.startsWith('/api/v1/investigation/')) data = { generation, ownerChain: [{ kind: 'Deployment', namespace: 'payments', name: 'api', status: 'Healthy' }], pods: [related[0]], services: [{ kind: 'Service', namespace: 'payments', name: 'api' }], endpointSlices: [], configMaps: [], pvcs: [], events: [], coverage: [{ topic: 'Services', complete: false }] }
-    else if (path === '/api/v1/metrics') data = { complete: true, truncated: false, errors: [], coverage: null, value: { collectedAt: '2026-10-12T12:00:00Z', windowSeconds: 30, pods: [{ namespace: 'payments', pod: 'api-pod', cpuMillicores: 250, memoryBytes: 67108864, containers: [{ name: 'api', cpuMillicores: 250, memoryBytes: 67108864 }] }], topCPU: [], topMemory: [] } }
+    else if (path === '/api/v1/metrics') data = { complete: true, truncated: false, errors: [], coverage: null, value: { collectedAt: '2026-10-12T12:00:00Z', windowSeconds: 30, pods: [{ namespace: 'payments', pod: 'api-pod', uid: podMetadata.uid, cpuMillicores: 250, memoryBytes: 67108864, containers: [{ name: 'api', cpuMillicores: 250, memoryBytes: 67108864 }] }], topCPU: [], topMemory: [] } }
     else if (path === '/api/v1/events') data = [
       { namespace: 'payments', name: 'pod-event', uid: 'uid-pod-event', objectKind: 'Pod', objectName: 'api-pod', objectUid: podMetadata.uid, type: 'Normal', reason: 'Started', count: 1, message: 'Pod audit event', timestamp: '2026-10-12T12:00:00Z' },
       { namespace: 'payments', name: 'deployment-event', uid: 'uid-deployment-event', objectKind: 'Deployment', objectName: 'api', objectUid: metadata.uid, type: 'Normal', reason: 'ScalingReplicaSet', count: 1, message: 'Deployment audit event', timestamp: '2026-10-12T12:00:00Z' },

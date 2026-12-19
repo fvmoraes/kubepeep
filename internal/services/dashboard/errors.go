@@ -12,6 +12,7 @@ const (
 	CodeAuthorizationUnavailable  = "AUTHORIZATION_UNAVAILABLE"
 	CodeAuthenticationUnavailable = "AUTHENTICATION_UNAVAILABLE"
 	CodeUpstreamTimeout           = "UPSTREAM_TIMEOUT"
+	CodeUpstreamThrottled         = "UPSTREAM_THROTTLED"
 	CodeClusterUnavailable        = "CLUSTER_UNAVAILABLE"
 	// CodeUpstreamUnavailable remains a Go-level compatibility alias. The
 	// public value is the closed API code CLUSTER_UNAVAILABLE.
@@ -48,6 +49,10 @@ func NewAuthorizationUnavailableError() error {
 
 func NewAuthenticationUnavailableError() error {
 	return &PublicError{code: CodeAuthenticationUnavailable, message: "Kubernetes authentication is unavailable."}
+}
+
+func NewMetricsThrottledError() error {
+	return &PublicError{code: CodeUpstreamThrottled, message: "The Metrics API is throttling collection."}
 }
 
 type publicError interface {

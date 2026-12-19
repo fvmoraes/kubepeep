@@ -17,6 +17,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	kubeclient "k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/metadata"
 	metricsv1beta1 "k8s.io/metrics/pkg/apis/metrics/v1beta1"
 	metricsclient "k8s.io/metrics/pkg/client/clientset/versioned"
 
@@ -36,6 +37,7 @@ type dashboardClientSet struct {
 	kubernetes kubeclient.Interface
 	streaming  kubeclient.Interface
 	metrics    metricsclient.Interface
+	metadata   metadata.Interface
 }
 
 type dashboardClientProvider interface {
@@ -57,6 +59,7 @@ func (provider runtimeDashboardClientProvider) Unary(ctx context.Context, bindin
 		kubernetes: lease.Clients.UnaryKubernetes(),
 		streaming:  lease.Clients.StreamingKubernetes(),
 		metrics:    lease.Clients.Metrics(),
+		metadata:   lease.Clients.UnaryMetadata(),
 	}
 	if clients.kubernetes == nil || clients.streaming == nil {
 		cancel()
@@ -293,24 +296,15 @@ func (adapter *dashboardAdapter) Available(ctx context.Context) (bool, error) {
 }
 
 func discoverPodMetrics(ctx context.Context, client kubeclient.Interface) (bool, error) {
-	type discoveryResult struct {
-		resources *metav1.APIResourceList
-		err       error
-	}
-	discovered := make(chan discoveryResult, 1)
-	go func() {
-		resources, discoveryErr := client.Discovery().ServerResourcesForGroupVersion("metrics.k8s.io/v1beta1")
-		discovered <- discoveryResult{resources: resources, err: discoveryErr}
-	}()
-	var (
-		resources *metav1.APIResourceList
-		err       error
-	)
-	select {
-	case <-ctx.Done():
-		return false, toDashboardError(ctx.Err())
-	case result := <-discovered:
-		resources, err = result.resources, result.err
+	const version = "metrics.k8s.io/v1beta1"
+	discovery := client.Discovery()
+	resources := &metav1.APIResourceList{}
+	var err error
+	if restClient := discovery.RESTClient(); restClient != nil {
+		err = restClient.Get().AbsPath("/apis/" + version).Do(ctx).Into(resources)
+	} else {
+		// Test and embedded discovery implementations need not have a transport.
+		resources, err = discovery.ServerResourcesForGroupVersion(version)
 	}
 	if apierrors.IsNotFound(err) {
 		return false, nil
@@ -329,6 +323,34 @@ func discoverPodMetrics(ctx context.Context, client kubeclient.Interface) (bool,
 	return false, nil
 }
 
+func (adapter *dashboardAdapter) MetricPodIdentities(ctx context.Context, namespace string, budget dashboard.QueryBudget) (map[string]dashboard.MetricPodIdentity, error) {
+	ctx, cancel, clients, err := adapter.unary(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer cancel()
+	if clients.metadata == nil {
+		return nil, dashboard.NewFeatureUnavailableError()
+	}
+	pods := clients.metadata.Resource(corev1.SchemeGroupVersion.WithResource("pods")).Namespace(namespace)
+	identities := make(map[string]dashboard.MetricPodIdentity)
+	options := metav1.ListOptions{Limit: int64(budget.PageSize)}
+	for page := 0; page < budget.MaxPages && len(identities) < budget.MaxItems; page++ {
+		list, err := pods.List(ctx, options)
+		if err != nil {
+			return nil, toDashboardError(err)
+		}
+		for _, pod := range list.Items[:min(len(list.Items), budget.MaxItems-len(identities))] {
+			identities[pod.Name] = dashboard.MetricPodIdentity{UID: string(pod.UID), CreatedAt: pod.CreationTimestamp.Time}
+		}
+		if list.Continue == "" || list.Continue == options.Continue {
+			break
+		}
+		options.Continue = list.Continue
+	}
+	return identities, nil
+}
+
 func (adapter *dashboardAdapter) ListPodMetrics(ctx context.Context, namespace string, page dashboard.PageRequest) (dashboard.MetricsPage, error) {
 	requestContext, cancel, clients, err := adapter.unary(ctx)
 	if err != nil {
@@ -340,16 +362,19 @@ func (adapter *dashboardAdapter) ListPodMetrics(ctx context.Context, namespace s
 	}
 	startedAt := time.Now()
 	var result *metricsv1beta1.PodMetricsList
+	var upstreamErr error
 	err = adapter.guard(requestContext, workloadKey(adapter.binding.Generation, namespace, "metrics.k8s.io", "pods"), func(operationContext context.Context) error {
-		var listErr error
-		result, listErr = clients.metrics.MetricsV1beta1().PodMetricses(namespace).List(operationContext, metav1.ListOptions{
+		result, upstreamErr = clients.metrics.MetricsV1beta1().PodMetricses(namespace).List(operationContext, metav1.ListOptions{
 			Limit: int64(normalizedPageLimit(page.Limit)), Continue: page.Continue,
 		})
-		return listErr
+		return upstreamErr
 	})
 	if err != nil {
-		if apierrors.IsNotFound(err) || apierrors.IsGone(err) {
+		if apierrors.IsNotFound(upstreamErr) {
 			adapter.discovery.InvalidateAll()
+		}
+		if apierrors.IsTooManyRequests(upstreamErr) {
+			return dashboard.MetricsPage{}, dashboard.NewMetricsThrottledError()
 		}
 		return dashboard.MetricsPage{}, err
 	}
@@ -503,6 +528,12 @@ func toDashboardError(err error) error {
 	}
 	if errors.Is(err, context.Canceled) {
 		return context.Canceled
+	}
+	if apierrors.IsForbidden(err) {
+		return dashboard.NewDeniedError()
+	}
+	if apierrors.IsUnauthorized(err) {
+		return dashboard.NewAuthenticationUnavailableError()
 	}
 	var clientError *kubeadapter.SafeError
 	if errors.As(err, &clientError) {

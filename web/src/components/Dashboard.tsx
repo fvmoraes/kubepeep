@@ -16,7 +16,6 @@ import { Link } from 'react-router'
 import {
   APIError,
   getDashboardEvents,
-  getDashboardMetrics,
   getDashboardNamespaceHealth,
   getDashboardProblems,
   getDashboardRestarts,
@@ -44,6 +43,7 @@ import {
   type CollectionResult,
   type SelectionSummary,
 } from '../api/client'
+import { useResourceMetrics } from './resource/resourceMetrics'
 import { StatePanel } from './StatePanel'
 import { PanelErrorBoundary } from './PanelErrorBoundary'
 import { Badge, Button, DataTable, Select, type BadgeVariant } from './ui'
@@ -525,12 +525,12 @@ function MetricsTable({ title, values, metric }: { title: string; values: Metric
     {
       key: 'cpu',
       header: 'CPU',
-      cell: (value: MetricRank) => `${value.cpuMillicores.toLocaleString()}m`,
+      cell: (value: MetricRank) => value.cpuMillicores === undefined ? 'No Sample' : `${value.cpuMillicores.toLocaleString()}m`,
     },
     {
       key: 'memory',
       header: 'Memory',
-      cell: (value: MetricRank) => formatMemory(value.memoryBytes),
+      cell: (value: MetricRank) => value.memoryBytes === undefined ? 'No Sample' : formatMemory(value.memoryBytes),
     },
   ]
   return (
@@ -633,7 +633,7 @@ function DashboardContent({ selection, cluster }: { selection: SelectionSummary;
 	const restarts = useQuery({ queryKey: ['dashboard', 'restarts', selection.generation, 10], queryFn: ({ signal }) => getDashboardRestarts(10, signal, selection.generation), ...dashboardQueryDefaults, ...autoRefresh })
 	const events = useQuery({ queryKey: ['dashboard', 'events', selection.generation], queryFn: ({ signal }) => getDashboardEvents(signal, selection.generation), ...dashboardQueryDefaults, ...autoRefresh })
 	// Tier 2 cannot occupy network capacity before the core overview settles.
-	const metrics = useQuery({ queryKey: ['dashboard', 'metrics', selection.generation], queryFn: ({ signal }) => getDashboardMetrics(signal, selection.generation), ...dashboardQueryDefaults, ...autoRefresh, enabled: summary.isSuccess, staleTime: 5_000 })
+	const metrics = useResourceMetrics(selection.generation)
 	const namespaceHealth = useQuery({ queryKey: ['dashboard', 'namespace-health', selection.generation], queryFn: ({ signal }) => getDashboardNamespaceHealth(signal, selection.generation), ...dashboardQueryDefaults, ...autoRefresh, enabled: summary.isSuccess })
 	const infrastructure = useQuery({
 		queryKey: ['dashboard', 'infrastructure', selection.generation],
@@ -708,7 +708,7 @@ function DashboardContent({ selection, cluster }: { selection: SelectionSummary;
 
       <div className="grid grid-cols-2 gap-px overflow-hidden rounded-xl border border-kp-overlay-0 bg-kp-overlay-0 md:grid-cols-5" aria-label="Dashboard selection">
         <div className="min-w-0 bg-kp-surface-1 px-3 py-2.5"><span className="block text-column uppercase tracking-wider text-kp-overlay-text">Context</span><strong className="block truncate text-content text-kp-text">{selection.context}</strong><small className="block truncate text-content text-kp-overlay-text">{selection.cluster}</small></div>
-        <div className="min-w-0 bg-kp-surface-1 px-3 py-2.5"><span className="block text-column uppercase tracking-wider text-kp-overlay-text">Scope</span><strong className="block truncate text-content text-kp-text">{selection.scopeName ?? 'No saved scope'}</strong><small className="block truncate text-content text-kp-overlay-text">{selection.namespaceCount} namespace{selection.namespaceCount === 1 ? '' : 's'}{selection.defaultNamespace ? ` · default ${selection.defaultNamespace}` : ''}</small></div>
+        <div className="min-w-0 bg-kp-surface-1 px-3 py-2.5"><span className="block text-column uppercase tracking-wider text-kp-overlay-text">Scope</span><strong className="block truncate text-content text-kp-text">{selection.scopeName ?? 'No saved scope'}</strong><small className="block truncate text-content text-kp-overlay-text">{selection.namespaceCount} namespace{selection.namespaceCount === 1 ? '' : 's'}</small></div>
         <div className="min-w-0 bg-kp-surface-1 px-3 py-2.5"><span className="block text-column uppercase tracking-wider text-kp-overlay-text">Connection</span><strong className={`block text-content ${cluster.status === 'healthy' ? 'text-kp-green' : cluster.status === 'unhealthy' ? 'text-kp-red' : 'text-kp-yellow'}`}>{cluster.status}</strong><small className="block truncate text-content text-kp-overlay-text">{cluster.message}</small></div>
         <div className="min-w-0 bg-kp-surface-1 px-3 py-2.5"><span className="block text-column uppercase tracking-wider text-kp-overlay-text">Last update</span><strong className="block truncate text-content text-kp-text">{collectedAt}</strong><small className="block truncate text-content text-kp-overlay-text">generation {selection.generation}</small></div>
         <div className="flex items-center justify-center gap-3 bg-kp-surface-1 px-3 py-2.5 text-content"><Link className="text-kp-mauve hover:underline" to="/namespaces">Edit scope</Link><Link className="text-kp-mauve hover:underline" to="/permissions">View RBAC</Link></div>
@@ -755,7 +755,7 @@ function DashboardContent({ selection, cluster }: { selection: SelectionSummary;
       </div>
 
         <DashboardSection id="metrics" title="Pod metrics" action={<BlockAge response={metrics.data as DashboardResponse<unknown> | undefined} />} error={metrics.isError} onRetry={() => void metrics.refetch()}>
-        <ResultBody pending={metrics.isPending} error={metrics.error} response={metrics.data} isEmpty={(value) => value.pods.length === 0} emptyCopy="The Metrics API returned no pod metrics for the completed coverage." optional>
+        <ResultBody pending={metrics.isPending} error={metrics.data ? null : metrics.error} response={metrics.data} isEmpty={(value) => value.topCPU.length === 0 && value.topMemory.length === 0 && value.pods.length === 0} emptyCopy={metrics.waitingForFirstSample ? 'Collecting metrics…' : 'No Sample'} optional>
           {(value) => <MetricsView value={value} />}
         </ResultBody>
         </DashboardSection>

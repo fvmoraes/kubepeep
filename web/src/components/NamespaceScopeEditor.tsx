@@ -123,11 +123,6 @@ export function NamespaceScopeForm({ selection, csrfToken, sessionError, onSessi
   // from the cluster arrive as NAMESPACE_NOT_FOUND entries. Local parsing
   // remains the fallback while the request is in flight or was refused.
   const shownValidation = isValidationReport(serverValidation) ? serverValidation : parsed.validation
-  const effectiveDefaultNamespace = mode === 'all'
-    ? ''
-    : shownValidation.valid.includes(defaultNamespace)
-      ? defaultNamespace
-      : (shownValidation.valid[0] ?? '')
 
   const updateMode = (value: typeof mode) => {
     setMode(value)
@@ -155,7 +150,8 @@ export function NamespaceScopeForm({ selection, csrfToken, sessionError, onSessi
     expectedGeneration: selection.generation,
     name: effectiveName.trim(),
     mode,
-    ...(mode === 'all' ? {} : { rawInput, defaultNamespace: effectiveDefaultNamespace || null }),
+    defaultNamespace: effectiveDefaultNamespace || null,
+    ...(mode === 'all' ? {} : { rawInput }),
   })
 
   // Existence check payload intentionally excludes name/default selections so
@@ -178,6 +174,11 @@ export function NamespaceScopeForm({ selection, csrfToken, sessionError, onSessi
   })
   const clusterListDenied = clusterNamespaces.isError && (clusterNamespaces.error as APIError).status === 403
   const clusterNamespaceItems = useMemo(() => Array.isArray(clusterNamespaces.data) ? clusterNamespaces.data : [], [clusterNamespaces.data])
+  const initialOptions = useMemo(() => clusterNamespaceItems.map(({ name }) => name), [clusterNamespaceItems])
+  const namespaceChoices = mode === 'all' ? initialOptions : shownValidation.valid
+  const effectiveDefaultNamespace = namespaceChoices.includes(defaultNamespace)
+    ? defaultNamespace
+    : mode === 'all' ? '' : (namespaceChoices[0] ?? '')
   const listedNamespaces = useMemo(() => {
     const filter = pickerFilter.trim().toLowerCase()
     return filter === '' ? clusterNamespaceItems : clusterNamespaceItems.filter((namespace) => namespace.name.includes(filter))
@@ -259,6 +260,7 @@ export function NamespaceScopeForm({ selection, csrfToken, sessionError, onSessi
   // saving it for an identity that cannot list would be a guaranteed failure.
   const allModeBlocked = mode === 'all' && clusterListDenied
   const canSave = canContactServer && nameError === null && shownModeError === null && !allModeBlocked
+    && (mode !== 'all' || clusterNamespaces.isSuccess)
 
   const notFoundCount = shownValidation.invalid.filter((entry) => entry.code === 'NAMESPACE_NOT_FOUND').length
   const existence = existenceNote(shownValidation.existence, shownValidation.validCount, notFoundCount)
@@ -425,11 +427,18 @@ export function NamespaceScopeForm({ selection, csrfToken, sessionError, onSessi
           </p>
         ) : null}
 
-        {showNamespaceSettings && (!firstScope || mode === 'list' && shownValidation.validCount > 1) ? <label className="grid min-w-0 max-w-[340px] gap-1">
-          <span className="text-content font-semibold text-kp-text">Default namespace</span>
-          <Select aria-label="Default namespace" value={effectiveDefaultNamespace} onChange={(event) => setDefaultNamespace(event.target.value)} disabled={shownValidation.valid.length === 0}>
-            <option value="">Choose a valid namespace</option>
-            {shownValidation.valid.map((namespace) => <option key={namespace} value={namespace}>{namespace}</option>)}
+        {showNamespaceSettings && mode === 'all' && clusterNamespaces.isPending ? <LoadingState label="Loading namespaces…" layout="inline" /> : null}
+        {showNamespaceSettings && mode === 'all' && clusterNamespaces.isError && !clusterListDenied ? (
+          <Button variant="secondary" className="justify-self-start" onClick={() => void clusterNamespaces.refetch()}>Retry namespaces</Button>
+        ) : null}
+        {showNamespaceSettings && mode === 'all' && clusterNamespaces.isSuccess && defaultNamespace && !effectiveDefaultNamespace ? (
+          <p role="status" className="m-0 text-content text-kp-overlay-text">The previous initial namespace is no longer listed. Choose another namespace or use automatic selection.</p>
+        ) : null}
+        {showNamespaceSettings && (!firstScope || mode === 'all' || shownValidation.validCount > 1) ? <label className="grid min-w-0 max-w-[340px] gap-1">
+          <span className="text-content font-semibold text-kp-text">Initial namespace</span>
+          <Select aria-label="Initial namespace" value={effectiveDefaultNamespace} onChange={(event) => setDefaultNamespace(event.target.value)} disabled={namespaceChoices.length === 0}>
+            <option value="">{mode === 'all' ? 'Choose automatically' : 'Choose a valid namespace'}</option>
+            {namespaceChoices.map((namespace) => <option key={namespace} value={namespace}>{namespace}</option>)}
           </Select>
         </label> : null}
 
@@ -625,9 +634,9 @@ export function NamespaceScopeEditor() {
                 <li key={scope.id} className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-kp-overlay-0 bg-kp-surface-1 px-3 py-2.5">
                   <div className="min-w-0"><strong className="block text-content text-kp-text">{scope.name}</strong><small className="block text-content text-kp-overlay-text">{scope.context} · {scope.mode === 'all' ? 'All namespaces' : `${scope.namespaces.length} ${scope.namespaces.length === 1 ? 'namespace' : 'namespaces'}`}</small></div>
                   <div className="flex flex-wrap items-center justify-end gap-2">
-                    {scope.isDefault ? <Badge variant="info">default</Badge> : (
+                    {!scope.isDefault ? (
                       <Button variant="secondary" disabled={!session.data || actionPending} onClick={() => markDefault.mutate(scope)}>Make default</Button>
-                    )}
+                    ) : null}
                     {selection.scopeId === scope.id ? <Badge variant="healthy">active</Badge> : (
                       <Button disabled={!session.data || actionPending} onClick={() => selectScope.mutate(scope)}>Select {scope.name}</Button>
                     )}

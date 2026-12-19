@@ -48,9 +48,6 @@ func (service *Service) Validate(ctx context.Context, request ScopeWriteRequest,
 	if request.DefaultNamespace != nil && !ValidNamespaceName(*request.DefaultNamespace) {
 		return ValidationReport{}, fieldError("defaultNamespace", "must be a Kubernetes namespace name")
 	}
-	if request.Mode == ScopeModeAll && request.DefaultNamespace != nil {
-		return ValidationReport{}, fieldError("defaultNamespace", "must be null in all mode")
-	}
 	report, err := parseRequestInput(request)
 	if err != nil {
 		return ValidationReport{}, err
@@ -116,7 +113,7 @@ func validateRequestShape(request ScopeWriteRequest, report ValidationReport) er
 			return fieldError("namespaces", "all mode stores no namespace items")
 		}
 	}
-	if request.DefaultNamespace != nil && !slices.Contains(report.Valid, *request.DefaultNamespace) {
+	if request.Mode != ScopeModeAll && request.DefaultNamespace != nil && !slices.Contains(report.Valid, *request.DefaultNamespace) {
 		return fieldError("defaultNamespace", "must belong to the namespace input")
 	}
 	return nil
@@ -140,7 +137,11 @@ func (service *Service) Create(ctx context.Context, request ScopeWriteRequest) (
 			return nil, err
 		}
 		if draft.Mode == ScopeModeAll {
-			if _, err := service.listAll(intentContext, binding); err != nil {
+			listed, err := service.listAll(intentContext, binding)
+			if err != nil {
+				return nil, err
+			}
+			if err := validateInitialNamespace(draft.DefaultNamespace, listed); err != nil {
 				return nil, err
 			}
 		}
@@ -194,6 +195,9 @@ func (service *Service) Update(ctx context.Context, id int64, request ScopeWrite
 		if draft.Mode == ScopeModeAll {
 			allNamespaces, err = service.listAll(intentContext, binding)
 			if err != nil {
+				return nil, err
+			}
+			if err := validateInitialNamespace(draft.DefaultNamespace, allNamespaces); err != nil {
 				return nil, err
 			}
 		}
@@ -495,12 +499,22 @@ func cloneResolution(value ScopeResolution) ScopeResolution {
 	return value
 }
 
+func validateInitialNamespace(initial *string, listed []string) error {
+	if initial != nil && !slices.Contains(listed, *initial) {
+		return fieldError("defaultNamespace", "must belong to the discovered namespaces")
+	}
+	return nil
+}
+
 func resolutionFor(scope Scope, allNamespaces []string) ScopeResolution {
 	namespaces := scope.Namespaces
 	preferGlobal := false
 	if scope.Mode == ScopeModeAll {
 		namespaces = allNamespaces
 		preferGlobal = true
+		if validateInitialNamespace(scope.DefaultNamespace, namespaces) != nil {
+			scope.DefaultNamespace = nil
+		}
 	}
 	return ScopeResolution{
 		ScopeID: scope.ID, ScopeName: scope.Name, ScopeMode: scope.Mode, ScopeSource: "saved",

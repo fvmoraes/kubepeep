@@ -488,9 +488,10 @@ func TestDashboardDescendingSortKeepsCanonicalTieBreakAscending(t *testing.T) {
 		t.Fatalf("event tie-break was reversed: %+v", events.Value)
 	}
 
+	cpu := int64(100)
 	metrics := dashboard.DashboardBlockDTO[dashboard.MetricsDTO]{Value: dashboard.MetricsDTO{Pods: []dashboard.PodMetricDTO{
-		{Namespace: "zeta", Pod: "pod", CPUMillicores: 100},
-		{Namespace: "alpha", Pod: "pod", CPUMillicores: 100},
+		{Namespace: "zeta", Pod: "pod", CPUMillicores: &cpu},
+		{Namespace: "alpha", Pod: "pod", CPUMillicores: &cpu},
 	}}}
 	filterMetrics(&metrics, dashboardListQuery{sort: "cpu", order: "desc"})
 	if metrics.Value.Pods[0].Namespace != "alpha" {

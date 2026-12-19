@@ -18,6 +18,7 @@ type PodDTO struct {
 	Secrets            []string                     `json:"secrets,omitempty"`
 	Namespace          string                       `json:"namespace"`
 	Name               string                       `json:"name"`
+	UID                string                       `json:"uid,omitempty"`
 	Labels             map[string]string            `json:"labels,omitempty"`
 	Status             string                       `json:"status"`
 	Ready              ReadyDTO                     `json:"ready"`
@@ -83,6 +84,7 @@ func ConvertPod(value *corev1.Pod, now time.Time) PodDTO {
 		ContainerResources: podContainerBudgets(value.Spec),
 		Secrets:            podSecretRefs(value.Spec),
 		Name:               value.Name,
+		UID:                string(value.UID),
 		Labels:             limitedStringMap(value.Labels),
 		Status:             status,
 		Ready:              ReadyDTO{Current: ready, Desired: int64(len(value.Spec.Containers))},

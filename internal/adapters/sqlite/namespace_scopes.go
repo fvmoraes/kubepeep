@@ -475,7 +475,7 @@ func verifyStoredScope(ctx context.Context, queryer interface {
 	case namespaces.ScopeModeList:
 		valid = itemCount >= 1 && (!defaultNS.Valid || defaultCount == 1)
 	case namespaces.ScopeModeAll:
-		valid = itemCount == 0 && !defaultNS.Valid
+		valid = itemCount == 0
 	}
 	if !valid {
 		return namespaces.ErrInvariant
