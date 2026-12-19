@@ -133,7 +133,7 @@ Constraints:
 
 ```sql
 CHECK (mode IN ('single', 'list', 'all'))
-CHECK (mode <> 'all' OR default_namespace IS NULL)
+CHECK (mode <> 'all' OR namespaces é resolvido pelo catálogo do cluster)
 CHECK (is_default IN (0, 1))
 CHECK (version >= 1)
 UNIQUE (cluster_profile_id, context_name, name)
@@ -143,6 +143,11 @@ CREATE UNIQUE INDEX namespace_scopes_one_default_per_context
   ON namespace_scopes(cluster_profile_id, context_name)
   WHERE is_default = 1;
 ```
+
+Desde a migração 0011, `default_namespace` também é válido no modo `all`
+e representa o namespace inicial do contexto, validado contra o catálogo
+de namespaces na escrita e na ativação; a migração recria a tabela
+preservando escopos, itens, versões e o default por contexto.
 
 `cluster_profile_id` e `context_name` identificam a origem do scope e são
 imutáveis depois da criação. Mover um scope entre profiles/contextos exige criar

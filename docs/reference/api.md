@@ -306,6 +306,11 @@ preserva a paginação e a autorização de cada origem, incluindo todos os GVRs
 de Workloads. O caminho global otimizado de Pods não antecipa os outros
 namespaces nesse caso. Filtros explícitos continuam apenas estreitando o
 scope; um default negado ou indisponível não bloqueia os demais autorizados.
+No modo `all`, `defaultNamespace` é o namespace inicial escolhido entre os
+descobertos: validado contra o catálogo do cluster na escrita e na seleção,
+persistido no SQLite (migração 0011) e revalidado a cada ativação; se o
+namespace deixar de existir ou ficar inacessível, a resolução cai para a
+seleção automática sem invalidar o escopo nem exigir recadastro manual.
 
 Consultas simultâneas idênticas são coalescidas pela identidade completa
 (generation, contexto, scope resolvido, coleção/GVR, filtros, sort e cursor).
@@ -1254,11 +1259,26 @@ logado ou persistido.
 `MetricsDTO` contém `collectedAt` RFC 3339, `windowSeconds` inteiro positivo,
 `pods: PodMetricDTO[]`, `topCPU: MetricRankDTO[]` e
 `topMemory: MetricRankDTO[]`. `PodMetricDTO` contém `namespace`, `pod`,
-`cpuMillicores`, `memoryBytes` e `containers`; cada container repete `name`,
-`cpuMillicores` e `memoryBytes`. Os valores são inteiros não negativos já
-normalizados de `resource.Quantity`. `MetricRankDTO` contém `namespace`,
-`pod`, `cpuMillicores` e `memoryBytes`; cada ranking tem no máximo dez itens.
-Ausência da Metrics API usa `FEATURE_UNAVAILABLE`, nunca números fabricados.
+`uid` opcional, `cpuMillicores` e `memoryBytes` opcionais, `sampledAt`,
+`cpuSampledAt`, `memorySampledAt`, `origin` e `containers`; cada container
+repete `name` com os mesmos valores opcionais e timestamps. Os valores são
+inteiros não negativos já normalizados de `resource.Quantity`; `null`/ausente
+significa amostra expirada ou não medida — nunca zero inventado.
+`MetricRankDTO` contém `namespace`, `pod` e os mesmos valores opcionais;
+cada ranking tem no máximo dez itens e exclui Pods sem a métrica.
+
+A retenção da última amostra válida é de 120 segundos por cluster,
+contexto, geração, namespace, UID do Pod, container e tipo de métrica,
+medida a partir do `Timestamp` do provedor. Falha de coleta não renova o
+timestamp; valor zero efetivamente coletado é amostra válida; um Pod
+recriado com o mesmo nome não herda amostra porque o UID é verificado
+contra o inventário antes da retenção e da exibição. A coleta ocorre em
+lotes de quatro namespaces com mesclagem determinística; falhas parciais
+produzem bloco com `errors` por namespace e as amostras ainda válidas —
+nunca bloco vazio quando existe valor retido. Ausência da Metrics API usa
+`FEATURE_UNAVAILABLE`, 403 vira `FORBIDDEN`, 429 vira
+`UPSTREAM_THROTTLED` e timeout vira `UPSTREAM_TIMEOUT`; nunca números
+fabricados.
 
 ## 14. Workloads
 

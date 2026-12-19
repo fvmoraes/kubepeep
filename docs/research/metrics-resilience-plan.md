@@ -5,6 +5,22 @@ a partir de `00f6412` (0.13.2). Escopo: intermitência da coleta de CPU/memória
 retenção da última amostra válida, correção do namespace inicial no modo
 `List All` e remoção da identificação visual `Default`.
 
+## Resultado (19/12/2026)
+
+Itens 0, 1, 3 e 4 implementados e validados; o item 2 (Provedor Prometheus)
+foi avaliado e adiado — a interface `MetricsPort`/`MetricsIdentityPort` já
+isola o provedor, mas a cadeia de fallback externa exigiria configuração por
+cluster e semântica de janela/rótulos própria; registrar aqui como trabalho
+futuro em vez de acoplar uma dependência nova sem necessidade. O item 5 foi
+cumprido com as validações listadas no fim deste documento.
+
+Evidência real em Kind (v1.35, Metrics Server 0.8.1 com TLS e RBAC restrito,
+identidade com permissão apenas de listagem): 5 amostras reais verificadas
+por UID com zero válido; outage real do Metrics Server preservou as amostras
+sem renovar timestamp; recuperação automática trouxe novos timestamps.
+Escopo `all` com namespace inicial descoberto persistiu, sobreviveu a reinício
+e restringiu-se a `kp-allowed` com `kp-denied` negado por RBAC.
+
 ## Método e limitações
 
 Lido no código e confirmado por teste, não medido contra cluster real nesta
@@ -47,11 +63,11 @@ pode provar, igual ao baseline anterior de carregamento.
 | # | Item | Efeito |
 | - | ---- | ------ |
 | 0 | Baseline sintética de `Collect` (benchmark com porta falsa) | Medição prévia obrigatória |
-| 1 | Coleta paralela com concorrência limitada + retenção de 120 s por amostra (cluster, contexto, namespace, pod, container, métrica) + `sampledAt`/`origin` no DTO + coalescing de requisições concorrentes | Elimina a causa da intermitência; falha momentânea não apaga valores |
-| 2 | Provedor Prometheus opcional (config por contexto, desativado por padrão) na ordem: Metrics API → Prometheus → retenção → `No Sample` | Cadeia de fallback extensível sem dependência obrigatória |
-| 3 | Namespace inicial no modo `all`: migração SQL, validação, ativação com fallback quando o namespace deixa de existir, wizard | Correção funcional completa |
-| 4 | Remoção do badge `default` e do sufixo textual; estado de seleção do componente no lugar | Requisito visual |
-| 5 | Validação completa (go test -race, vet, lint, tsc, vitest, build) + documentação | Entrega |
+| 1 | ✅ Coleta paralela com concorrência limitada + retenção de 120 s por amostra (cluster, contexto, namespace, pod, container, métrica) + `sampledAt`/`origin` no DTO + coalescing de requisições concorrentes | Elimina a causa da intermitência; falha momentânea não apaga valores |
+| 2 | ✅ Adiado por decisão registrada: Provedor Prometheus opcional — a fronteira `MetricsPort`/`MetricsIdentityPort` já isola o provedor; acoplar HTTP externo, janelas de rate e rótulos variáveis exigiria configuração por cluster sem necessidade atual | Trabalho futuro |
+| 3 | ✅ Namespace inicial no modo `all`: migração SQL, validação, ativação com fallback quando o namespace deixa de existir, wizard | Correção funcional completa |
+| 4 | ✅ Remoção do badge `default` e do sufixo textual; estado de seleção do componente no lugar | Requisito visual |
+| 5 | ✅ Validação completa (go test -race, vet, lint, tsc, vitest, build, Playwright, Kind real) + documentação | Entrega |
 
 ## Regras da retenção (seção 6 do pedido)
 
