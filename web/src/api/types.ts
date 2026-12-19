@@ -374,23 +374,30 @@ export interface LogScanRequest {
 
 export interface ContainerMetric {
   name: string
-  cpuMillicores: number
-  memoryBytes: number
+  cpuMillicores?: number
+  memoryBytes?: number
+  cpuSampledAt?: string
+  memorySampledAt?: string
 }
 
 export interface PodMetric {
   namespace: string
   pod: string
-  cpuMillicores: number
-  memoryBytes: number
+  uid?: string
+  cpuMillicores?: number
+  memoryBytes?: number
+  sampledAt?: string
+  origin?: string
+  cpuSampledAt?: string
+  memorySampledAt?: string
   containers: ContainerMetric[]
 }
 
 export interface MetricRank {
   namespace: string
   pod: string
-  cpuMillicores: number
-  memoryBytes: number
+  cpuMillicores?: number
+  memoryBytes?: number
 }
 
 export interface DashboardMetrics {
@@ -572,6 +579,7 @@ export interface ResourceOwner {
 }
 
 export interface Pod {
+  uid?: string
   containerCount?: number
   containers?: PodContainerSummary[]
   containerResources?: Record<string, ResourceBudget>

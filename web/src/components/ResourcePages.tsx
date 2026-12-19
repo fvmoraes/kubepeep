@@ -4,7 +4,7 @@ import { eventOccurrence, useEventAcknowledgements } from './resource/eventAckno
 import { WorkloadProgress } from './resource/QuantityUsage'
 import { useAutoRefreshQueryOptions } from './resource/AutoRefreshProvider'
 import { ResourceUsage } from './resource/ResourceUsage'
-import { useResourceMetrics, useResourceHPAs, podHPA, podResourceUsage } from './resource/resourceMetrics'
+import { matchesPodMetric, useResourceMetrics, useResourceHPAs, podHPA, podResourceUsage } from './resource/resourceMetrics'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useParams, useSearchParams } from 'react-router'
@@ -505,15 +505,16 @@ export function PodsPage() {
   const canBulkRestart = canBulkDelete && selectedItems.every((item) => item.owner && ['ReplicaSet', 'Deployment', 'StatefulSet', 'DaemonSet', 'ReplicationController'].includes(item.owner.kind))
 
   // Metrics are requested independently of the cached health badge.
-  const metrics = useResourceMetrics(generation)
-  const hpaCatalog = useResourceHPAs(generation, globalNamespace.value || undefined)
+  const metrics = useResourceMetrics(visibleItems.length ? generation : undefined, globalNamespace.value || undefined)
+  const hpaCatalog = useResourceHPAs(visibleItems.some((pod) => pod.owner) ? generation : undefined, globalNamespace.value || undefined)
   const metricsByPod = useMemo(() => {
     const map = new Map<string, import('../api/types').PodMetric>()
     for (const entry of metrics.data?.block.value.pods ?? []) {
       map.set(`${entry.namespace}/${entry.pod}`, entry)
     }
     return map
-  }, [metrics.data])
+  }, [metrics.data?.block.value.pods])
+  const metricForPod = (item: Pod) => matchesPodMetric(metricsByPod.get(rowKey(item)), item.uid)
 
   const podColumnState = usePreferenceColumnVisibility('pods')
   const podColumns: DataTableColumn<Pod>[] = [
@@ -527,8 +528,8 @@ export function PodsPage() {
     { key: 'ready', header: 'Ready', cell: (item) => `${item.ready.current}/${item.ready.desired}` },
     { key: 'containers', header: 'Containers', value: (item) => item.containerCount, cell: (item) => <PodContainerStatus pod={item} /> },
     { key: 'restarts', header: 'Restarts', cell: (item) => item.restarts },
-    { key: 'cpu', header: 'CPU', value: (item) => metricsByPod.get(rowKey(item))?.cpuMillicores, cell: (item) => { const value = metricsByPod.get(rowKey(item)); return <ResourceUsage {...podResourceUsage(item, value, 'cpu', podHPA(item, hpaCatalog))} /> } },
-    { key: 'memory', header: 'Memory', value: (item) => metricsByPod.get(rowKey(item))?.memoryBytes, cell: (item) => { const value = metricsByPod.get(rowKey(item)); return <ResourceUsage {...podResourceUsage(item, value, 'memory', podHPA(item, hpaCatalog))} /> } },
+    { key: 'cpu', header: 'CPU', value: (item) => metricForPod(item)?.cpuMillicores, cell: (item) => <ResourceUsage {...podResourceUsage(item, metricForPod(item), 'cpu', podHPA(item, hpaCatalog))} waiting={!metricForPod(item) && metrics.waitingForFirstSample} /> },
+    { key: 'memory', header: 'Memory', value: (item) => metricForPod(item)?.memoryBytes, cell: (item) => <ResourceUsage {...podResourceUsage(item, metricForPod(item), 'memory', podHPA(item, hpaCatalog))} waiting={!metricForPod(item) && metrics.waitingForFirstSample} /> },
     { key: 'node', header: 'Node', cell: (item) => item.node ?? '—' },
     { key: 'owner', header: 'Owner', cell: (item) => item.owner ? <span className="text-content">{item.owner.kind}/{item.owner.name}</span> : 'standalone' },
     { key: 'ip', header: 'IP', cell: (item) => item.ip ?? '—' },

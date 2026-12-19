@@ -60,6 +60,25 @@ afterEach(() => {
 })
 
 describe('namespace scope editor', () => {
+  it('saves a discovered initial namespace in All mode without creating a manual list', async () => {
+    const fetch = vi.fn(async (input: unknown, init?: RequestInit) => {
+      if (String(input) === '/api/v1/namespaces?limit=500') return apiJSON([{ name: 'default' }, { name: 'billing' }])
+      const body = JSON.parse(String(init?.body))
+      return apiJSON({ ...activeScope, mode: body.mode, namespaces: [], defaultNamespace: body.defaultNamespace })
+    })
+    vi.stubGlobal('fetch', fetch)
+    renderForm('csrf')
+    fireEvent.click(screen.getByRole('radio', { name: 'All' }))
+    await screen.findByRole('option', { name: 'billing' })
+    expect(screen.getByRole('option', { name: 'default' })).toBeInTheDocument()
+    fireEvent.change(screen.getByRole('combobox', { name: 'Initial namespace' }), { target: { value: 'billing' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save scope' }))
+    await waitFor(() => {
+      const request = fetch.mock.calls.find(([path]) => path === '/api/v1/namespace-scopes')
+      expect(JSON.parse(String(request?.[1]?.body))).toMatchObject({ mode: 'all', defaultNamespace: 'billing' })
+      expect(JSON.parse(String(request?.[1]?.body))).not.toHaveProperty('rawInput')
+    })
+  })
   it.each([true, false])('clears a newly saved scope only after a successful save (%s)', async success => {
     vi.stubGlobal('fetch', vi.fn(async (input: unknown) => {
       if (String(input) === '/api/v1/namespaces?limit=500') return apiJSON([])
@@ -104,9 +123,9 @@ describe('namespace scope editor', () => {
     expect(screen.getByRole('radio', { name: 'List' })).toBeChecked()
     const input = screen.getByRole('textbox', { name: 'Namespace input' })
     fireEvent.change(input, { target: { value: 'payments' } })
-    expect(screen.getByRole('combobox', { name: 'Default namespace' })).toHaveValue('payments')
+    expect(screen.getByRole('combobox', { name: 'Initial namespace' })).toHaveValue('payments')
     fireEvent.change(input, { target: { value: 'payments billing' } })
-    expect(screen.getByRole('combobox', { name: 'Default namespace' })).toHaveValue('payments')
+    expect(screen.getByRole('combobox', { name: 'Initial namespace' })).toHaveValue('payments')
 
     fireEvent.click(screen.getByRole('radio', { name: 'All' }))
     expect(screen.queryByRole('textbox', { name: 'Namespace input' })).not.toBeInTheDocument()
