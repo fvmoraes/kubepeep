@@ -7,6 +7,32 @@ versions follow [Semantic Versioning](https://semver.org/) **without the `v`
 prefix** (official tags: `1.4.2`, `1.4.3`, …), and entries are generated
 automatically from Conventional Commits by `.github/workflows/release.yml`.
 
+## [0.14.0] - 2026-12-19
+
+## Added
+- feat(namespaces): namespace inicial válido no modo List All
+
+## Changed
+- Merge pull request #62 from fvmoraes/fix/performance-metrics-namespace-scope
+- ci: Go 1.26.12 nos runners para o scan de vulnerabilidades
+- test(metrics): propriedades de performance como contrato testado
+- perf(ui): métricas da tabela de Pods coletadas por namespace das linhas
+- chore(deps): toolchain go1.26.12, x/net 0.64.0 e react-router 8.5.5
+- docs: contrato de métricas com retenção e namespace inicial em List All
+- perf(metrics): coleta paralela limitada e retenção de amostra por 120s
+- test(metrics): baseline benchmark e plano de resiliência de métricas
+
+## Fixed
+- fix(deps): cross-spawn 7.1.2, minimatch 11.0.19 e semver 6.3.2 no lockfile
+- fix(ui): amostras de métricas sobrevivem a falhas e trocas de amostra
+
+## Download
+
+Permanently-updated links: https://github.com/fvmoraes/kubepeep/blob/main/docs/download.md
+
+## Full Changelog
+**Full Changelog**: https://github.com/fvmoraes/kubepeep/compare/0.13.2...0.14.0
+
 ## [0.13.2] - 2026-12-01
 
 ## Fixed
@@ -873,3 +899,4 @@ Permanently-updated links: https://github.com/fvmoraes/kubepeep/blob/main/docs/d
 [0.13.0]: https://github.com/fvmoraes/kubepeep/releases/tag/0.13.0
 [0.13.1]: https://github.com/fvmoraes/kubepeep/releases/tag/0.13.1
 [0.13.2]: https://github.com/fvmoraes/kubepeep/releases/tag/0.13.2
+[0.14.0]: https://github.com/fvmoraes/kubepeep/releases/tag/0.14.0
