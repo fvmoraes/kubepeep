@@ -155,7 +155,7 @@ func ValidateDraft(draft ScopeDraft) error {
 	if !utf8.ValidString(draft.Name) || strings.TrimSpace(draft.Name) != draft.Name || utf8.RuneCountInString(draft.Name) < 1 || utf8.RuneCountInString(draft.Name) > MaxScopeNameRunes {
 		return fieldError("name", "must contain between 1 and 120 trimmed characters")
 	}
-	if draft.DefaultNamespace != nil && strings.TrimSpace(*draft.DefaultNamespace) != *draft.DefaultNamespace {
+	if draft.DefaultNamespace != nil && !ValidNamespaceName(*draft.DefaultNamespace) {
 		return fieldError("defaultNamespace", "must be a trimmed Kubernetes namespace name")
 	}
 	seen := make(map[string]struct{}, len(draft.Namespaces))
@@ -186,9 +186,6 @@ func ValidateDraft(draft ScopeDraft) error {
 	case ScopeModeAll:
 		if len(draft.Namespaces) != 0 {
 			return fieldError("namespaces", "all mode stores no namespace items")
-		}
-		if draft.DefaultNamespace != nil {
-			return fieldError("defaultNamespace", "must be null in all mode")
 		}
 	default:
 		return fieldError("mode", "must be single, list, or all")

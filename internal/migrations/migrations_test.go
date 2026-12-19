@@ -10,7 +10,7 @@ func TestEmbeddedMigrationsAreOrderedAndChecksummed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"initial", "expand_preferences", "namespace_scope_defaults", "context_view_preferences", "saved_port_forwards", "removed_cluster_profiles", "pod_history", "dismissed_kubeconfig_files", "pod_history_retention", "history_deployment_retirement"}
+	want := []string{"initial", "expand_preferences", "namespace_scope_defaults", "context_view_preferences", "saved_port_forwards", "removed_cluster_profiles", "pod_history", "dismissed_kubeconfig_files", "pod_history_retention", "history_deployment_retirement", "all_scope_initial_namespace"}
 	if len(loaded) != len(want) {
 		t.Fatalf("unexpected migrations: %#v", loaded)
 	}

@@ -62,14 +62,20 @@ func TestNamespaceScopeRepositoryStoresAllWithoutWildcardItems(t *testing.T) {
 	store := openTestStore(t)
 	profileID := namespaceScopeTestProfile(t, store)
 	repository := NewNamespaceScopeRepository(store)
+	initial := "default"
 	created, err := repository.Create(context.Background(), namespaces.ScopeDraft{
 		ClusterProfileID: profileID, Context: "development", Name: "Everything", Mode: namespaces.ScopeModeAll,
+		DefaultNamespace: &initial,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(created.Namespaces) != 0 {
 		t.Fatalf("items = %#v", created.Namespaces)
+	}
+	saved, err := repository.Get(context.Background(), created.ID)
+	if err != nil || saved.DefaultNamespace == nil || *saved.DefaultNamespace != initial {
+		t.Fatalf("initial namespace was not persisted: %+v, %v", saved, err)
 	}
 	var count int
 	if err := store.db.QueryRow(`SELECT count(*) FROM namespace_scope_items WHERE namespace_scope_id = ? OR namespace = '*'`, created.ID).Scan(&count); err != nil {
