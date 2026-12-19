@@ -21,6 +21,23 @@ sem renovar timestamp; recuperação automática trouxe novos timestamps.
 Escopo `all` com namespace inicial descoberto persistiu, sobreviveu a reinício
 e restringiu-se a `kp-allowed` com `kp-denied` negado por RBAC.
 
+## Refinamento: coleta por namespace nas linhas carregadas (19/12/2026)
+
+A tabela de Pods passou a pedir métricas **por namespace presente nas linhas
+carregadas** (`useRowMetrics`, `web/src/components/resource/resourceMetrics.ts`):
+uma consulta por namespace até o teto de 100 valores que o backend aceita;
+acima disso, uma única coleta do escopo (mesmo comportamento anterior). Cada
+namespace refresca de forma independente — paginar e trazer namespaces novos
+adiciona só aquelas coletas, namespaces já buscados não são refeitos, e as
+amostras continuam exibidas durante o refetch em background de 15s. Namespace
+sem resposta ainda aparece como `Collecting…`; resposta vazia autoritativa é
+estado legítimo, não pendência. Falha parcial marca o bloco como
+`unavailable` (mesma nota amarela de antes) sem apagar os namespaces que
+responderam. Dashboard (Top CPU/Memory) e detalhes de Pod/Workload mantêm o
+comportamento de escopo/namespace próprio. Cobertura: três testes novos em
+`resourceMetrics.test.ts` (uma coleta por namespace com merge, falha parcial
+parcialmente respondida, fallback scope-wide acima do teto).
+
 ## Método e limitações
 
 Lido no código e confirmado por teste, não medido contra cluster real nesta

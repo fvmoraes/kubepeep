@@ -497,9 +497,11 @@ export function getDashboardEvents(signal?: AbortSignal, expectedGeneration?: st
 	return dashboardRequest<DashboardEvent[]>('/api/v1/dashboard/events', { method: 'GET', signal }, expectedGeneration)
 }
 
-export function getDashboardMetrics(signal?: AbortSignal, expectedGeneration?: string, namespace?: string): Promise<DashboardResponse<DashboardMetrics>> {
-  const params = namespace ? queryString([['namespace', namespace], ['limit', 500]]) : ''
-  return dashboardRequest<DashboardMetrics>(`/api/v1/metrics${params}`, { method: 'GET', signal }, expectedGeneration)
+export function getDashboardMetrics(signal?: AbortSignal, expectedGeneration?: string, namespace?: string | string[]): Promise<DashboardResponse<DashboardMetrics>> {
+  const namespaces = Array.isArray(namespace) ? namespace : namespace ? [namespace] : []
+  const entries: Array<[string, string | number | boolean | undefined]> = namespaces.map((value) => ['namespace', value])
+  if (namespaces.length) entries.push(['limit', 500])
+  return dashboardRequest<DashboardMetrics>(`/api/v1/metrics${queryString(entries)}`, { method: 'GET', signal }, expectedGeneration)
 }
 
 export function getDashboardNamespaceHealth(signal?: AbortSignal, expectedGeneration?: string): Promise<DashboardResponse<DashboardNamespaceHealth[]>> {
