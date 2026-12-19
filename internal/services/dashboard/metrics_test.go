@@ -2,6 +2,7 @@ package dashboard
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -26,10 +27,10 @@ func TestBuildMetricsNormalizesQuantitiesAndRanksDeterministically(t *testing.T)
 	if result.WindowSeconds != 60 || len(result.Pods) != 3 {
 		t.Fatalf("unexpected metrics: %+v", result)
 	}
-	if result.Pods[0].Pod != "a" || result.Pods[0].CPUMillicores != 1500 || result.Pods[0].MemoryBytes != 1536*1024*1024 {
+	if result.Pods[0].Pod != "a" || *result.Pods[0].CPUMillicores != 1500 || *result.Pods[0].MemoryBytes != 1536*1024*1024 {
 		t.Fatalf("quantity conversion mismatch: %+v", result.Pods[0])
 	}
-	if result.Pods[1].Containers[0].Name != "app" || result.Pods[1].CPUMillicores != 1500 {
+	if result.Pods[1].Containers[0].Name != "app" || *result.Pods[1].CPUMillicores != 1500 {
 		t.Fatalf("container sorting/sum mismatch: %+v", result.Pods[1])
 	}
 	if result.TopCPU[0].Pod != "a" || result.TopCPU[1].Pod != "b" {
@@ -69,6 +70,7 @@ func TestMetricsServiceOptionalUnavailableDeniedAndAvailable(t *testing.T) {
 	port := &fakeMetricsPort{available: true, pages: map[string]MetricsPage{
 		"allowed": {Items: []metricsv1beta1.PodMetrics{podMetric("allowed", "pod", time.Minute, containerMetric("app", "10m", "2Mi"))}},
 	}}
+	port.pages["allowed"].Items[0].Timestamp = metav1.NewTime(clock.Now())
 	service := NewMetricsService(port, selectiveMetricsAuth{}, clock, QueryBudget{})
 	block = service.Collect(context.Background(), selection)
 	if block.Complete || block.Coverage.CompletedNamespaces != 1 || len(block.Coverage.DeniedNamespaces) != 1 || len(block.Value.Pods) != 1 {
@@ -103,18 +105,25 @@ func podMetric(namespace, name string, window time.Duration, containers ...metri
 }
 
 type fakeMetricsPort struct {
+	mu        sync.Mutex
 	available bool
 	pages     map[string]MetricsPage
 	calls     map[string]int
+	failures  map[string]error
 }
 
 func (port *fakeMetricsPort) Available(context.Context) (bool, error) { return port.available, nil }
 
-func (port *fakeMetricsPort) ListPodMetrics(_ context.Context, namespace string, _ PageRequest) (MetricsPage, error) {
+func (port *fakeMetricsPort) ListPodMetrics(ctx context.Context, namespace string, page PageRequest) (MetricsPage, error) {
+	port.mu.Lock()
+	defer port.mu.Unlock()
 	if port.calls == nil {
 		port.calls = make(map[string]int)
 	}
 	port.calls[namespace]++
+	if failure := port.failures[namespace]; failure != nil {
+		return MetricsPage{}, failure
+	}
 	return port.pages[namespace], nil
 }
 

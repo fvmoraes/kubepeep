@@ -88,7 +88,11 @@ func (cache *metricsDiscoveryCache) Available(ctx context.Context, binding names
 		}
 		cache.mu.Lock()
 		if cache.epoch == epoch {
-			cache.entries[key] = discoveryCacheEntry{available: available, expiresAt: cache.now().Add(cache.ttl)}
+			ttl := cache.ttl
+			if !available {
+				ttl = min(ttl, 15*time.Second)
+			}
+			cache.entries[key] = discoveryCacheEntry{available: available, expiresAt: cache.now().Add(ttl)}
 		}
 		cache.mu.Unlock()
 		return available, nil

@@ -2,13 +2,14 @@ package dashboard
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"math"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	metricsv1beta1 "k8s.io/metrics/pkg/apis/metrics/v1beta1"
 )
@@ -33,6 +34,7 @@ func (port *slowMetricsPort) ListPodMetrics(ctx context.Context, namespace strin
 	case <-time.After(port.latency):
 	}
 	items := make([]metricsv1beta1.PodMetrics, 0, port.pods)
+	timestamp := metav1.Now()
 	for pod := 0; pod < port.pods; pod++ {
 		items = append(items, metricsv1beta1.PodMetrics{
 			ObjectMeta: metav1.ObjectMeta{
@@ -40,6 +42,7 @@ func (port *slowMetricsPort) ListPodMetrics(ctx context.Context, namespace strin
 				Name:      fmt.Sprintf("pod-%d", pod),
 			},
 			Window:     metav1.Duration{Duration: time.Minute},
+			Timestamp:  timestamp,
 			Containers: []metricsv1beta1.ContainerMetrics{containerMetric("app", "10m", "2Mi")},
 		})
 	}
@@ -54,13 +57,29 @@ func benchmarkCollect(b *testing.B, namespaces, pods int, latency time.Duration)
 		selection.Namespaces = append(selection.Namespaces, fmt.Sprintf("ns-%03d", index))
 	}
 	b.ReportAllocs()
+	latencies := make([]time.Duration, b.N)
+	var block DashboardBlockDTO[MetricsDTO]
 	b.ResetTimer()
 	for run := 0; run < b.N; run++ {
-		block := service.Collect(context.Background(), selection)
+		start := time.Now()
+		block = service.Collect(context.Background(), selection)
+		latencies[run] = time.Since(start)
 		if len(block.Value.Pods) != namespaces*pods {
 			b.Fatalf("unexpected pod count: %d", len(block.Value.Pods))
 		}
 	}
+	b.StopTimer()
+	slices.Sort(latencies)
+	for _, percentile := range []int{50, 95, 99} {
+		index := int(math.Ceil(float64(percentile*b.N)/100)) - 1
+		b.ReportMetric(float64(latencies[index])/float64(time.Millisecond), fmt.Sprintf("p%d_ms", percentile))
+	}
+	value, err := json.Marshal(block)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ReportMetric(float64(len(value)), "json_B")
+	b.ReportMetric(float64(port.calls.Load())/float64(b.N), "list_calls/op")
 }
 
 // BenchmarkMetricsCollectWideScope measures the full fan-out cost of one
@@ -93,6 +112,3 @@ func BenchmarkMetricsCollectSerializationProof(b *testing.B) {
 		b.Fatalf("list calls per collection = %d, want 10", got)
 	}
 }
-
-var _ = corev1.ResourceCPU
-var _ = resource.MustParse

@@ -53,6 +53,8 @@ type Selection struct {
 	Namespaces []string
 }
 
+func (s Selection) cacheCluster() string { return s.Generation + "\x00" + s.Cluster }
+
 // SelectionDTO is suitable for API metadata or a dashboard header.
 type SelectionDTO struct {
 	Generation  string   `json:"generation"`
@@ -263,24 +265,39 @@ type LogMatchDTO struct {
 }
 
 type ContainerMetricDTO struct {
-	Name          string `json:"name"`
-	CPUMillicores int64  `json:"cpuMillicores"`
-	MemoryBytes   int64  `json:"memoryBytes"`
+	Name string `json:"name"`
+	// CPUMillicores and MemoryBytes are independent samples: nil means the
+	// point expired without a replacement and must never be shown as zero.
+	CPUMillicores   *int64 `json:"cpuMillicores,omitempty"`
+	MemoryBytes     *int64 `json:"memoryBytes,omitempty"`
+	CPUSampledAt    string `json:"cpuSampledAt,omitempty"`
+	MemorySampledAt string `json:"memorySampledAt,omitempty"`
 }
 
 type PodMetricDTO struct {
-	Namespace     string               `json:"namespace"`
-	Pod           string               `json:"pod"`
-	CPUMillicores int64                `json:"cpuMillicores"`
-	MemoryBytes   int64                `json:"memoryBytes"`
+	Namespace string `json:"namespace"`
+	Pod       string `json:"pod"`
+	// UID is the provider's pod identity when it reports one. A recreated pod
+	// carries a different UID, so retention can never serve the previous
+	// instance's samples to the new one.
+	UID           string               `json:"uid,omitempty"`
+	CPUMillicores *int64               `json:"cpuMillicores,omitempty"`
+	MemoryBytes   *int64               `json:"memoryBytes,omitempty"`
 	Containers    []ContainerMetricDTO `json:"containers"`
+	// SampledAt is the provider's own sample time and Origin names the
+	// provider that measured the values, even when served from retention.
+	SampledAt       string `json:"sampledAt,omitempty"`
+	Origin          string `json:"origin,omitempty"`
+	WindowSeconds   *int64 `json:"-"`
+	CPUSampledAt    string `json:"cpuSampledAt,omitempty"`
+	MemorySampledAt string `json:"memorySampledAt,omitempty"`
 }
 
 type MetricRankDTO struct {
 	Namespace     string `json:"namespace"`
 	Pod           string `json:"pod"`
-	CPUMillicores int64  `json:"cpuMillicores"`
-	MemoryBytes   int64  `json:"memoryBytes"`
+	CPUMillicores *int64 `json:"cpuMillicores,omitempty"`
+	MemoryBytes   *int64 `json:"memoryBytes,omitempty"`
 }
 
 type MetricsDTO struct {
