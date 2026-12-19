@@ -281,8 +281,7 @@ func (backend *DashboardBackend) Events(ctx context.Context, binding namespaces.
 func (backend *DashboardBackend) Metrics(ctx context.Context, binding namespaces.SelectionBinding, resolution namespaces.ScopeResolution) dashboard.DashboardBlockDTO[dashboard.MetricsDTO] {
 	selection := dashboardSelection(binding, resolution)
 	namespaces := canonicalDashboardNamespaces(selection.Namespaces)
-	key := "pod-metrics\x00" + binding.Generation + "\x00" + strings.Join(namespaces, "\x00")
-	value, err := backend.requests.Do(ctx, key, func(shared context.Context) (any, error) {
+	value, err := backend.requests.Do(ctx, podMetricsCoalesceKey(binding, namespaces), func(shared context.Context) (any, error) {
 		_, adapter := backend.service(binding)
 		service := dashboard.NewMetricsService(adapter, adapter, nil, backend.queryBudget).WithRetention(backend.retention)
 		return service.Collect(shared, selection), nil
@@ -291,6 +290,13 @@ func (backend *DashboardBackend) Metrics(ctx context.Context, binding namespaces
 		return dashboard.MetricsCollectionError(len(namespaces), err)
 	}
 	return value.(dashboard.DashboardBlockDTO[dashboard.MetricsDTO])
+}
+
+// podMetricsCoalesceKey deduplicates only overlapping work: one collection per
+// generation and namespace set. It intentionally excludes scope name so two
+// scopes resolving to the same universe share the single upstream fan-out.
+func podMetricsCoalesceKey(binding namespaces.SelectionBinding, namespaces []string) string {
+	return "pod-metrics\x00" + binding.Generation + "\x00" + strings.Join(namespaces, "\x00")
 }
 
 func (backend *DashboardBackend) Diagnostics(ctx context.Context, binding namespaces.SelectionBinding, resolution namespaces.ScopeResolution) dashboard.DiagnosticsDTO {

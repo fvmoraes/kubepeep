@@ -20,12 +20,14 @@ function jsonResponse(body: unknown) {
 
 function RowProbe({ generation, namespaces }: { generation?: string; namespaces: string[] }) {
   const state = useRowMetrics(generation, namespaces)
-  return createElement('div', null, `pending=${state.pendingNamespaces.size} samples=${state.metricsByPod.size} unavailable=${state.unavailable}`)
+  const withValues = [...state.metricsByPod.values()].filter((pod) => pod.cpuMillicores !== undefined || pod.memoryBytes !== undefined).length
+  return createElement('div', null, `pending=${state.pendingNamespaces.size} samples=${state.metricsByPod.size} values=${withValues} unavailable=${state.unavailable}`)
 }
 
 function metricCalls() {
   return (globalThis.fetch as ReturnType<typeof vi.fn>).mock.calls.map(([input]) => String(input)).filter((path) => path.startsWith('/api/v1/metrics'))
 }
+
 
 describe('row metrics', () => {
   it('fetches one collection per namespace present in the loaded rows and merges the samples', async () => {
@@ -45,7 +47,7 @@ describe('row metrics', () => {
     view.rerender(element)
     // Ambas as coletas resolveram: nenhum namespace segue pendente e as duas
     // amostras aparecem no mapa mesclado, prontas para as células da tabela.
-    expect(view.container.textContent).toBe('pending=0 samples=2 unavailable=false')
+    expect(view.container.textContent).toBe('pending=0 samples=2 values=2 unavailable=false')
     vi.unstubAllGlobals()
   })
 
@@ -61,7 +63,46 @@ describe('row metrics', () => {
     const view = render(element)
     await vi.waitFor(() => expect(metricCalls()).toHaveLength(2))
     view.rerender(element)
-    expect(view.container.textContent).toBe('pending=0 samples=1 unavailable=true')
+    expect(view.container.textContent).toBe('pending=0 samples=1 values=1 unavailable=true')
+    vi.unstubAllGlobals()
+  })
+
+  it('fetches each namespace once as the loaded rows grow, never refetching what answered', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {
+      const namespace = new URL(String(input), 'http://127.0.0.1:2748').searchParams.get('namespace') ?? ''
+      const pods = namespace === 'billing' ? [{ namespace: 'billing', pod: 'worker', uid: 'uid-worker', cpuMillicores: 10, memoryBytes: 1024, containers: [] }] : []
+      return jsonResponse(payload(pods))
+    }))
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    const view = render(createElement(QueryClientProvider, { client }, createElement(RowProbe, { generation: 'gen_rows', namespaces: ['payments'] })))
+    await vi.waitFor(() => expect(metricCalls()).toHaveLength(1))
+    view.rerender(createElement(QueryClientProvider, { client }, createElement(RowProbe, { generation: 'gen_rows', namespaces: ['payments', 'billing'] })))
+    await vi.waitFor(() => expect(metricCalls()).toHaveLength(2))
+    expect(metricCalls().filter((path) => path.includes('namespace=payments'))).toHaveLength(1)
+    expect(metricCalls().filter((path) => path.includes('namespace=billing'))).toHaveLength(1)
+    vi.unstubAllGlobals()
+  })
+
+  it('deduplicates namespaces repeated across rows into a single collection', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse(payload([]))))
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(createElement(QueryClientProvider, { client }, createElement(RowProbe, { generation: 'gen_rows', namespaces: ['payments', 'payments', 'payments'] })))
+    await vi.waitFor(() => expect(metricCalls()).toHaveLength(1))
+    expect(metricCalls()[0]).toBe('/api/v1/metrics?namespace=payments&limit=500')
+    vi.unstubAllGlobals()
+  })
+
+  it('drops sample values past the 120s client tolerance while keeping the pod row', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse(payload([
+      { namespace: 'payments', pod: 'stale', uid: 'uid-stale', cpuMillicores: 100, memoryBytes: 1024, sampledAt: new Date(Date.now() - 121_000).toISOString(), containers: [] },
+      { namespace: 'payments', pod: 'fresh', uid: 'uid-fresh', cpuMillicores: 50, memoryBytes: 512, sampledAt: new Date().toISOString(), containers: [] },
+    ]))))
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    const element = createElement(QueryClientProvider, { client }, createElement(RowProbe, { generation: 'gen_rows', namespaces: ['payments'] }))
+    const view = render(element)
+    await vi.waitFor(() => expect(metricCalls()).toHaveLength(1))
+    view.rerender(element)
+    expect(view.container.textContent).toBe('pending=0 samples=2 values=1 unavailable=false')
     vi.unstubAllGlobals()
   })
 
@@ -74,7 +115,7 @@ describe('row metrics', () => {
     expect(metricCalls()[0]).toBe('/api/v1/metrics')
     view.rerender(element)
     // Resposta vazia autoritativa não é "collecting": nada fica pendente.
-    expect(view.container.textContent).toBe('pending=0 samples=0 unavailable=false')
+    expect(view.container.textContent).toBe('pending=0 samples=0 values=0 unavailable=false')
     vi.unstubAllGlobals()
   })
 })

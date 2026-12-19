@@ -7,6 +7,7 @@ import (
 	"math"
 	"slices"
 	"sync/atomic"
+
 	"testing"
 	"time"
 
@@ -110,5 +111,25 @@ func BenchmarkMetricsCollectSerializationProof(b *testing.B) {
 	// The proof: exactly one list call per namespace per collection.
 	if got := port.calls.Load() / int64(b.N); got != 10 {
 		b.Fatalf("list calls per collection = %d, want 10", got)
+	}
+}
+
+// BenchmarkMetricsRetentionRoundTrip measures the steady-state cost of the
+// 120s retention cache on a namespace with one thousand pods: one upsert plus
+// one full namespace load per iteration.
+func BenchmarkMetricsRetentionRoundTrip(b *testing.B) {
+	cache := NewMetricsRetention(nil)
+	base := time.Now()
+	containers := []ContainerMetricDTO{{Name: "app", CPUMillicores: int64Pointer(10), MemoryBytes: int64Pointer(2048)}}
+	for pod := 0; pod < 1000; pod++ {
+		cache.StorePod("cluster", "context", "apps", fmt.Sprintf("pod-%d", pod), fmt.Sprintf("uid-%d", pod), 60, containers, base)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		cache.StorePod("cluster", "context", "apps", "api", "uid-api", 60, containers, base)
+		if pods := cache.LoadNamespace("cluster", "context", "apps", nil); len(pods) != 1001 {
+			b.Fatalf("unexpected pods: %d", len(pods))
+		}
 	}
 }

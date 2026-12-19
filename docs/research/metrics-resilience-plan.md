@@ -21,6 +21,57 @@ sem renovar timestamp; recuperação automática trouxe novos timestamps.
 Escopo `all` com namespace inicial descoberto persistiu, sobreviveu a reinício
 e restringiu-se a `kp-allowed` com `kp-denied` negado por RBAC.
 
+## Revalidação de performance e testes (19/12/2026)
+
+A performance virou contrato testado, não apenas medição única:
+
+**Go, testes determinísticos (`internal/services/dashboard/metrics_test.go`):**
+- `TestCollectFansOutNamespacesWithinBoundedConcurrency` — prova por
+  rendezvous que 8 namespaces rodam em lotes de exatamente 4 chamadas
+  simultâneas (pico observado == `metricsNamespaceConcurrency`), uma chamada
+  de lista por namespace e nenhuma perda de cobertura. Implementação sequencial
+  ou com paralelismo maior que o teto falha no teste.
+- `TestCollectTruncatesAtBudgetMaxItems` — o orçamento de itens limita a
+  resposta em qualquer largura de escopo, com `truncated=true` e pods fora do
+  recorte descartados na ordem canônica.
+
+**Go, coalescing (`dashboard_backend_extra_test.go`):**
+- `TestDashboardBackendCoalescesOverlappingMetricsRequests` — duas requisições
+  /api/v1/metrics sobrepostas (mesma geração e escopo) compartilham **uma**
+  coleta upstream: o primeiro list segura a coleta aberta enquanto o segundo
+  entra como waiter; regressão apareceria como duas chamadas ao Metrics API.
+- `TestPodMetricsCoalesceKeySeparatesSelections` — a chave muda com geração e
+  com o conjunto de namespaces, e nunca cruza seleções.
+
+**Go, benchmark de custo contínuo (`metrics_bench_test.go`):**
+- `BenchmarkMetricsRetentionRoundTrip` — upsert + carga de namespace com mil
+  Pods: ~0,8 µs por Pod por ciclo, sem apontar para custo oculto da retenção.
+
+**Frontend (`resourceMetrics.test.ts`), contrato de rede da tabela:**
+- uma coleta por namespace presente nas linhas, mesclada no cliente;
+- crescimento das linhas adiciona só as coletas novas (namespace já respondido
+  não é refetchado);
+- namespaces repetidos entre linhas viram uma única coleta;
+- amostra com `sampledAt` além da tolerância de 120 s perde o valor no cliente
+  (célula volta a `No Sample`) mantendo a linha do Pod;
+- falha parcial marca `unavailable` sem apagar namespaces que responderam;
+- acima do teto de 100 namespaces, fallback para uma única coleta do escopo.
+
+**Números re-medidos (20 repetições, porta falsa de 25 ms, 20 namespaces):**
+
+| Indicador | `main` (00f6412) | Branch |
+| --- | ---: | ---: |
+| p50 / p95 / p99 de `Collect` | 507,0 / 507,8 / 507,9 ms | **128,2 / 130,3 / 130,5 ms** |
+| Chamadas de lista por coleta | 20 | 20 (1/namespace, invariante) |
+| Namespace único (p50) | 25,3 ms | 25,4 ms |
+| Bytes JSON do bloco | 151,6 kB | 218,0 kB (proveniência; `omitempty` quando ausente) |
+
+UI (12k Pods sintéticos, 3 repetições por build, revalidado em 19/12/2026):
+`time_to_shell_ready` base 140/204/136 ms vs branch 133/136/133 ms;
+`time_to_first_row` base 230/189/219 ms vs branch 174/191/184 ms; scroll
+contínuo base 51–59 fps vs branch 60/60/60 fps. Sem regressão; a variação
+entre execuções (o pico de 204 ms na base) domina qualquer diferença.
+
 ## Refinamento: coleta por namespace nas linhas carregadas (19/12/2026)
 
 A tabela de Pods passou a pedir métricas **por namespace presente nas linhas

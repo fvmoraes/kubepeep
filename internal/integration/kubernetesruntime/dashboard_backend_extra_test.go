@@ -6,11 +6,16 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	kubetesting "k8s.io/client-go/testing"
+	metricstypes "k8s.io/metrics/pkg/apis/metrics/v1beta1"
 
 	"github.com/fvmoraes/kubepeep/internal/services/authorization"
 	"github.com/fvmoraes/kubepeep/internal/services/dashboard"
@@ -560,4 +565,71 @@ func (resolver *countingOwnerResolver) ResolvePodOwner(_ context.Context, _ *cor
 		return nil, resolver.err
 	}
 	return resolver.owner, nil
+}
+
+func TestPodMetricsCoalesceKeySeparatesSelections(t *testing.T) {
+	t.Parallel()
+	binding := dashboardTestBinding()
+	payments := podMetricsCoalesceKey(binding, []string{"payments"})
+	if payments != podMetricsCoalesceKey(binding, []string{"payments"}) {
+		t.Fatal("identical selections produced different coalesce keys")
+	}
+	if payments == podMetricsCoalesceKey(namespaces.SelectionBinding{
+		ClusterProfileID: binding.ClusterProfileID, Context: binding.Context,
+		Generation: binding.Generation + "-next",
+	}, []string{"payments"}) {
+		t.Fatal("generation change did not rotate the coalesce key")
+	}
+	if payments == podMetricsCoalesceKey(binding, []string{"payments", "billing"}) {
+		t.Fatal("namespace change did not rotate the coalesce key")
+	}
+}
+
+// Overlapping /api/v1/metrics requests must share one upstream collection:
+// the dashboard block and the Pods page poll the same generation and scope
+// every few seconds, so uncoalesced work would double the Metrics Server
+// pressure. The first list call holds the collection open long enough for the
+// second request to arrive and join as a waiter; a regression where the second
+// request runs its own collection would surface as two upstream list calls.
+func TestDashboardBackendCoalescesOverlappingMetricsRequests(t *testing.T) {
+	t.Parallel()
+	provider, _, metricsClient := dashboardTestClients(t)
+	var upstreamCalls atomic.Int64
+	release := make(chan struct{})
+	metricsClient.PrependReactor("list", "pods", func(kubetesting.Action) (bool, runtime.Object, error) {
+		upstreamCalls.Add(1)
+		select {
+		case <-release:
+		case <-time.After(300 * time.Millisecond):
+		}
+		return true, &metricstypes.PodMetricsList{Items: []metricstypes.PodMetrics{{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "payments", Name: "api"},
+			Timestamp:  metav1.NewTime(time.Now()),
+			Window:     metav1.Duration{Duration: time.Minute},
+			Containers: []metricstypes.ContainerMetrics{{Name: "app", Usage: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("5m")}}},
+		}}}, nil
+	})
+	backend := newDashboardBackend(provider, &dashboardAuthorizationStub{}, dashboard.DefaultQueryBudget())
+	binding := dashboardTestBinding()
+	resolution := namespaces.ScopeResolution{ScopeName: "payments", Namespaces: []string{"payments"}}
+
+	first := make(chan dashboard.DashboardBlockDTO[dashboard.MetricsDTO], 1)
+	second := make(chan dashboard.DashboardBlockDTO[dashboard.MetricsDTO], 1)
+	go func() {
+		first <- backend.Metrics(context.Background(), binding, resolution)
+	}()
+	time.Sleep(20 * time.Millisecond)
+	go func() {
+		second <- backend.Metrics(context.Background(), binding, resolution)
+	}()
+	time.Sleep(60 * time.Millisecond)
+	close(release)
+
+	blockA, blockB := <-first, <-second
+	if len(blockA.Value.Pods) != 1 || len(blockB.Value.Pods) != 1 || blockA.Value.Pods[0].Pod != "api" || blockB.Value.Pods[0].Pod != "api" {
+		t.Fatalf("coalesced requests returned divergent blocks: %+v / %+v", blockA.Value, blockB.Value)
+	}
+	if got := upstreamCalls.Load(); got != 1 {
+		t.Fatalf("overlapping metrics requests hit the Metrics API %d times, want 1", got)
+	}
 }
