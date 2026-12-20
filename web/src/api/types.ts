@@ -284,6 +284,8 @@ export interface IndexedResource {
 	kind: string
 	namespace?: string
 	name: string
+	/** Distinguishes a recreated object (same namespace/name, new UID). */
+	uid?: string
 	status?: string
 	/** Inventory-only attention reason for Pods (for example CrashLoopBackOff). */
 	reason?: string
@@ -543,6 +545,7 @@ export interface Workload {
   namespace: string
   kind: 'Deployment' | 'StatefulSet' | 'DaemonSet' | 'Job' | 'CronJob' | 'ReplicaSet'
   name: string
+  uid?: string
   ready: number | null
   desired: number | null
   available: number | null
@@ -685,6 +688,7 @@ export interface ServicePort {
 export interface ServiceResource {
   namespace: string
   name: string
+  uid?: string
   type: string
   clusterIPs: string[]
   ports: ServicePort[]
@@ -732,6 +736,7 @@ export interface IngressDetail {
 export interface EndpointSliceResource {
   namespace: string
   name: string
+  uid?: string
   addressType: 'IPv4' | 'IPv6' | 'FQDN' | 'Unknown'
   ports: Array<{ name: string | null; protocol: string | null; port: number | null; appProtocol: string | null }>
   endpoints: Array<{
@@ -855,6 +860,7 @@ export interface PersistentVolumeDetail {
 export interface PersistentVolumeClaim {
   namespace: string
   name: string
+  uid?: string
   status: string
   volumeName: string
   capacity: string | null

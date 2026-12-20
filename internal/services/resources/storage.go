@@ -145,6 +145,7 @@ func ConvertPersistentVolumeDetail(value *corev1.PersistentVolume) PersistentVol
 type PersistentVolumeClaimDTO struct {
 	Namespace    string   `json:"namespace"`
 	Name         string   `json:"name"`
+	UID          string   `json:"uid,omitempty"`
 	Status       string   `json:"status"`
 	VolumeName   string   `json:"volumeName"`
 	Capacity     *string  `json:"capacity"`
@@ -175,7 +176,7 @@ func ConvertPersistentVolumeClaim(value *corev1.PersistentVolumeClaim, now time.
 	capacityQuantity, capacityPresent := value.Status.Capacity[corev1.ResourceStorage]
 	capacity := quantityStringOrNil(capacityQuantity, capacityPresent)
 	return PersistentVolumeClaimDTO{
-		Namespace: value.Namespace, Name: value.Name, Status: string(value.Status.Phase),
+		Namespace: value.Namespace, Name: value.Name, UID: string(value.UID), Status: string(value.Status.Phase),
 		VolumeName: value.Spec.VolumeName, Capacity: capacity,
 		AccessModes: accessModes(value.Spec.AccessModes), StorageClass: value.Spec.StorageClassName,
 		AgeSeconds: int64(now.Sub(value.CreationTimestamp.Time) / time.Second),

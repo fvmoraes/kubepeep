@@ -29,6 +29,7 @@ type ExternalEndpointDTO struct {
 type ServiceDTO struct {
 	Namespace         string                `json:"namespace"`
 	Name              string                `json:"name"`
+	UID               string                `json:"uid,omitempty"`
 	Type              string                `json:"type"`
 	ClusterIPs        []string              `json:"clusterIPs"`
 	Ports             []ServicePortDTO      `json:"ports"`
@@ -86,7 +87,7 @@ func ConvertService(value *corev1.Service) ServiceDTO {
 			external = append(external, ExternalEndpointDTO{Address: address, Port: port.Port, Protocol: port.Protocol})
 		}
 	}
-	return ServiceDTO{Namespace: value.Namespace, Name: value.Name, Type: normalizeServiceType(value.Spec.Type), ClusterIPs: clusterIPs, Ports: ports, Selector: limitedStringMap(value.Spec.Selector), ExternalEndpoints: external}
+	return ServiceDTO{Namespace: value.Namespace, Name: value.Name, UID: string(value.UID), Type: normalizeServiceType(value.Spec.Type), ClusterIPs: clusterIPs, Ports: ports, Selector: limitedStringMap(value.Spec.Selector), ExternalEndpoints: external}
 }
 
 func ServiceDetail(value *corev1.Service) ServiceDetailDTO {
@@ -217,6 +218,7 @@ type EndpointDTO struct {
 type EndpointSliceDTO struct {
 	Namespace   string                 `json:"namespace"`
 	Name        string                 `json:"name"`
+	UID         string                 `json:"uid,omitempty"`
 	ServiceName string                 `json:"serviceName,omitempty"`
 	AddressType string                 `json:"addressType"`
 	Ports       []EndpointSlicePortDTO `json:"ports"`
@@ -253,7 +255,7 @@ func ConvertEndpointSlice(value *discoveryv1.EndpointSlice) EndpointSliceDTO {
 	if addressType != string(discoveryv1.AddressTypeIPv4) && addressType != string(discoveryv1.AddressTypeIPv6) && addressType != string(discoveryv1.AddressTypeFQDN) {
 		addressType = "Unknown"
 	}
-	return EndpointSliceDTO{Namespace: value.Namespace, Name: value.Name, ServiceName: value.Labels[discoveryv1.LabelServiceName], AddressType: addressType, Ports: ports, Endpoints: endpoints}
+	return EndpointSliceDTO{Namespace: value.Namespace, Name: value.Name, UID: string(value.UID), ServiceName: value.Labels[discoveryv1.LabelServiceName], AddressType: addressType, Ports: ports, Endpoints: endpoints}
 }
 
 func EndpointSliceDetail(value *discoveryv1.EndpointSlice) EndpointSliceDetailDTO {
