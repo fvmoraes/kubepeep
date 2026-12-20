@@ -145,6 +145,9 @@ func Evaluate(input Input) []Finding {
 	findings = append(findings, engine.workloadAvailability()...)
 	findings = append(findings, engine.configMapOrphans()...)
 	findings = append(findings, engine.serviceSelectors()...)
+	findings = append(findings, engine.podAttention()...)
+	findings = append(findings, engine.warningEvents()...)
+	findings = append(findings, engine.pvcProvisioning()...)
 	for i := range findings {
 		findings[i].Domain = ruleDomain(findings[i].Rule)
 	}
@@ -323,6 +326,121 @@ func selectorMatches(selector, labels map[string]string) bool {
 		}
 	}
 	return true
+}
+
+// podAttention projects W1 from the inventory-only attention reason and restart
+// count. A directly observed failure code is Confirmed even when the surrounding
+// inventory is incomplete; transitional Pods are NotApplicable. Container names,
+// environment and messages are never projected. An absolute restart counter is
+// not a frequency, so HighRestarts stays Potential.
+func (e engine) podAttention() []Finding {
+	var findings []Finding
+	for _, pod := range e.input.Index.Pods {
+		subject := Subject{Kind: "Pod", Namespace: pod.Namespace, Name: pod.Name, UID: pod.UID}
+		if pod.Starting || pod.Terminating {
+			findings = append(findings, Finding{Rule: "W1", Subject: subject, Code: "Transitional", Certainty: NotApplicable, Impact: Info})
+			continue
+		}
+		certainty, impact, ok := podReasonProjection(pod.Reason)
+		if !ok {
+			continue
+		}
+		findings = append(findings, Finding{Rule: "W1", Subject: subject, Code: pod.Reason, Certainty: certainty, Impact: impact, Evidence: []string{"InventoryReason"}, NextCheck: "GetPod"})
+	}
+	return findings
+}
+
+// podReasonProjection maps a known inventory reason to certainty/impact. The
+// second result is false for healthy or unrecognized reasons (never export
+// arbitrary text as a code).
+func podReasonProjection(reason string) (Certainty, Impact, bool) {
+	switch reason {
+	case "":
+		return "", "", false
+	case "OOMKilled", "Failed":
+		return Confirmed, Critical, true
+	case "CrashLoopBackOff", "ImagePullBackOff", "ErrImagePull", "InvalidImageName", "CreateContainerConfigError", "CreateContainerError", "RunContainerError", "Unschedulable", "NotReady":
+		return Confirmed, Warning, true
+	case "HighRestarts":
+		return Potential, Warning, true
+	case "Pending":
+		return Potential, Warning, true
+	case "Unknown":
+		return Unknown, Warning, true
+	default:
+		return Unknown, Warning, true
+	}
+}
+
+// warningEvents projects E1: Warning events with a recognized reason, grouped by
+// involved-object UID and normalized code so replicas do not multiply findings.
+// The free-text message is never projected; causation is never inferred.
+func (e engine) warningEvents() []Finding {
+	type group struct {
+		subject Subject
+		code    string
+		count   int64
+	}
+	grouped := make(map[string]*group)
+	var order []string
+	for _, event := range e.input.Index.Events {
+		if !strings.EqualFold(event.Type, "Warning") {
+			continue
+		}
+		code, ok := eventReasonCode(event.Reason)
+		if !ok {
+			continue
+		}
+		subject := Subject{APIGroup: event.ObjectAPIVersion, Kind: event.ObjectKind, Namespace: event.ObjectNamespace, Name: event.ObjectName, UID: event.ObjectUID}
+		key := subject.UID + "\x00" + subject.Kind + "\x00" + subject.Namespace + "\x00" + subject.Name + "\x00" + code
+		if existing, ok := grouped[key]; ok {
+			existing.count += max(event.Count, 1)
+			continue
+		}
+		grouped[key] = &group{subject: subject, code: code, count: max(event.Count, 1)}
+		order = append(order, key)
+	}
+	var findings []Finding
+	for _, key := range order {
+		entry := grouped[key]
+		findings = append(findings, Finding{Rule: "E1", Subject: entry.subject, Code: entry.code, Certainty: Confirmed, Impact: Warning, Evidence: []string{"WarningEvent"}, NextCheck: "GetResource"})
+	}
+	return findings
+}
+
+// eventReasonCode normalizes a recognized Warning reason to a bounded code.
+// Unrecognized reasons are not exported (no free text). Probe-related reasons
+// collapse to ProbeFailed.
+func eventReasonCode(reason string) (string, bool) {
+	switch reason {
+	case "Unhealthy":
+		return "ProbeFailed", true
+	case "Failed", "BackOff", "FailedScheduling", "FailedMount", "FailedAttachVolume", "ErrImagePull", "ImagePullBackOff", "Evicted", "NodeNotReady", "OOMKilling", "FailedCreate", "FailedSync":
+		return reason, true
+	default:
+		if strings.Contains(strings.ToLower(reason), "probe") {
+			return "ProbeFailed", true
+		}
+		return "", false
+	}
+}
+
+// pvcProvisioning projects S2 from the observed claim phase. Pending is a
+// directly observed condition (Confirmed/Warning); a failed claim is Critical.
+// Storage-class absence and provisioning causes need the Storage domain (5C
+// collection) and are not inferred here.
+func (e engine) pvcProvisioning() []Finding {
+	var findings []Finding
+	for _, pvc := range e.input.Index.PVCs {
+		subject := Subject{Kind: "PersistentVolumeClaim", Namespace: pvc.Namespace, Name: pvc.Name, UID: pvc.UID}
+		switch pvc.Status {
+		case "Pending":
+			findings = append(findings, Finding{Rule: "S2", Subject: subject, Code: "PVCPending", Certainty: Confirmed, Impact: Warning, Evidence: []string{"ClaimPhase"}, NextCheck: "GetPVC"})
+		case "Lost":
+			findings = append(findings, Finding{Rule: "S2", Subject: subject, Code: "PVCLost", Certainty: Confirmed, Impact: Critical, Evidence: []string{"ClaimPhase"}, NextCheck: "GetPVC"})
+		}
+	}
+	return findings
 }
 
 // absenceCertainty combines consumer-source coverage into the certainty of an

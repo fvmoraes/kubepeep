@@ -324,6 +324,7 @@ export interface DiagnosticSubject {
 
 export interface DiagnosticFinding {
 	rule: string
+	domain: 'Workload' | 'Storage' | 'Network' | 'Config' | 'Event' | ''
 	subject: DiagnosticSubject
 	code: string
 	certainty: DiagnosticCertainty

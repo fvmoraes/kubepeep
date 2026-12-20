@@ -1,7 +1,9 @@
 package diagnostic
 
 import (
+	"encoding/json"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -359,5 +361,93 @@ func TestFindingsCarryDomainFromRuleFamily(t *testing.T) {
 	}
 	if domains["W2"] != DomainWorkload || domains["C3"] != DomainConfig || domains["N1"] != DomainNetwork {
 		t.Fatalf("rule families must map to domains: %#v", domains)
+	}
+}
+
+func TestPodAttentionProjectsKnownReasonsWithoutFreeText(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name       string
+		pod        resources.PodDTO
+		want       Certainty
+		wantImpact Impact
+		wantCode   string
+		wantFind   bool
+	}{
+		{"crashloop is confirmed warning", resources.PodDTO{Namespace: "portal", Name: "api", UID: "uid", Reason: "CrashLoopBackOff"}, Confirmed, Warning, "CrashLoopBackOff", true},
+		{"oom is confirmed critical", resources.PodDTO{Namespace: "portal", Name: "api", UID: "uid", Reason: "OOMKilled"}, Confirmed, Critical, "OOMKilled", true},
+		{"starting is not applicable", resources.PodDTO{Namespace: "portal", Name: "api", UID: "uid", Starting: true, Reason: "Pending"}, NotApplicable, Info, "Transitional", true},
+		{"terminating is not applicable", resources.PodDTO{Namespace: "portal", Name: "api", UID: "uid", Terminating: true}, NotApplicable, Info, "Transitional", true},
+		{"high restarts stays potential", resources.PodDTO{Namespace: "portal", Name: "api", UID: "uid", Reason: "HighRestarts", Restarts: 9}, Potential, Warning, "HighRestarts", true},
+		{"healthy pod has no finding", resources.PodDTO{Namespace: "portal", Name: "api", UID: "uid", Status: "Running"}, "", "", "", false},
+		{"unrecognized reason is unknown", resources.PodDTO{Namespace: "portal", Name: "api", UID: "uid", Reason: "SomethingOdd"}, Unknown, Warning, "SomethingOdd", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			index := resources.LocalIndexSnapshot{Generation: "gen", Pods: []resources.PodDTO{tc.pod}}
+			got := Evaluate(Input{Index: index})
+			finding := find(got, "W1", "api")
+			if !tc.wantFind {
+				if finding != nil {
+					t.Fatalf("expected no W1 finding: %#v", finding)
+				}
+				return
+			}
+			if finding == nil || finding.Certainty != tc.want || finding.Impact != tc.wantImpact || finding.Code != tc.wantCode {
+				t.Fatalf("finding=%#v want certainty=%s impact=%s code=%s", finding, tc.want, tc.wantImpact, tc.wantCode)
+			}
+			if finding.Domain != DomainWorkload {
+				t.Fatalf("W1 must be Workload domain: %#v", finding)
+			}
+		})
+	}
+}
+
+func TestWarningEventsGroupByObjectUIDAndNormalizeReason(t *testing.T) {
+	t.Parallel()
+	index := resources.LocalIndexSnapshot{Generation: "gen", Events: []resources.EventDTO{
+		{Namespace: "portal", Name: "e1", UID: "ev1", ObjectKind: "Pod", ObjectNamespace: "portal", ObjectName: "api", ObjectUID: "uid-pod", Reason: "Unhealthy", Type: "Warning", Count: 2, Message: "secret-leak-canary"},
+		{Namespace: "portal", Name: "e2", UID: "ev2", ObjectKind: "Pod", ObjectNamespace: "portal", ObjectName: "api", ObjectUID: "uid-pod", Reason: "Unhealthy", Type: "Warning", Count: 3},
+		{Namespace: "portal", Name: "e3", UID: "ev3", ObjectKind: "Pod", ObjectNamespace: "portal", ObjectName: "api", ObjectUID: "uid-pod", Reason: "Pulled", Type: "Normal"},
+		{Namespace: "portal", Name: "e4", UID: "ev4", ObjectKind: "Pod", ObjectNamespace: "portal", ObjectName: "api", ObjectUID: "uid-pod", Reason: "SomeArbitraryText", Type: "Warning"},
+	}}
+	got := Evaluate(Input{Index: index})
+	var events []Finding
+	for _, finding := range got {
+		if finding.Rule == "E1" {
+			events = append(events, finding)
+		}
+	}
+	if len(events) != 1 {
+		t.Fatalf("warning events must group by object UID and skip Normal/unrecognized: %#v", events)
+	}
+	if events[0].Code != "ProbeFailed" || events[0].Certainty != Confirmed || events[0].Subject.UID != "uid-pod" || events[0].Domain != DomainEvent {
+		t.Fatalf("event finding wrong: %#v", events[0])
+	}
+	encoded, _ := json.Marshal(events[0])
+	if strings.Contains(string(encoded), "secret-leak-canary") || strings.Contains(string(encoded), "Message") {
+		t.Fatalf("event message must never be projected: %s", encoded)
+	}
+}
+
+func TestPVCPendingAndLostAreConfirmed(t *testing.T) {
+	t.Parallel()
+	index := resources.LocalIndexSnapshot{Generation: "gen", PVCs: []resources.PersistentVolumeClaimDTO{
+		{Namespace: "portal", Name: "data", UID: "uid-pvc", Status: "Pending"},
+		{Namespace: "portal", Name: "lost", UID: "uid-lost", Status: "Lost"},
+		{Namespace: "portal", Name: "bound", UID: "uid-bound", Status: "Bound"},
+	}}
+	got := Evaluate(Input{Index: index})
+	pending := find(got, "S2", "data")
+	lost := find(got, "S2", "lost")
+	if pending == nil || pending.Certainty != Confirmed || pending.Impact != Warning || pending.Code != "PVCPending" || pending.Domain != DomainStorage {
+		t.Fatalf("pending PVC finding wrong: %#v", pending)
+	}
+	if lost == nil || lost.Certainty != Confirmed || lost.Impact != Critical || lost.Code != "PVCLost" {
+		t.Fatalf("lost PVC finding wrong: %#v", lost)
+	}
+	if find(got, "S2", "bound") != nil {
+		t.Fatal("bound PVC must not produce a finding")
 	}
 }
