@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { APIError, getContexts, getDashboardRestarts, getDashboardSummary, getPermissions, getPods, getStatus, scanDashboardLogs, selectContext } from './client'
+import { APIError, getContexts, getDashboardRestarts, getDashboardSummary, getPermissions, getPods, getStatus, runLocalInvestigation, scanDashboardLogs, selectContext } from './client'
 
 function json(data: unknown): Response {
   return new Response(JSON.stringify({ data }), { status: 200, headers: { 'Content-Type': 'application/json; charset=utf-8' } })
@@ -166,4 +166,21 @@ it('carries Retry-After from a 429 answer into the API error budget', async () =
   expect((thrown as InstanceType<typeof APIError>).status).toBe(429)
   expect((thrown as InstanceType<typeof APIError>).retryAfterMs).toBe(30_000)
   vi.unstubAllGlobals()
+})
+
+describe('runLocalInvestigation', () => {
+	it('posts a validated target with the session CSRF nonce and returns groups plus findings', async () => {
+		const payload = { investigation: { target: { kind: 'Deployment', namespace: 'portal', name: 'api', uid: 'uid-api' }, ownerChain: [], pods: [], services: [], endpointSlices: [], configMaps: [], pvcs: [], events: [], coverage: [] }, findings: [{ rule: 'W2', subject: { kind: 'Deployment', namespace: 'portal', name: 'api', uid: 'uid-api' }, code: 'ReplicasUnavailable', certainty: 'Confirmed', impact: 'Critical' }] }
+		const fetch = vi.fn().mockResolvedValue(new Response(JSON.stringify(payload), { status: 200, headers: { 'Content-Type': 'application/json' } }))
+		vi.stubGlobal('fetch', fetch)
+
+		const result = await runLocalInvestigation({ kind: 'Deployment', namespace: 'portal', name: 'api' }, 'nonce')
+
+		expect(fetch.mock.calls[0][0]).toBe('/api/v1/investigations')
+		expect(fetch.mock.calls[0][1].method).toBe('POST')
+		expect(fetch.mock.calls[0][1].headers).toMatchObject({ 'Content-Type': 'application/json', 'X-KubePeep-CSRF': 'nonce' })
+		expect(JSON.parse(fetch.mock.calls[0][1].body)).toEqual({ kind: 'Deployment', namespace: 'portal', name: 'api' })
+		expect(result.investigation.target.uid).toBe('uid-api')
+		expect(result.findings[0].certainty).toBe('Confirmed')
+	})
 })

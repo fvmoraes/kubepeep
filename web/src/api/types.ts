@@ -311,6 +311,33 @@ export interface Investigation {
 	coverage: IndexCoverage[]
 }
 
+export type DiagnosticCertainty = 'Confirmed' | 'Potential' | 'Unknown' | 'Incomplete' | 'NotApplicable' | 'PermissionDenied'
+export type DiagnosticImpact = 'Critical' | 'Warning' | 'Info'
+
+export interface DiagnosticSubject {
+	apiGroup?: string
+	kind: string
+	namespace?: string
+	name: string
+	uid?: string
+}
+
+export interface DiagnosticFinding {
+	rule: string
+	subject: DiagnosticSubject
+	code: string
+	certainty: DiagnosticCertainty
+	impact: DiagnosticImpact
+	evidence?: string[]
+	gaps?: string[]
+	nextCheck?: string
+}
+
+export interface LocalInvestigationResult {
+	investigation: Investigation
+	findings: DiagnosticFinding[]
+}
+
 export interface LatencyPercentiles {
 	p50Milliseconds: number
 	p95Milliseconds: number

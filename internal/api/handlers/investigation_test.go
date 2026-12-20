@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/fvmoraes/kubepeep/internal/services/dashboard"
@@ -115,5 +116,102 @@ func TestNilPhaseFiveHandlersReturnUnavailable(t *testing.T) {
 		if response.Code != http.StatusServiceUnavailable {
 			t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
 		}
+	}
+}
+
+type countingInvestigationService struct {
+	index              resourcecore.LocalIndexSnapshot
+	localIndexCalls    int
+	investigationCalls int
+}
+
+func (stub *countingInvestigationService) Investigation(generation, kind, namespace, name string, _ []string) resourcecore.Investigation {
+	stub.investigationCalls++
+	return stub.index.Investigate(kind, namespace, name)
+}
+
+func (stub *countingInvestigationService) LocalIndex(generation string, _ []string) resourcecore.LocalIndexSnapshot {
+	stub.localIndexCalls++
+	value := stub.index
+	value.Generation = generation
+	return value
+}
+
+func diagnosePOST(body string) *http.Request {
+	return httptest.NewRequest(http.MethodPost, "/api/v1/investigations", strings.NewReader(body))
+}
+
+func TestDiagnoseReturnsGroupsAndFindingsFromCachedIndexWithoutExtraReads(t *testing.T) {
+	t.Parallel()
+	desired, available := int64(3), int64(0)
+	service := &countingInvestigationService{index: resourcecore.LocalIndexSnapshot{
+		Coverage: []resourcecore.IndexCoverage{
+			{Topic: resourcecore.TopicWorkloads, State: resourcecore.CacheStateFresh, Complete: true},
+			{Topic: resourcecore.TopicPods, State: resourcecore.CacheStateFresh, Complete: true},
+		},
+		Resources:  []resourcecore.IndexedResource{{Kind: "Deployment", Namespace: "portal", Name: "api", UID: "uid-api"}},
+		Workloads:  []resourcecore.WorkloadDTO{{Namespace: "portal", Kind: "Deployment", Name: "api", UID: "uid-api", Desired: &desired, Available: &available}},
+		ConfigMaps: []resourcecore.ConfigMapListDTO{{Namespace: "portal", Name: "unused", UID: "uid-cm"}},
+	}}
+	handler := NewInvestigation(service, phaseFiveSelection())
+	response := httptest.NewRecorder()
+	handler.Diagnose(response, diagnosePOST(`{"kind":"Deployment","namespace":"portal","name":"api"}`))
+	if response.Code != http.StatusOK || response.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("status=%d headers=%v body=%s", response.Code, response.Header(), response.Body.String())
+	}
+	var value diagnoseResponse
+	if err := json.Unmarshal(response.Body.Bytes(), &value); err != nil {
+		t.Fatalf("decode: %v body=%s", err, response.Body.String())
+	}
+	if value.Investigation.Target.UID != "uid-api" {
+		t.Fatalf("target must carry UID: %#v", value.Investigation.Target)
+	}
+	if len(value.Findings) != 2 {
+		t.Fatalf("expected W2 and C3 findings scoped to portal: %#v", value.Findings)
+	}
+	for _, finding := range value.Findings {
+		if finding.Subject.Namespace != "portal" {
+			t.Fatalf("finding outside target namespace: %#v", finding)
+		}
+	}
+	// Cost parity: a single cached index build, no extra Kubernetes read and no
+	// second investigation pass through the service.
+	if service.localIndexCalls != 1 || service.investigationCalls != 0 {
+		t.Fatalf("localIndex=%d investigation=%d, want 1 and 0", service.localIndexCalls, service.investigationCalls)
+	}
+}
+
+func TestDiagnoseValidatesTargetScopeAndGeneration(t *testing.T) {
+	t.Parallel()
+	service := investigationServiceStub{index: resourcecore.LocalIndexSnapshot{Resources: []resourcecore.IndexedResource{{Kind: "Pod", Namespace: "portal", Name: "portal-api"}}}}
+	selection := phaseFiveSelection()
+	handler := NewInvestigation(service, selection)
+
+	for _, body := range []string{
+		`{"kind":"Pod","namespace":"other","name":"api"}`,
+		`{"kind":"Secret","namespace":"portal","name":"api"}`,
+		`{"kind":"Pod","namespace":"portal","name":"api","extra":true}`,
+	} {
+		response := httptest.NewRecorder()
+		handler.Diagnose(response, diagnosePOST(body))
+		if response.Code != http.StatusBadRequest {
+			t.Fatalf("body=%s status=%d, want 400", body, response.Code)
+		}
+	}
+
+	selection.rejectFence = true
+	fenced := httptest.NewRecorder()
+	handler.Diagnose(fenced, diagnosePOST(`{"kind":"Pod","namespace":"portal","name":"portal-api"}`))
+	if fenced.Code != http.StatusConflict {
+		t.Fatalf("fenced status=%d body=%s", fenced.Code, fenced.Body.String())
+	}
+}
+
+func TestNilDiagnoseReturnsUnavailable(t *testing.T) {
+	t.Parallel()
+	response := httptest.NewRecorder()
+	(*InvestigationHandler)(nil).Diagnose(response, diagnosePOST(`{"kind":"Pod","namespace":"portal","name":"api"}`))
+	if response.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
 	}
 }

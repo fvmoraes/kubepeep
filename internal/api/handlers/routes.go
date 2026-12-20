@@ -199,6 +199,7 @@ func Register(applicationRouter *router.Router, dependencies Dependencies) {
 		investigation := NewInvestigation(dependencies.Investigation, dependencies.Selection)
 		apiRouter.GET("/local-index", investigation.Index)
 		apiRouter.GET("/investigation/{kind}/{namespace}/{name}", investigation.Get)
+		apiRouter.POST("/investigations", investigation.Diagnose)
 	}
 	if dependencies.Preferences != nil {
 		preferenceHandler := NewResources(nil, dependencies.Preferences, dependencies.Selection, dependencies.Cursors)

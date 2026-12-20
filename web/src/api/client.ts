@@ -17,6 +17,7 @@ DashboardRestart,
 DashboardSummary,
 Diagnostics,
 Investigation,
+LocalInvestigationResult,
 LocalResourceIndex,
 Envelope,
 EndpointSliceDetail,
@@ -536,6 +537,14 @@ export function getLocalResourceIndex(signal?: AbortSignal, expectedGeneration?:
 
 export function getInvestigation(kind: string, namespace: string, name: string, signal?: AbortSignal): Promise<Investigation> {
 	return request<Investigation>(`/api/v1/investigation/${resourcePath(kind)}/${resourcePath(namespace)}/${resourcePath(name)}`, { method: 'GET', signal })
+}
+
+// runLocalInvestigation starts the expanded local Resource investigation: the
+// seven groups plus deterministic six-state findings, all from the cached
+// index. It is a local control protected by the session CSRF nonce; it never
+// mutates Kubernetes and performs no extra cluster read.
+export function runLocalInvestigation(target: { kind: string; namespace: string; name: string }, csrfToken: string, signal?: AbortSignal): Promise<LocalInvestigationResult> {
+	return mutation<LocalInvestigationResult>('/api/v1/investigations', 'POST', target, csrfToken, signal)
 }
 
 export function getYAMLDiff(collection: string, namespace: string, name: string, signal?: AbortSignal, expectedGeneration?: string): Promise<YAMLDiff> {

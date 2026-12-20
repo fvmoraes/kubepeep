@@ -4,8 +4,10 @@ import (
 	"encoding/json"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/fvmoraes/kubepeep/internal/api"
+	"github.com/fvmoraes/kubepeep/internal/services/diagnostic"
 	"github.com/fvmoraes/kubepeep/internal/services/namespaces"
 	resourcecore "github.com/fvmoraes/kubepeep/internal/services/resources"
 	"k8s.io/apimachinery/pkg/util/validation"
@@ -63,6 +65,60 @@ func (handler *InvestigationHandler) Index(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	handler.writeCurrent(w, r, binding, handler.service.LocalIndex(binding.Generation, resolution.Namespaces))
+}
+
+// investigationBodyLimit bounds the local investigation control body. The
+// payload is only a validated target; no free text or provider arguments.
+const investigationBodyLimit int64 = 4 << 10
+
+type diagnoseRequest struct {
+	Kind      string `json:"kind"`
+	Namespace string `json:"namespace"`
+	Name      string `json:"name"`
+}
+
+// diagnoseResponse preserves the seven investigation groups and adds the
+// deterministic six-state findings. Both come from the cached local index, so
+// opening the expanded investigation performs no extra Kubernetes read.
+type diagnoseResponse struct {
+	Investigation resourcecore.Investigation `json:"investigation"`
+	Findings      []diagnostic.Finding       `json:"findings"`
+}
+
+// Diagnose runs the local Resource investigation: the existing seven groups
+// plus the deterministic diagnostic findings scoped to the target namespace.
+// It is a local control (POST) protected by the shared browser security chain;
+// it never mutates Kubernetes and never reads beyond the cached index.
+func (handler *InvestigationHandler) Diagnose(w http.ResponseWriter, r *http.Request) {
+	if handler == nil || handler.service == nil || handler.selection == nil {
+		api.WriteError(w, r, api.NewHTTPError(http.StatusServiceUnavailable, api.CodeFeatureUnavailable, "The local investigation index is unavailable.", nil, nil))
+		return
+	}
+	var request diagnoseRequest
+	if err := api.DecodeStrict(w, r, &request, investigationBodyLimit); err != nil {
+		api.WriteError(w, r, err)
+		return
+	}
+	binding, resolution := handler.selection.Snapshot()
+	if binding.Generation == "" {
+		api.WriteError(w, r, api.NewHTTPError(http.StatusServiceUnavailable, api.CodeFeatureUnavailable, "The local investigation index is unavailable.", nil, nil))
+		return
+	}
+	kind, namespace, name := strings.TrimSpace(request.Kind), strings.TrimSpace(request.Namespace), strings.TrimSpace(request.Name)
+	if !investigationKind(kind) || len(validation.IsDNS1123Subdomain(namespace)) > 0 || len(validation.IsDNS1123Subdomain(name)) > 0 || !investigationInScope(resolution.Namespaces, namespace) {
+		api.WriteError(w, r, api.NewHTTPError(http.StatusBadRequest, api.CodeValidationFailed, "The investigation target is invalid or outside the active namespace scope.", nil, nil))
+		return
+	}
+	index := handler.service.LocalIndex(binding.Generation, resolution.Namespaces)
+	investigation := index.Investigate(kind, namespace, name)
+	findings := diagnostic.Evaluate(diagnostic.Input{Index: index, Now: time.Now().UTC()})
+	scoped := make([]diagnostic.Finding, 0, len(findings))
+	for _, finding := range findings {
+		if finding.Subject.Namespace == namespace {
+			scoped = append(scoped, finding)
+		}
+	}
+	handler.writeCurrent(w, r, binding, diagnoseResponse{Investigation: investigation, Findings: scoped})
 }
 
 func (handler *InvestigationHandler) writeCurrent(w http.ResponseWriter, r *http.Request, binding namespaces.SelectionBinding, value any) {
