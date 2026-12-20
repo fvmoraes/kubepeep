@@ -360,3 +360,20 @@ func TestAsyncCollectionMergesCollectedNamespacesIntoLifecycle(t *testing.T) {
 		t.Fatalf("collected terminating namespace must produce an E2 Potential finding: %#v", done.Findings)
 	}
 }
+
+func TestAsyncCollectionMergesCollectedHTTPRoutesIntoConditions(t *testing.T) {
+	collector := &fakeCollector{result: CollectResult{
+		Operations: 1,
+		HTTPRoutes: []resources.GatewayDTO{{Namespace: "portal", Name: "route", Kind: "HTTPRoute", APIVersion: "gateway.networking.k8s.io/v1", Conditions: []resources.ConditionDTO{{Type: "ResolvedRefs", Status: "False"}}}},
+	}}
+	c := NewCoordinator("gen", time.Now, nil)
+	run, err := c.StartEnvironmentAsync(context.Background(), "dev", 1, resources.LocalIndexSnapshot{Generation: "gen"}, collector, Budget{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := waitForDone(t, c, run.ID)
+	finding := find(done.Findings, "N3", "route")
+	if finding == nil || finding.Certainty != Potential || finding.Domain != DomainNetwork {
+		t.Fatalf("collected unresolved HTTPRoute must produce an N3 Potential finding: %#v", done.Findings)
+	}
+}

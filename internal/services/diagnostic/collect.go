@@ -78,6 +78,9 @@ type CollectRequest struct {
 	// CollectNamespaces requests supplemental namespace collection for the E2
 	// lifecycle rules, within the same operation budget.
 	CollectNamespaces bool
+	// CollectHTTPRoutes requests supplemental HTTPRoute collection for the N3
+	// route rules, within the same operation budget.
+	CollectHTTPRoutes bool
 }
 
 // CollectResult carries verification outcomes and accounting. Denied lists
@@ -101,6 +104,8 @@ type CollectResult struct {
 	ResourceQuotas []resources.ResourceQuotaDTO
 	// Namespaces holds supplemental namespaces collected for E2.
 	Namespaces []resources.NamespaceDTO
+	// HTTPRoutes holds supplemental HTTPRoutes collected for N3.
+	HTTPRoutes []resources.GatewayDTO
 }
 
 // Collector performs bounded, authorized collection beyond the cached index. It
@@ -202,6 +207,7 @@ func (c *Coordinator) driveCollection(ctx context.Context, run *Run, index resou
 		CollectGateways:          true,
 		CollectResourceQuotas:    true,
 		CollectNamespaces:        true,
+		CollectHTTPRoutes:        true,
 	}
 	progress := func(p CollectProgress) {
 		c.mu.Lock()
@@ -240,6 +246,9 @@ func (c *Coordinator) driveCollection(ctx context.Context, run *Run, index resou
 	}
 	if len(result.Namespaces) > 0 {
 		index.Namespaces = append(index.Namespaces, result.Namespaces...)
+	}
+	if len(result.HTTPRoutes) > 0 {
+		index.HTTPRoutes = append(index.HTTPRoutes, result.HTTPRoutes...)
 	}
 	findings := Evaluate(Input{Index: index, Now: c.now().UTC(), Denied: result.Denied})
 	findings = applyVerifications(findings, result.Verifications)

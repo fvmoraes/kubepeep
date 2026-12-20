@@ -38,6 +38,8 @@ type environmentCollector struct {
 	listResourceQuotas func(ctx context.Context) (resources.ListResult[resources.ResourceQuotaDTO], error)
 	// listNamespaces performs the authorized bounded namespace list for E2. Injectable for tests.
 	listNamespaces func(ctx context.Context) ([]resources.NamespaceDTO, bool, error)
+	// listHTTPRoutes performs the authorized bounded HTTPRoute list for N3. Injectable for tests.
+	listHTTPRoutes func(ctx context.Context) (resources.ListResult[resources.GatewayDTO], error)
 }
 
 // EnvironmentCollector returns the async Environment collector bound to a fixed
@@ -63,6 +65,9 @@ func (backend *ResourceBackend) EnvironmentCollector(binding namespaces.Selectio
 		return backend.ListResourceQuotas(ctx, binding, resolution, resources.ListOptions{Limit: 100}, nil)
 	}
 	collector.listNamespaces = collector.backendListNamespaces
+	collector.listHTTPRoutes = func(ctx context.Context) (resources.ListResult[resources.GatewayDTO], error) {
+		return backend.ListGatewayResources(ctx, binding, resolution, "http-routes", resources.ListOptions{Limit: 100}, nil)
+	}
 	return collector
 }
 
@@ -256,6 +261,26 @@ func (c *environmentCollector) Collect(ctx context.Context, request diagnostic.C
 			Operations: result.Operations, Domain: diagnostic.DomainWorkload,
 		})
 	}
+	if request.CollectHTTPRoutes && result.Operations < request.MaxOperations && ctx.Err() == nil {
+		if err := c.limiter.Wait(ctx); err != nil {
+			return result, err
+		}
+		result.Operations++
+		callCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		routes, stop, err := c.collectHTTPRoutes(callCtx)
+		cancel()
+		if err != nil {
+			return result, err
+		}
+		if stop {
+			result.Partial = true
+		}
+		result.HTTPRoutes = append(result.HTTPRoutes, routes...)
+		progress(diagnostic.CollectProgress{
+			Collected: total, Pending: 0, Denied: denied,
+			Operations: result.Operations, Domain: diagnostic.DomainNetwork,
+		})
+	}
 	return result, nil
 }
 
@@ -385,6 +410,27 @@ func (c *environmentCollector) collectNamespaces(ctx context.Context) ([]resourc
 		}
 	}
 	return items, truncated, nil
+}
+
+// collectHTTPRoutes lists HTTPRoutes through the authorized Gateway collection
+// path within a bounded page. Same error contract as collectGateways: 401 aborts,
+// 429 or a truncated page stops (partial), 403 or an unserved CRD leaves routes
+// uncollected so N3 stays silent rather than inferring absence.
+func (c *environmentCollector) collectHTTPRoutes(ctx context.Context) ([]resources.GatewayDTO, bool, error) {
+	result, err := c.listHTTPRoutes(ctx)
+	if err != nil {
+		switch resources.ErrorCodeOf(err) {
+		case resources.CodeAuthenticationUnavailable:
+			return nil, false, err
+		case resources.CodeRateLimited:
+			return nil, true, nil
+		case resources.CodeForbidden, resources.CodeFeatureUnavailable:
+			return nil, false, nil
+		default:
+			return nil, true, nil
+		}
+	}
+	return result.Items, !result.Page.Complete || result.Page.Truncated, nil
 }
 
 // verify performs one authorized metadata-only GET and maps the outcome. The

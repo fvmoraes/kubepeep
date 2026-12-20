@@ -66,6 +66,9 @@ type LocalIndexSnapshot struct {
 	// Namespaces holds supplemental namespaces collected for E2. Empty for
 	// synchronous local runs.
 	Namespaces []NamespaceDTO `json:"-"`
+	// HTTPRoutes holds supplemental HTTPRoutes collected for N3. Empty for
+	// synchronous local runs.
+	HTTPRoutes []GatewayDTO `json:"-"`
 }
 
 type Investigation struct {

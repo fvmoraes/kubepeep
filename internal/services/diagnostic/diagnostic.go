@@ -989,7 +989,8 @@ func (e engine) replicaDistribution() []Finding {
 // (not-accepted takes priority); without collected Gateways nothing is inferred.
 func (e engine) gatewayConditions() []Finding {
 	var findings []Finding
-	for _, gateway := range e.input.Index.Gateways {
+	objects := append(append([]resources.GatewayDTO{}, e.input.Index.Gateways...), e.input.Index.HTTPRoutes...)
+	for _, gateway := range objects {
 		notAccepted, refsUnresolved := false, false
 		for _, condition := range gateway.Conditions {
 			if condition.Type == "Accepted" && condition.Status == "False" {

@@ -1105,3 +1105,22 @@ func TestNamespaceTerminatingIsPotentialNeverConfirmed(t *testing.T) {
 		t.Fatal("active namespace must not be flagged")
 	}
 }
+
+func TestHTTPRouteResolvedRefsIsPotential(t *testing.T) {
+	t.Parallel()
+	index := resources.LocalIndexSnapshot{
+		Generation: "gen",
+		HTTPRoutes: []resources.GatewayDTO{
+			{Namespace: "portal", Name: "route", Kind: "HTTPRoute", APIVersion: "gateway.networking.k8s.io/v1", Conditions: []resources.ConditionDTO{{Type: "ResolvedRefs", Status: "False"}}},
+			{Namespace: "portal", Name: "ok", Kind: "HTTPRoute", APIVersion: "gateway.networking.k8s.io/v1", Conditions: []resources.ConditionDTO{{Type: "Accepted", Status: "True"}, {Type: "ResolvedRefs", Status: "True"}}},
+		},
+	}
+	got := Evaluate(Input{Index: index})
+	route := find(got, "N3", "route")
+	if route == nil || route.Certainty != Potential || route.Code != "RefsNotResolved" || route.Domain != DomainNetwork || route.Subject.Kind != "HTTPRoute" {
+		t.Fatalf("HTTPRoute ResolvedRefs=False must be Potential RefsNotResolved/Network: %#v", route)
+	}
+	if find(got, "N3", "ok") != nil {
+		t.Fatal("accepted/resolved HTTPRoute must not produce a finding")
+	}
+}

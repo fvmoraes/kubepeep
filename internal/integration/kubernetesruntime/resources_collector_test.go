@@ -628,3 +628,54 @@ func TestCollectorNamespaceSkippedWhenBudgetExhausted(t *testing.T) {
 		t.Fatalf("namespace collection must be skipped at the ceiling: calls=%d %#v err=%v", calls, result, err)
 	}
 }
+
+func httpRouteCollector(listHTTPRoutes func(context.Context) (resources.ListResult[resources.GatewayDTO], error)) *environmentCollector {
+	c := fastCollector(func(context.Context, diagnostic.PendingRef) error { return nil })
+	c.listHTTPRoutes = listHTTPRoutes
+	return c
+}
+
+func TestCollectorCollectsHTTPRoutesWithinBudget(t *testing.T) {
+	t.Parallel()
+	c := httpRouteCollector(func(context.Context) (resources.ListResult[resources.GatewayDTO], error) {
+		return resources.ListResult[resources.GatewayDTO]{Items: []resources.GatewayDTO{{Namespace: "portal", Name: "route", Kind: "HTTPRoute"}}, Page: resources.PageDTO{Complete: true}}, nil
+	})
+	result, err := c.Collect(context.Background(), diagnostic.CollectRequest{MaxOperations: 120, CollectHTTPRoutes: true}, func(diagnostic.CollectProgress) {})
+	if err != nil || len(result.HTTPRoutes) != 1 || result.Operations != 1 || result.Partial {
+		t.Fatalf("HTTPRoute collection wrong: %#v err=%v", result, err)
+	}
+}
+
+func TestCollectorHTTPRouteUnauthorizedAborts(t *testing.T) {
+	t.Parallel()
+	c := httpRouteCollector(func(context.Context) (resources.ListResult[resources.GatewayDTO], error) {
+		return resources.ListResult[resources.GatewayDTO]{}, unauthorizedErr()
+	})
+	if _, err := c.Collect(context.Background(), diagnostic.CollectRequest{MaxOperations: 120, CollectHTTPRoutes: true}, func(diagnostic.CollectProgress) {}); err == nil {
+		t.Fatal("401 on HTTPRoute collection must abort")
+	}
+}
+
+func TestCollectorHTTPRouteUnservedCRDLeavesUncollected(t *testing.T) {
+	t.Parallel()
+	c := httpRouteCollector(func(context.Context) (resources.ListResult[resources.GatewayDTO], error) {
+		return resources.ListResult[resources.GatewayDTO]{}, resourceDomain(resources.CodeFeatureUnavailable, "Gateway API not served", nil)
+	})
+	result, err := c.Collect(context.Background(), diagnostic.CollectRequest{MaxOperations: 120, CollectHTTPRoutes: true}, func(diagnostic.CollectProgress) {})
+	if err != nil || len(result.HTTPRoutes) != 0 || result.Partial {
+		t.Fatalf("unserved HTTPRoute CRD must leave uncollected: %#v err=%v", result, err)
+	}
+}
+
+func TestCollectorHTTPRouteSkippedWhenBudgetExhausted(t *testing.T) {
+	t.Parallel()
+	calls := 0
+	c := httpRouteCollector(func(context.Context) (resources.ListResult[resources.GatewayDTO], error) {
+		calls++
+		return resources.ListResult[resources.GatewayDTO]{}, nil
+	})
+	result, err := c.Collect(context.Background(), diagnostic.CollectRequest{MaxOperations: 1, CollectHTTPRoutes: true, PendingRefs: []diagnostic.PendingRef{ref("ConfigMap", "a")}}, func(diagnostic.CollectProgress) {})
+	if err != nil || calls != 0 || len(result.HTTPRoutes) != 0 {
+		t.Fatalf("HTTPRoute collection must be skipped at the ceiling: calls=%d %#v err=%v", calls, result, err)
+	}
+}
