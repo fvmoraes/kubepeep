@@ -476,7 +476,7 @@ func TestConfigInventoryCountsAreBoundedAggregates(t *testing.T) {
 	got := Evaluate(Input{Index: index})
 	var inventory *Finding
 	for i := range got {
-		if got[i].Rule == "C1" && got[i].Subject.Namespace == "portal" {
+		if got[i].Rule == "C1" && got[i].Code == "ConfigMapInventory" && got[i].Subject.Namespace == "portal" {
 			inventory = &got[i]
 		}
 	}
@@ -734,5 +734,61 @@ func TestClaimConsumersSkipsNonBoundAndCountsWorkloadConsumer(t *testing.T) {
 	}
 	if find(got, "S3", "used") != nil {
 		t.Fatal("workload consumer must resolve the claim")
+	}
+}
+
+func TestSecretInventoryAggregatesProjectedRefsAndDeclaresIndirectGaps(t *testing.T) {
+	t.Parallel()
+	index := resources.LocalIndexSnapshot{
+		Generation: "gen",
+		Pods: []resources.PodDTO{{Namespace: "portal", Name: "api", UID: "uid-pod", SecretRefs: []resources.ConfigRefDTO{
+			{Name: "creds", Kind: "Volume"},
+			{Name: "opt", Kind: "Env", Optional: true},
+		}}},
+		Workloads: []resources.WorkloadDTO{{Namespace: "portal", Kind: "Deployment", Name: "api", UID: "uid-wl", SecretRefs: []resources.ConfigRefDTO{
+			{Name: "creds", Kind: "EnvFrom"},
+			{Name: "tls", Kind: "Volume"},
+		}}},
+		Coverage: []resources.IndexCoverage{completeCoverage(resources.TopicConfigMaps)},
+	}
+	got := Evaluate(Input{Index: index})
+	var inventory *Finding
+	for i := range got {
+		if got[i].Rule == "C1" && got[i].Code == "SecretInventory" && got[i].Subject.Namespace == "portal" {
+			inventory = &got[i]
+		}
+	}
+	if inventory == nil {
+		t.Fatalf("expected C1 SecretInventory finding: %#v", got)
+	}
+	want := map[string]int64{"referenced": 3, "required": 2, "optional": 1}
+	if !reflect.DeepEqual(inventory.Counts, want) {
+		t.Fatalf("counts = %#v want %#v", inventory.Counts, want)
+	}
+	if inventory.Certainty != Incomplete || inventory.Impact != Info || inventory.Domain != DomainConfig || inventory.Subject.Kind != "Secret" {
+		t.Fatalf("SecretInventory must be Incomplete/Info/Config/Secret: %#v", inventory)
+	}
+	wantGaps := []string{"SecretsNotLoaded", "ServiceAccountRefsUnprojected", "IngressTLSRefsUnprojected", "GatewayRefsUnprojected"}
+	if !reflect.DeepEqual(inventory.Gaps, wantGaps) {
+		t.Fatalf("gaps = %#v want %#v", inventory.Gaps, wantGaps)
+	}
+	encoded, _ := json.Marshal(inventory)
+	if strings.Contains(string(encoded), "creds") || strings.Contains(string(encoded), `"data"`) || strings.Contains(string(encoded), `"value"`) {
+		t.Fatalf("SecretInventory must carry only aggregates, never names/data: %s", encoded)
+	}
+}
+
+func TestSecretInventorySkipsNamespacesWithoutSecretRefs(t *testing.T) {
+	t.Parallel()
+	index := resources.LocalIndexSnapshot{
+		Generation: "gen",
+		Pods:       []resources.PodDTO{{Namespace: "portal", Name: "api", UID: "uid-pod", ConfigMapRefs: []resources.ConfigRefDTO{{Name: "settings", Kind: "Env"}}}},
+		Coverage:   []resources.IndexCoverage{completeCoverage(resources.TopicConfigMaps)},
+	}
+	got := Evaluate(Input{Index: index})
+	for _, finding := range got {
+		if finding.Rule == "C1" && finding.Code == "SecretInventory" {
+			t.Fatalf("namespace without secret refs must not produce SecretInventory: %#v", finding)
+		}
 	}
 }

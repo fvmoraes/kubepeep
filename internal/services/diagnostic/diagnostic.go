@@ -151,6 +151,7 @@ func Evaluate(input Input) []Finding {
 	findings = append(findings, engine.warningEvents()...)
 	findings = append(findings, engine.pvcProvisioning()...)
 	findings = append(findings, engine.configInventory()...)
+	findings = append(findings, engine.secretInventory()...)
 	findings = append(findings, engine.configPending()...)
 	findings = append(findings, engine.batchWorkloads()...)
 	findings = append(findings, engine.endpointReadiness()...)
@@ -526,6 +527,62 @@ func (e engine) configInventory() []Finding {
 				"required": int64(len(stat.required)), "unused": int64(unused),
 			},
 			Gaps: []string{"IndirectRefsUnprojected"},
+		})
+	}
+	return findings
+}
+
+// secretInventory projects the C1 Secret-side aggregate: distinct referenced
+// Secret names from the Pod/Workload structural refs already projected (G1).
+// Secrets are never retained in the cache index, so visibility/resolution cannot
+// be computed; the inventory is Incomplete/Info with explicit gaps. Indirect
+// sources are declared unprojected rather than inferred: ServiceAccount
+// imagePullSecrets are never projected (V3-07), Ingress TLS secret names must not
+// enter the public DTO (DoNotExposeTLSSecret) and the cache JSON-clones objects,
+// and Gateway TLS is not collected. Projecting those refs needs a dedicated
+// internal projection layer (async collection), not a public DTO field.
+func (e engine) secretInventory() []Finding {
+	type refStats struct {
+		referenced map[string]struct{}
+		optional   map[string]struct{}
+		required   map[string]struct{}
+	}
+	refs := make(map[string]*refStats)
+	add := func(namespace, name string, optional bool) {
+		if name == "" {
+			return
+		}
+		if refs[namespace] == nil {
+			refs[namespace] = &refStats{referenced: make(map[string]struct{}), optional: make(map[string]struct{}), required: make(map[string]struct{})}
+		}
+		refs[namespace].referenced[name] = struct{}{}
+		if optional {
+			refs[namespace].optional[name] = struct{}{}
+		} else {
+			refs[namespace].required[name] = struct{}{}
+		}
+	}
+	for _, pod := range e.input.Index.Pods {
+		for _, ref := range pod.SecretRefs {
+			add(pod.Namespace, ref.Name, ref.Optional)
+		}
+	}
+	for _, workload := range e.input.Index.Workloads {
+		for _, ref := range workload.SecretRefs {
+			add(workload.Namespace, ref.Name, ref.Optional)
+		}
+	}
+	var findings []Finding
+	for namespace, stat := range refs {
+		findings = append(findings, Finding{
+			Rule: "C1", Subject: Subject{Kind: "Secret", Namespace: namespace},
+			Code: "SecretInventory", Certainty: Incomplete, Impact: Info,
+			Counts: map[string]int64{
+				"referenced": int64(len(stat.referenced)),
+				"required":   int64(len(stat.required)),
+				"optional":   int64(len(stat.optional)),
+			},
+			Gaps: []string{"SecretsNotLoaded", "ServiceAccountRefsUnprojected", "IngressTLSRefsUnprojected", "GatewayRefsUnprojected"},
 		})
 	}
 	return findings
