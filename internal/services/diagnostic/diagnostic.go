@@ -156,6 +156,7 @@ func Evaluate(input Input) []Finding {
 	findings = append(findings, engine.batchWorkloads()...)
 	findings = append(findings, engine.endpointReadiness()...)
 	findings = append(findings, engine.claimConsumers()...)
+	findings = append(findings, engine.storageInventory()...)
 	for i := range findings {
 		findings[i].Domain = ruleDomain(findings[i].Rule)
 	}
@@ -775,6 +776,47 @@ func (e engine) claimConsumers() []Finding {
 		certainty, gaps := absenceCertainty(pods, workloads)
 		findings = append(findings, Finding{Rule: "S3", Subject: subject, Code: "ClaimWithoutConsumer", Certainty: certainty, Impact: Info, Gaps: gaps, NextCheck: "ListConsumers"})
 	}
+	return findings
+}
+
+// storageInventory projects S1: PV/PVC counts by phase plus reciprocal-binding
+// observations. A Released PV is only Potential (Retain, pre-binding and
+// deletion/provisioning in progress are legitimate, never abandonment, and no
+// deletion is ever recommended). A Bound PVC whose volumeName matches no
+// collected PV is a divergence to re-read, never Confirmed; it is only asserted
+// when PVs were actually collected. PVs come from the bounded async collection,
+// so the inventory is Incomplete with an explicit partial-collection gap.
+func (e engine) storageInventory() []Finding {
+	if len(e.input.Index.PVs) == 0 && len(e.input.Index.PVCs) == 0 {
+		return nil
+	}
+	var findings []Finding
+	pvCounts := make(map[string]int64)
+	pvNames := make(map[string]struct{})
+	for _, pv := range e.input.Index.PVs {
+		pvCounts[pv.Status]++
+		pvNames[pv.Name] = struct{}{}
+		if pv.Status == "Released" {
+			findings = append(findings, Finding{Rule: "S1", Subject: Subject{Kind: "PersistentVolume", Name: pv.Name}, Code: "VolumeReleased", Certainty: Potential, Impact: Info, Evidence: []string{"PhaseReleased"}, NextCheck: "GetPersistentVolume"})
+		}
+	}
+	pvcCounts := make(map[string]int64)
+	for _, pvc := range e.input.Index.PVCs {
+		pvcCounts[pvc.Status]++
+		if pvc.Status == "Bound" && pvc.VolumeName != "" && len(e.input.Index.PVs) > 0 {
+			if _, ok := pvNames[pvc.VolumeName]; !ok {
+				findings = append(findings, Finding{Rule: "S1", Subject: Subject{Kind: "PersistentVolumeClaim", Namespace: pvc.Namespace, Name: pvc.Name, UID: pvc.UID}, Code: "ClaimBindingDivergence", Certainty: Potential, Impact: Warning, Evidence: []string{"VolumeNameUnmatched"}, Gaps: []string{"StorageCollectionPartial"}, NextCheck: "GetPersistentVolume"})
+			}
+		}
+	}
+	findings = append(findings, Finding{
+		Rule: "S1", Subject: Subject{Kind: "PersistentVolume"}, Code: "StorageInventory", Certainty: Incomplete, Impact: Info,
+		Counts: map[string]int64{
+			"pvAvailable": pvCounts["Available"], "pvReleased": pvCounts["Released"], "pvPending": pvCounts["Pending"], "pvBound": pvCounts["Bound"], "pvFailed": pvCounts["Failed"],
+			"pvcBound": pvcCounts["Bound"], "pvcPending": pvcCounts["Pending"], "pvcLost": pvcCounts["Lost"],
+		},
+		Gaps: []string{"StorageCollectionPartial"},
+	})
 	return findings
 }
 

@@ -249,3 +249,29 @@ func TestApplyVerificationsOnlyAffectsC2(t *testing.T) {
 		t.Fatalf("C2 absent must be confirmed: %#v", got[1])
 	}
 }
+
+func TestAsyncCollectionMergesCollectedPVsIntoStorageInventory(t *testing.T) {
+	collector := &fakeCollector{result: CollectResult{
+		Operations: 1,
+		PVs:        []resources.PersistentVolumeDTO{{Name: "pv-released", Status: "Released"}},
+	}}
+	c := NewCoordinator("gen", time.Now, nil)
+	index := resources.LocalIndexSnapshot{
+		Generation: "gen",
+		PVCs:       []resources.PersistentVolumeClaimDTO{{Namespace: "portal", Name: "data", UID: "uid", Status: "Bound", VolumeName: "pv-missing"}},
+	}
+	run, err := c.StartEnvironmentAsync(context.Background(), "dev", 1, index, collector, Budget{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := waitForDone(t, c, run.ID)
+	if done.State != RunComplete {
+		t.Fatalf("expected complete: %#v", done)
+	}
+	if find(done.Findings, "S1", "pv-released") == nil {
+		t.Fatalf("collected released PV must produce an S1 finding: %#v", done.Findings)
+	}
+	if find(done.Findings, "S1", "data") == nil {
+		t.Fatalf("collected PVs must enable the reciprocal divergence finding: %#v", done.Findings)
+	}
+}

@@ -792,3 +792,66 @@ func TestSecretInventorySkipsNamespacesWithoutSecretRefs(t *testing.T) {
 		}
 	}
 }
+
+func TestStorageInventoryCountsPhasesAndReciprocalBindings(t *testing.T) {
+	t.Parallel()
+	index := resources.LocalIndexSnapshot{
+		Generation: "gen",
+		PVs: []resources.PersistentVolumeDTO{
+			{Name: "pv-bound", Status: "Bound"},
+			{Name: "pv-released", Status: "Released"},
+			{Name: "pv-available", Status: "Available"},
+		},
+		PVCs: []resources.PersistentVolumeClaimDTO{
+			{Namespace: "portal", Name: "data", UID: "uid-data", Status: "Bound", VolumeName: "pv-bound"},
+			{Namespace: "portal", Name: "orphan", UID: "uid-orphan", Status: "Bound", VolumeName: "pv-missing"},
+			{Namespace: "portal", Name: "pending", Status: "Pending"},
+		},
+	}
+	got := Evaluate(Input{Index: index})
+	var inventory *Finding
+	for i := range got {
+		if got[i].Rule == "S1" && got[i].Code == "StorageInventory" {
+			inventory = &got[i]
+		}
+	}
+	if inventory == nil || inventory.Certainty != Incomplete || inventory.Impact != Info || inventory.Domain != DomainStorage {
+		t.Fatalf("storage inventory must be Incomplete/Info/Storage: %#v", inventory)
+	}
+	want := map[string]int64{"pvAvailable": 1, "pvReleased": 1, "pvPending": 0, "pvBound": 1, "pvFailed": 0, "pvcBound": 2, "pvcPending": 1, "pvcLost": 0}
+	if !reflect.DeepEqual(inventory.Counts, want) {
+		t.Fatalf("counts = %#v want %#v", inventory.Counts, want)
+	}
+	released := find(got, "S1", "pv-released")
+	if released == nil || released.Certainty != Potential || released.Impact != Info || released.Code != "VolumeReleased" {
+		t.Fatalf("released PV must be Potential/Info (never abandonment): %#v", released)
+	}
+	orphan := find(got, "S1", "orphan")
+	if orphan == nil || orphan.Certainty != Potential || orphan.Code != "ClaimBindingDivergence" || orphan.Domain != DomainStorage {
+		t.Fatalf("unmatched bound PVC must be a Potential divergence: %#v", orphan)
+	}
+	if find(got, "S1", "data") != nil {
+		t.Fatal("reciprocally bound PVC must not produce a divergence")
+	}
+}
+
+func TestStorageInventoryNoDivergenceWithoutCollectedPVs(t *testing.T) {
+	t.Parallel()
+	index := resources.LocalIndexSnapshot{
+		Generation: "gen",
+		PVCs:       []resources.PersistentVolumeClaimDTO{{Namespace: "portal", Name: "data", UID: "uid", Status: "Bound", VolumeName: "pv-x"}},
+	}
+	got := Evaluate(Input{Index: index})
+	if find(got, "S1", "data") != nil {
+		t.Fatal("divergence must not be asserted without collected PV data")
+	}
+	var inventory *Finding
+	for i := range got {
+		if got[i].Rule == "S1" && got[i].Code == "StorageInventory" {
+			inventory = &got[i]
+		}
+	}
+	if inventory == nil || inventory.Counts["pvcBound"] != 1 {
+		t.Fatalf("PVC-only inventory must still count phases: %#v", inventory)
+	}
+}

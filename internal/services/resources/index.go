@@ -46,6 +46,9 @@ type LocalIndexSnapshot struct {
 	ConfigMaps     []ConfigMapListDTO         `json:"-"`
 	PVCs           []PersistentVolumeClaimDTO `json:"-"`
 	Events         []EventDTO                 `json:"-"`
+	// PVs holds supplemental PersistentVolumes collected beyond the cache by the
+	// async Environment collection (S1). Empty for synchronous local runs.
+	PVs []PersistentVolumeDTO `json:"-"`
 }
 
 type Investigation struct {

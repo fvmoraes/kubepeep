@@ -26,6 +26,8 @@ type environmentCollector struct {
 	// get performs one authorized metadata-only GET for a reference. It is a
 	// field so tests can inject a fake; production wires the backend readers.
 	get func(ctx context.Context, ref diagnostic.PendingRef) error
+	// listPVs performs the authorized bounded PV list for S1. Injectable for tests.
+	listPVs func(ctx context.Context) (resources.ListResult[resources.PersistentVolumeDTO], error)
 }
 
 // EnvironmentCollector returns the async Environment collector bound to a fixed
@@ -35,6 +37,9 @@ type environmentCollector struct {
 func (backend *ResourceBackend) EnvironmentCollector(binding namespaces.SelectionBinding, resolution namespaces.ScopeResolution) diagnostic.Collector {
 	collector := &environmentCollector{backend: backend, binding: binding, resolution: resolution, limiter: rate.NewLimiter(rate.Limit(4), 2)}
 	collector.get = collector.backendGet
+	collector.listPVs = func(ctx context.Context) (resources.ListResult[resources.PersistentVolumeDTO], error) {
+		return backend.ListPersistentVolumes(ctx, binding, resolution, resources.ListOptions{Limit: 100}, nil)
+	}
 	return collector
 }
 
@@ -87,7 +92,48 @@ func (c *environmentCollector) Collect(ctx context.Context, request diagnostic.C
 			Operations: result.Operations, Domain: diagnostic.DomainConfig,
 		})
 	}
+	if request.CollectPersistentVolumes && result.Operations < request.MaxOperations && ctx.Err() == nil {
+		if err := c.limiter.Wait(ctx); err != nil {
+			return result, err
+		}
+		result.Operations++
+		callCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		pvs, stop, err := c.collectPersistentVolumes(callCtx)
+		cancel()
+		if err != nil {
+			return result, err
+		}
+		if stop {
+			result.Partial = true
+		}
+		result.PVs = append(result.PVs, pvs...)
+		progress(diagnostic.CollectProgress{
+			Collected: total, Pending: 0, Denied: denied,
+			Operations: result.Operations, Domain: diagnostic.DomainStorage,
+		})
+	}
 	return result, nil
+}
+
+// collectPersistentVolumes lists cluster-scoped PVs through the authorized
+// collection path within a bounded page. A 401 aborts; a 429 or a truncated page
+// stops collection (partial); a 403 leaves PVs uncollected so S1 stays incomplete
+// rather than inferring absence. PVs carry no secret data.
+func (c *environmentCollector) collectPersistentVolumes(ctx context.Context) ([]resources.PersistentVolumeDTO, bool, error) {
+	result, err := c.listPVs(ctx)
+	if err != nil {
+		switch resources.ErrorCodeOf(err) {
+		case resources.CodeAuthenticationUnavailable:
+			return nil, false, err
+		case resources.CodeRateLimited:
+			return nil, true, nil
+		case resources.CodeForbidden:
+			return nil, false, nil
+		default:
+			return nil, true, nil
+		}
+	}
+	return result.Items, !result.Page.Complete || result.Page.Truncated, nil
 }
 
 // verify performs one authorized metadata-only GET and maps the outcome. The

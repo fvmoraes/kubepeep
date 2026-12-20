@@ -228,3 +228,82 @@ func TestCollectorSecretVerificationIsMetadataOnly(t *testing.T) {
 		t.Fatalf("expected a single metadata get on secrets: %#v", actions)
 	}
 }
+
+func pvCollector(listPVs func(context.Context) (resources.ListResult[resources.PersistentVolumeDTO], error)) *environmentCollector {
+	c := fastCollector(func(context.Context, diagnostic.PendingRef) error { return nil })
+	c.listPVs = listPVs
+	return c
+}
+
+func TestCollectorCollectsPersistentVolumesWithinBudget(t *testing.T) {
+	t.Parallel()
+	c := pvCollector(func(context.Context) (resources.ListResult[resources.PersistentVolumeDTO], error) {
+		return resources.ListResult[resources.PersistentVolumeDTO]{Items: []resources.PersistentVolumeDTO{{Name: "pv-1", Status: "Bound"}}, Page: resources.PageDTO{Complete: true}}, nil
+	})
+	result, err := c.Collect(context.Background(), diagnostic.CollectRequest{MaxOperations: 120, CollectPersistentVolumes: true}, func(diagnostic.CollectProgress) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.PVs) != 1 || result.PVs[0].Name != "pv-1" || result.Operations != 1 || result.Partial {
+		t.Fatalf("PV collection wrong: %#v", result)
+	}
+}
+
+func TestCollectorPVUnauthorizedAborts(t *testing.T) {
+	t.Parallel()
+	c := pvCollector(func(context.Context) (resources.ListResult[resources.PersistentVolumeDTO], error) {
+		return resources.ListResult[resources.PersistentVolumeDTO]{}, unauthorizedErr()
+	})
+	_, err := c.Collect(context.Background(), diagnostic.CollectRequest{MaxOperations: 120, CollectPersistentVolumes: true}, func(diagnostic.CollectProgress) {})
+	if err == nil {
+		t.Fatal("401 on PV collection must abort")
+	}
+}
+
+func TestCollectorPVRateLimitStopsPartial(t *testing.T) {
+	t.Parallel()
+	c := pvCollector(func(context.Context) (resources.ListResult[resources.PersistentVolumeDTO], error) {
+		return resources.ListResult[resources.PersistentVolumeDTO]{}, resources.NewRateLimitedError(5*time.Second, nil)
+	})
+	result, err := c.Collect(context.Background(), diagnostic.CollectRequest{MaxOperations: 120, CollectPersistentVolumes: true}, func(diagnostic.CollectProgress) {})
+	if err != nil || !result.Partial || len(result.PVs) != 0 {
+		t.Fatalf("429 must stop partial without error: %#v err=%v", result, err)
+	}
+}
+
+func TestCollectorPVForbiddenLeavesUncollected(t *testing.T) {
+	t.Parallel()
+	c := pvCollector(func(context.Context) (resources.ListResult[resources.PersistentVolumeDTO], error) {
+		return resources.ListResult[resources.PersistentVolumeDTO]{}, forbiddenErr()
+	})
+	result, err := c.Collect(context.Background(), diagnostic.CollectRequest{MaxOperations: 120, CollectPersistentVolumes: true}, func(diagnostic.CollectProgress) {})
+	if err != nil || len(result.PVs) != 0 || result.Partial {
+		t.Fatalf("403 must leave PVs uncollected without aborting: %#v err=%v", result, err)
+	}
+}
+
+func TestCollectorPVTruncatedPageIsPartial(t *testing.T) {
+	t.Parallel()
+	c := pvCollector(func(context.Context) (resources.ListResult[resources.PersistentVolumeDTO], error) {
+		return resources.ListResult[resources.PersistentVolumeDTO]{Items: []resources.PersistentVolumeDTO{{Name: "pv-1"}}, Page: resources.PageDTO{Complete: false, Truncated: true}}, nil
+	})
+	result, err := c.Collect(context.Background(), diagnostic.CollectRequest{MaxOperations: 120, CollectPersistentVolumes: true}, func(diagnostic.CollectProgress) {})
+	if err != nil || !result.Partial || len(result.PVs) != 1 {
+		t.Fatalf("truncated PV page must be partial: %#v err=%v", result, err)
+	}
+}
+
+func TestCollectorPVSkippedWhenBudgetExhausted(t *testing.T) {
+	t.Parallel()
+	calls := 0
+	c := pvCollector(func(context.Context) (resources.ListResult[resources.PersistentVolumeDTO], error) {
+		calls++
+		return resources.ListResult[resources.PersistentVolumeDTO]{}, nil
+	})
+	// One pending ref consumes the single-operation budget; PV collection skipped.
+	c.get = func(context.Context, diagnostic.PendingRef) error { return nil }
+	result, err := c.Collect(context.Background(), diagnostic.CollectRequest{MaxOperations: 1, CollectPersistentVolumes: true, PendingRefs: []diagnostic.PendingRef{ref("ConfigMap", "a")}}, func(diagnostic.CollectProgress) {})
+	if err != nil || calls != 0 || len(result.PVs) != 0 {
+		t.Fatalf("PV collection must be skipped at the budget ceiling: calls=%d %#v err=%v", calls, result, err)
+	}
+}
