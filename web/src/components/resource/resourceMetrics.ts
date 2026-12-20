@@ -2,6 +2,7 @@ import { useAutoRefreshQueryOptions } from './AutoRefreshProvider'
 import { useEffect, useMemo, useState } from 'react'
 import { useQueries, useQuery } from '@tanstack/react-query'
 import { getDashboardMetrics, getHPAs, getWorkloads } from '../../api/client'
+import { recordTraffic } from '../../observability/uxMetrics'
 import type { CollectionResult, ContainerMetric, DashboardMetrics, HorizontalPodAutoscaler, HPAResourceTarget, Pod, PodMetric, ResourceBudget, Workload } from '../../api/types'
 
 const retentionMs = 120_000
@@ -37,7 +38,7 @@ export function useResourceMetrics(generation?: string, namespace?: string) {
   const autoRefresh = useAutoRefreshQueryOptions()
   const query = useQuery({
     queryKey: ['dashboard', 'metrics', generation, namespace],
-    queryFn: ({ signal }) => getDashboardMetrics(signal, generation, namespace),
+    queryFn: ({ signal }) => { recordTraffic('measurement'); return getDashboardMetrics(signal, generation, namespace) },
     enabled: Boolean(generation),
     staleTime: 10_000,
     retry: false,
@@ -96,7 +97,7 @@ export function useRowMetrics(generation: string | undefined, namespaces: string
       const requested = batches ? (target as string[]) : perNamespace ? (target as string) : undefined
       return {
         queryKey: ['dashboard', 'metrics', generation, requested],
-        queryFn: ({ signal }: { signal: AbortSignal }) => getDashboardMetrics(signal, generation, requested),
+        queryFn: ({ signal }: { signal: AbortSignal }) => { recordTraffic('measurement'); return getDashboardMetrics(signal, generation, requested) },
         enabled: Boolean(generation),
         staleTime: 10_000,
         retry: false,
