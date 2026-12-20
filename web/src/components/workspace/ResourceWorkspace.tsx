@@ -75,6 +75,7 @@ import { Badge, Button, Input, Select, StatusBadge } from '../ui'
 import { csrfForGeneration } from '../../actions/csrf'
 import { useToast } from '../ui/Toast'
 import { FavoriteButton } from '../FavoriteButton'
+import { ResourceInvestigation } from '../ResourceInvestigation'
 import { TableLink } from '../resource/TableLink'
 import { Facts } from '../resource/Facts'
 import { errorMessage } from '../resource/errors'
@@ -714,7 +715,12 @@ export function ResourceWorkspacePanel() {
     if (tab === 'investigation') {
       if (investigation.isPending) return <p className="text-content text-kp-overlay-text" role="status">Reading the generation-scoped local relationship index…</p>
       if (investigation.isError) return <p className="text-content text-kp-red" role="alert">{errorMessage(investigation.error)}</p>
-      if (investigation.data) return <InvestigationView value={investigation.data} onOpen={openRef} />
+      if (investigation.data) return (
+        <div className="grid gap-4">
+          <ResourceInvestigation target={{ kind: activeEntry.kind ?? (activeEntry.collection === 'pods' ? 'Pod' : ''), namespace: activeEntry.namespace!, name: activeEntry.name }} generation={generation ?? ''} />
+          <InvestigationView value={investigation.data} onOpen={openRef} />
+        </div>
+      )
     }
     if (tab === 'data' && activeEntry.collection === 'secrets' && generation && activeEntry.namespace) return <SecretData key={entryKey} namespace={activeEntry.namespace} name={activeEntry.name} generation={generation} />
     if (tab === 'overview') {
