@@ -8,8 +8,11 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/fvmoraes/kubepeep/internal/observability"
+	"github.com/fvmoraes/kubepeep/internal/throttle"
 	"k8s.io/client-go/rest"
 )
 
@@ -73,7 +76,100 @@ func TestMeasuredRateLimiterPreservesFamilyBudgetsAndCancellation(t *testing.T) 
 	if !strings.Contains(registry.Render(), `kubepeep_client_throttle_total{traffic="unary"} 1`) {
 		t.Fatalf("wait not measured: %s", registry.Render())
 	}
-	if observeRateLimit(config, nil, "unary") != config {
-		t.Fatal("disabled metrics changed config")
+	withoutMetrics := observeRateLimit(config, nil, "unary")
+	if withoutMetrics == config || withoutMetrics.RateLimiter == nil {
+		t.Fatal("disabled metrics dropped the interactive gate")
 	}
+	if config.RateLimiter != nil {
+		t.Fatal("source config was modified")
+	}
+}
+
+// The interactive-first admission is a scheduling guarantee, not an
+// observability feature: it must hold with the metrics endpoint disabled
+// (the default), otherwise the first visible page queues behind the watch
+// snapshot fan-out on the shared token bucket (incident PH3-1500).
+func TestUnaryInteractiveGateAppliesWithoutMetrics(t *testing.T) {
+	config := &rest.Config{QPS: 1, Burst: 1}
+	observed := observeRateLimit(config, nil, "unary")
+	gate, ok := observed.RateLimiter.(*throttle.Gate)
+	if !ok {
+		t.Fatalf("unary limiter is not interactive-gated without metrics: %T", observed.RateLimiter)
+	}
+	if gate.QPS() != 1 {
+		t.Fatal("QPS changed")
+	}
+	if config.RateLimiter != nil {
+		t.Fatal("source config was modified")
+	}
+	streaming := observeRateLimit(config, nil, "streaming")
+	if _, ok := streaming.RateLimiter.(*throttle.Gate); ok {
+		t.Fatal("streaming family must keep its own arrival order")
+	}
+}
+
+func TestUnaryGateServesInteractiveBeforeBackgroundWithoutMetrics(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		config := &rest.Config{QPS: 1, Burst: 1}
+		limiter := observeRateLimit(config, nil, "unary").RateLimiter
+		if limiter == nil {
+			t.Fatal("unary limiter missing without metrics")
+		}
+		if !limiter.TryAccept() {
+			t.Fatal("burst token missing")
+		}
+		blockerDone := make(chan struct{})
+		go func() {
+			_ = limiter.Wait(context.Background())
+			close(blockerDone)
+		}()
+		synctest.Wait()
+		backgroundDone := make(chan struct{})
+		go func() {
+			ctx := throttle.WithThrottleClass(context.Background(), throttle.Background)
+			_ = limiter.Wait(ctx)
+			close(backgroundDone)
+		}()
+		synctest.Wait()
+		interactiveDone := make(chan struct{})
+		go func() {
+			_ = limiter.Wait(context.Background())
+			close(interactiveDone)
+		}()
+		synctest.Wait()
+		// The first refill completes the admitted blocker; admission then
+		// passes to the queued interactive waiter, never to background.
+		time.Sleep(1100 * time.Millisecond)
+		synctest.Wait()
+		select {
+		case <-blockerDone:
+		default:
+			t.Fatal("admitted blocker did not receive the first refill")
+		}
+		select {
+		case <-backgroundDone:
+			t.Fatal("background overtook the queued interactive waiter")
+		default:
+		}
+		// The second refill serves interactive while background stays queued.
+		time.Sleep(1100 * time.Millisecond)
+		synctest.Wait()
+		select {
+		case <-interactiveDone:
+		default:
+			t.Fatal("interactive did not receive the refill before background")
+		}
+		select {
+		case <-backgroundDone:
+			t.Fatal("background ran before the interactive one")
+		default:
+		}
+		time.Sleep(1100 * time.Millisecond)
+		synctest.Wait()
+		select {
+		case <-backgroundDone:
+		default:
+			t.Fatal("background waiter never completed")
+		}
+	})
 }

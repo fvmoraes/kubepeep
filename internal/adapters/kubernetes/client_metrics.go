@@ -90,8 +90,10 @@ func (limiter measuredRateLimiter) Wait(ctx context.Context) error {
 
 // Preserve client-go's separate limiter per client family, and the configured
 // limiter when supplied. Sharing a new limiter across families would change QPS.
+// The unary interactive-first gate is a scheduling guarantee and applies even
+// with the metrics endpoint disabled; only the measurement wrapper is optional.
 func observeRateLimit(config *rest.Config, registry *observability.Registry, traffic string) *rest.Config {
-	if registry == nil {
+	if registry == nil && traffic != "unary" {
 		return config
 	}
 	copy := rest.CopyConfig(config)
@@ -107,7 +109,10 @@ func observeRateLimit(config *rest.Config, registry *observability.Registry, tra
 		if traffic == "unary" {
 			limiter = throttle.NewGate(limiter)
 		}
-		copy.RateLimiter = measuredRateLimiter{RateLimiter: limiter, registry: registry, traffic: traffic}
+		if registry != nil {
+			limiter = measuredRateLimiter{RateLimiter: limiter, registry: registry, traffic: traffic}
+		}
+		copy.RateLimiter = limiter
 	}
 	return copy
 }
