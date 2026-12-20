@@ -26,6 +26,16 @@ export interface ResourceStreamProgress {
 
 const topicOrder: ResourceTopic[] = ['pods', 'events', 'workloads', 'services', 'ingresses', 'endpoint-slices', 'configmaps', 'persistent-volume-claims']
 
+// The cache owns the query lifetime. Never share a confirmation across filters,
+// clients or generations, or retain the resource data here.
+const confirmedPods = new WeakMap<object, { generation: string; version: string; updates: number }>()
+
+function checkEventSize(text: string) {
+  if (text.length > 128 * 1_024 || new TextEncoder().encode(text).byteLength > 128 * 1_024) {
+    throw new APIError(502, { code: 'INVALID_RESPONSE', message: 'The resource stream exceeded the bounded event buffer.' })
+  }
+}
+
 function appendPreview(current: ResourceStreamProgress | null, next: ResourceStreamProgress): ResourceStreamProgress {
   return current?.snapshotId === next.snapshotId
     ? { ...next, items: [...current.items, ...next.items].slice(0, 500) }
@@ -73,11 +83,25 @@ export function ResourceLiveUpdates({ generation, topics, queryKeys, autoStart =
     await Promise.all(queryKeys.map((queryKey) => queryClient.invalidateQueries({ queryKey })))
   }, [queryClient, queryKeys])
 
-  function scheduleInvalidate(delayMs: number) {
+  function scheduleInvalidate(delayMs: number, podVersion?: string) {
     if (invalidateTimerRef.current) return
+    const active = podVersion && queryKeys.length === 1
+      ? queryClient.getQueryCache().findAll({ queryKey: queryKeys[0], type: 'active' }) : []
+    const query = active.length === 1 ? active[0] : undefined
+    if (query) {
+      const confirmed = confirmedPods.get(query)
+      if (confirmed?.generation === generation && confirmed.version === podVersion &&
+        confirmed.updates === query.state.dataUpdateCount && query.state.status === 'success' &&
+        !query.isStaleByTime(autoRefreshInterval)) return
+    }
     invalidateTimerRef.current = setTimeout(() => {
       invalidateTimerRef.current = null
-      void invalidate()
+      const before = query?.state.dataUpdateCount ?? 0
+      void invalidate().then(() => {
+        if (query && podVersion && query.state.status === 'success' && query.state.dataUpdateCount === before + 1) {
+          confirmedPods.set(query, { generation, version: podVersion, updates: before + 1 })
+        }
+      })
     }, delayMs)
   }
 
@@ -159,11 +183,14 @@ export function ResourceLiveUpdates({ generation, topics, queryKeys, autoStart =
         controller.signal.throwIfAborted()
         if (chunk.done) break
         buffer += decoder.decode(chunk.value, { stream: true })
-        if (new TextEncoder().encode(buffer).byteLength > 128 * 1_024) throw new APIError(502, { code: 'INVALID_RESPONSE', message: 'The resource stream exceeded the bounded event buffer.' })
         while (true) {
           const separator = /\r?\n\r?\n/.exec(buffer)
-          if (!separator) break
+          if (!separator) {
+            checkEventSize(buffer)
+            break
+          }
           const raw = buffer.slice(0, separator.index)
+          checkEventSize(raw)
           buffer = buffer.slice(separator.index + separator[0].length)
           const event = parseSSEBlock(raw)
           if (!event) continue
@@ -186,7 +213,11 @@ export function ResourceLiveUpdates({ generation, topics, queryKeys, autoStart =
           } else if (event.event === 'snapshot') {
             if (!hasProgressRef.current && Array.isArray(payload.items)) snapshotItemCountRef.current += payload.items.length
             scheduleProgressStatus()
-            if (payload.final === true) scheduleInvalidate(250)
+            if (payload.final === true) {
+              const version = topics.length === 1 && topics[0] === 'pods' && payload.topic === 'pods' &&
+                payload.generation === generation && typeof payload.resourceVersion === 'string' ? payload.resourceVersion : undefined
+              scheduleInvalidate(250, version)
+            }
           } else if (event.event === 'refreshed') {
             setState({ mode: 'live', message: 'The Kubernetes snapshot expired and was renewed automatically; live updates remain active.' })
             scheduleInvalidate(250)

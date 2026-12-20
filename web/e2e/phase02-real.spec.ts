@@ -86,7 +86,10 @@ test('reuses one Pod watch and a fresh page across Pods to Deployments navigatio
     return (state?.visibleAt ?? 0) - (state?.startedAt ?? 0)
   })
 
-  await page.waitForTimeout(200)
+  // Observe beyond the 250 ms snapshot-confirmation debounce.
+  await expect.poll(() => liveUpdates.getAttribute('title'), { timeout: 15_000 }).toMatch(/✓ (\d+)\/\1 namespaces/)
+  await page.waitForTimeout(400)
+  expect(podsRequestsInFlight).toBe(0)
   const metricsResponse = await page.request.get('/metrics')
   const metrics = await metricsResponse.text()
   const watchLines = metrics.split('\n').filter((line) => line.includes('kubepeep_watch_active'))
@@ -110,13 +113,8 @@ test('reuses one Pod watch and a fresh page across Pods to Deployments navigatio
 
   expect(returnMs).toBeGreaterThan(0)
   expect(returnMs).toBeLessThan(100)
-  // The hot return opens a fresh stream session (the frontend never resumes
-  // with Last-Event-ID), which replays the transactional snapshot and then
-  // confirms it with exactly one fresh Pod page — the tested "fresh page"
-  // behavior. Anything beyond that single confirmation in the window is a
-  // regression: it would mean polling ticks (5 s fallback) or duplicate
-  // lists. Delta-coalesced refreshes settled before the window baseline.
-  expect(podResponses.length - responsesBeforeNavigation).toBe(1)
+  // A fresh, already confirmed Pod snapshot needs no extra LIST on return.
+  expect(podResponses.length - responsesBeforeNavigation).toBe(0)
   // The server keeps exactly one pods watch worker across the round trip even
   // when the subscription degraded to polling; a second worker or a zero after
   // navigation would mean the watch is leaked or torn down per navigation.

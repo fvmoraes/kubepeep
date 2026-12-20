@@ -259,6 +259,7 @@ kind create cluster --name "$probe_cluster" \
   --config test/kind/cluster.yaml --wait 120s
 python3 test/kind/benchmark/dataset.py --namespaces 50 --pods-per-namespace 10 > "$probe_dir/dataset.yaml"
 kubectl --kubeconfig "$probe_dir/kubeconfig" --context "kind-$probe_cluster" apply -f "$probe_dir/dataset.yaml"
+kubectl --kubeconfig "$probe_dir/kubeconfig" --context "kind-$probe_cluster" apply -f test/kind/benchmark/browser-viewer.yaml
 KUBEPEEP_KIND_KUBECONFIG="$probe_dir/kubeconfig" \
 KUBEPEEP_KIND_CLUSTER="$probe_cluster" \
   python3 test/kind/phase03_browser.py
