@@ -555,6 +555,22 @@ export function runEnvironmentInvestigation(csrfToken: string, signal?: AbortSig
 	return mutation<DiagnosticRun>('/api/v1/investigations/environment', 'POST', {}, csrfToken, signal)
 }
 
+// startEnvironmentCollection starts an async Environment collection beyond the
+// cache. It returns the queued run immediately (opaque id); poll getInvestigationRun
+// for progress/delta by revision and cancelInvestigation to stop. CSRF-protected
+// local control; the collection is bounded by an operation budget and never
+// mutates Kubernetes.
+export function startEnvironmentCollection(csrfToken: string, signal?: AbortSignal): Promise<DiagnosticRun> {
+	return mutation<DiagnosticRun>('/api/v1/investigations/environment/start', 'POST', {}, csrfToken, signal)
+}
+
+// getInvestigationRun returns a run snapshot (state, revision, progress, findings)
+// for bounded local polling. The revision lets the caller detect delta; an expired
+// or discarded run rejects with 410.
+export function getInvestigationRun(id: string, signal?: AbortSignal): Promise<DiagnosticRun> {
+	return request<DiagnosticRun>(`/api/v1/investigations/${encodeURIComponent(id)}`, { method: 'GET', signal })
+}
+
 export function getYAMLDiff(collection: string, namespace: string, name: string, signal?: AbortSignal, expectedGeneration?: string): Promise<YAMLDiff> {
 	return requestEnvelope<YAMLDiff>(`/api/v1/resources/${encodeURIComponent(collection)}/${encodeURIComponent(namespace)}/${encodeURIComponent(name)}/yaml-diff`, { method: 'GET', signal }).then((response) => {
 		if (expectedGeneration && response.meta?.generation && response.meta.generation !== expectedGeneration) {

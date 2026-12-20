@@ -133,8 +133,11 @@ func (c *Coordinator) StartEnvironmentAsync(ctx context.Context, contextName str
 	c.activeCollection = id
 	c.mu.Unlock()
 
+	// Return a stable snapshot of the queued run: the goroutine mutates the live
+	// run stored in the coordinator, so the caller must never marshal the pointer.
+	snapshot := *run
 	go c.driveCollection(runCtx, run, index, collector, budget)
-	return run, nil
+	return &snapshot, nil
 }
 
 // ErrCollectionBusy reports that the session or process collection ceiling was
@@ -194,14 +197,19 @@ func (c *Coordinator) driveCollection(ctx context.Context, run *Run, index resou
 	if result.Partial || result.Operations >= budget.MaxOperations || c.now().UTC().After(run.Deadline) {
 		partial = true
 	}
-	run.Findings = findings
-	run.Partial = partial
-	run.Progress.Operations = result.Operations
-	if partial {
-		c.transition(run, RunPartial)
-	} else {
-		c.transition(run, RunComplete)
+	c.mu.Lock()
+	if !run.State.Terminal() {
+		run.Findings = findings
+		run.Partial = partial
+		run.Progress.Operations = result.Operations
+		if partial {
+			run.State = RunPartial
+		} else {
+			run.State = RunComplete
+		}
+		run.Revision++
 	}
+	c.mu.Unlock()
 }
 
 // pendingConfigRefs derives the required config references not visible in the

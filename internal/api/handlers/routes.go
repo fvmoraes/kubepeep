@@ -201,6 +201,8 @@ func Register(applicationRouter *router.Router, dependencies Dependencies) {
 		apiRouter.GET("/investigation/{kind}/{namespace}/{name}", investigation.Get)
 		apiRouter.POST("/investigations", investigation.Diagnose)
 		apiRouter.POST("/investigations/environment", investigation.Environment)
+		apiRouter.POST("/investigations/environment/start", investigation.EnvironmentStart)
+		apiRouter.GET("/investigations/{id}", investigation.RunProgress)
 		apiRouter.POST("/investigations/{id}/cancel", investigation.Cancel)
 	}
 	if dependencies.Preferences != nil {

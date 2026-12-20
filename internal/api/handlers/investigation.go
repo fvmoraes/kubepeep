@@ -1,7 +1,9 @@
 package handlers
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"time"
@@ -171,7 +173,85 @@ func (handler *InvestigationHandler) Environment(w http.ResponseWriter, r *http.
 	handler.writeCurrent(w, r, binding, *run)
 }
 
+// collectorProvider is an optional capability of the investigation service: it
+// supplies the authorized async Environment collector bound to a fixed selection.
+// Services without it keep the synchronous local Environment behavior.
+type collectorProvider interface {
+	EnvironmentCollector(binding namespaces.SelectionBinding, resolution namespaces.ScopeResolution) diagnostic.Collector
+}
+
+// EnvironmentStart starts an async Environment collection beyond the cache. It
+// returns the queued run immediately (opaque ID); the collection runs in the
+// background bounded by the operation budget and deadline, cancellable and fenced
+// by the selection generation. It is a local control (POST) protected by the
+// shared browser security chain; it never mutates Kubernetes. The collection
+// outlives the request, so it is never bound to the request context.
+func (handler *InvestigationHandler) EnvironmentStart(w http.ResponseWriter, r *http.Request) {
+	if handler == nil || handler.service == nil || handler.selection == nil {
+		api.WriteError(w, r, api.NewHTTPError(http.StatusServiceUnavailable, api.CodeFeatureUnavailable, "The local investigation index is unavailable.", nil, nil))
+		return
+	}
+	provider, ok := handler.service.(collectorProvider)
+	if !ok {
+		api.WriteError(w, r, api.NewHTTPError(http.StatusServiceUnavailable, api.CodeFeatureUnavailable, "The environment collector is unavailable.", nil, nil))
+		return
+	}
+	binding, resolution := handler.selection.Snapshot()
+	if binding.Generation == "" {
+		api.WriteError(w, r, api.NewHTTPError(http.StatusServiceUnavailable, api.CodeFeatureUnavailable, "The local investigation index is unavailable.", nil, nil))
+		return
+	}
+	index := handler.service.LocalIndex(binding.Generation, resolution.Namespaces)
+	handler.coordinator.DiscardGeneration(binding.Generation)
+	collector := provider.EnvironmentCollector(binding, resolution)
+	run, err := handler.coordinator.StartEnvironmentAsync(context.Background(), binding.Context, binding.ClusterProfileID, index, collector, diagnostic.Budget{})
+	if err != nil {
+		if errors.Is(err, diagnostic.ErrCollectionBusy) {
+			api.WriteError(w, r, api.NewHTTPError(http.StatusTooManyRequests, api.CodeRateLimited, "An investigation collection is already active; cancel it or narrow the scope.", nil, nil))
+			return
+		}
+		api.WriteError(w, r, api.NewHTTPError(http.StatusInternalServerError, api.CodeInternal, "The environment collection could not be started.", nil, nil))
+		return
+	}
+	handler.writeCurrentStatus(w, r, binding, run, http.StatusAccepted)
+}
+
+// RunProgress returns a snapshot of an async run (state, revision, progress and
+// findings) for bounded local polling. The revision lets the client detect delta;
+// no cluster polling happens here. An expired or discarded run yields 410.
+func (handler *InvestigationHandler) RunProgress(w http.ResponseWriter, r *http.Request) {
+	if handler == nil || handler.selection == nil {
+		api.WriteError(w, r, api.NewHTTPError(http.StatusServiceUnavailable, api.CodeFeatureUnavailable, "The local investigation index is unavailable.", nil, nil))
+		return
+	}
+	if r.URL.RawQuery != "" {
+		api.WriteError(w, r, api.NewHTTPError(http.StatusBadRequest, api.CodeValidationFailed, "The investigation progress endpoint does not accept query parameters.", nil, nil))
+		return
+	}
+	binding, _ := handler.selection.Snapshot()
+	if binding.Generation == "" {
+		api.WriteError(w, r, api.NewHTTPError(http.StatusServiceUnavailable, api.CodeFeatureUnavailable, "The local investigation index is unavailable.", nil, nil))
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		api.WriteError(w, r, api.NewHTTPError(http.StatusBadRequest, api.CodeValidationFailed, "The investigation run id is required.", nil, nil))
+		return
+	}
+	handler.coordinator.DiscardGeneration(binding.Generation)
+	run, ok := handler.coordinator.Get(id)
+	if !ok {
+		api.WriteError(w, r, api.NewHTTPError(http.StatusGone, api.CodeGenerationChanged, "The investigation run expired or was discarded.", nil, nil))
+		return
+	}
+	handler.writeCurrent(w, r, binding, run)
+}
+
 func (handler *InvestigationHandler) writeCurrent(w http.ResponseWriter, r *http.Request, binding namespaces.SelectionBinding, value any) {
+	handler.writeCurrentStatus(w, r, binding, value, http.StatusOK)
+}
+
+func (handler *InvestigationHandler) writeCurrentStatus(w http.ResponseWriter, r *http.Request, binding namespaces.SelectionBinding, value any, status int) {
 	payload, err := json.Marshal(value)
 	if err != nil {
 		api.WriteError(w, r, api.NewHTTPError(http.StatusInternalServerError, api.CodeInternal, "The investigation response could not be encoded.", nil, err))
@@ -181,7 +261,7 @@ func (handler *InvestigationHandler) writeCurrent(w http.ResponseWriter, r *http
 		noStore(w)
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.WriteHeader(http.StatusOK)
+		w.WriteHeader(status)
 		_, _ = w.Write(payload)
 	}
 	if fenced, ok := handler.selection.(interface {

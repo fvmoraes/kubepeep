@@ -7,8 +7,10 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/fvmoraes/kubepeep/internal/services/dashboard"
+	"github.com/fvmoraes/kubepeep/internal/services/diagnostic"
 	"github.com/fvmoraes/kubepeep/internal/services/namespaces"
 	resourcecore "github.com/fvmoraes/kubepeep/internal/services/resources"
 )
@@ -301,5 +303,184 @@ func TestNilEnvironmentReturnsUnavailable(t *testing.T) {
 	(*InvestigationHandler)(nil).Environment(response, httptest.NewRequest(http.MethodPost, "/api/v1/investigations/environment", nil))
 	if response.Code != http.StatusServiceUnavailable {
 		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+}
+
+type stubCollector struct {
+	result  diagnostic.CollectResult
+	block   chan struct{}
+	started chan struct{}
+}
+
+func (c *stubCollector) Collect(ctx context.Context, _ diagnostic.CollectRequest, _ func(diagnostic.CollectProgress)) (diagnostic.CollectResult, error) {
+	if c.started != nil {
+		close(c.started)
+	}
+	if c.block != nil {
+		select {
+		case <-c.block:
+		case <-ctx.Done():
+			return diagnostic.CollectResult{}, ctx.Err()
+		}
+	}
+	return c.result, nil
+}
+
+type collectorServiceStub struct {
+	*countingInvestigationService
+	collector diagnostic.Collector
+}
+
+func (stub collectorServiceStub) EnvironmentCollector(namespaces.SelectionBinding, namespaces.ScopeResolution) diagnostic.Collector {
+	return stub.collector
+}
+
+func asyncProgressRequest(id string) *http.Request {
+	request := httptest.NewRequest(http.MethodGet, "/api/v1/investigations/"+id, nil)
+	request.SetPathValue("id", id)
+	return request
+}
+
+func waitRunDone(t *testing.T, handler *InvestigationHandler, id string) map[string]any {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		response := httptest.NewRecorder()
+		handler.RunProgress(response, asyncProgressRequest(id))
+		if response.Code == http.StatusOK {
+			var run map[string]any
+			if err := json.Unmarshal(response.Body.Bytes(), &run); err == nil {
+				switch run["state"] {
+				case "complete", "partial", "cancelled", "failed":
+					return run
+				}
+			}
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	t.Fatalf("run %s did not reach a terminal state", id)
+	return nil
+}
+
+func asyncService(collector diagnostic.Collector) collectorServiceStub {
+	return collectorServiceStub{
+		countingInvestigationService: &countingInvestigationService{index: resourcecore.LocalIndexSnapshot{
+			Coverage: []resourcecore.IndexCoverage{{Topic: resourcecore.TopicConfigMaps, State: resourcecore.CacheStateFresh, Complete: true}},
+			Pods: []resourcecore.PodDTO{{Namespace: "portal", Name: "api", UID: "uid-pod",
+				ConfigMapRefs: []resourcecore.ConfigRefDTO{{Name: "missing", Kind: "Env"}},
+			}},
+		}},
+		collector: collector,
+	}
+}
+
+func TestEnvironmentStartReturnsQueuedRunThenCompletesViaProgress(t *testing.T) {
+	service := asyncService(&stubCollector{result: diagnostic.CollectResult{
+		Operations:    1,
+		Verifications: []diagnostic.RefVerification{{Ref: diagnostic.PendingRef{Kind: "ConfigMap", Namespace: "portal", Name: "missing"}, Outcome: diagnostic.VerifyAbsent}},
+	}})
+	handler := NewInvestigation(service, phaseFiveSelection())
+	response := httptest.NewRecorder()
+	handler.EnvironmentStart(response, httptest.NewRequest(http.MethodPost, "/api/v1/investigations/environment/start", nil))
+	if response.Code != http.StatusAccepted || response.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("status=%d headers=%v body=%s", response.Code, response.Header(), response.Body.String())
+	}
+	var queued diagnostic.Run
+	if err := json.Unmarshal(response.Body.Bytes(), &queued); err != nil {
+		t.Fatal(err)
+	}
+	if queued.State != diagnostic.RunQueued || queued.ID == "" || queued.Mode != diagnostic.ModeEnvironment {
+		t.Fatalf("start must return a queued environment run: %#v", queued)
+	}
+	done := waitRunDone(t, handler, queued.ID)
+	if done["state"] != "complete" {
+		t.Fatalf("expected complete: %#v", done)
+	}
+	findings, _ := json.Marshal(done["findings"])
+	var parsed []diagnostic.Finding
+	_ = json.Unmarshal(findings, &parsed)
+	var confirmed bool
+	for _, finding := range parsed {
+		if finding.Rule == "C2" && finding.Subject.Name == "missing" && finding.Certainty == diagnostic.Confirmed {
+			confirmed = true
+		}
+	}
+	if !confirmed {
+		t.Fatalf("served 404 must confirm the pending reference: %s", findings)
+	}
+	if service.localIndexCalls != 1 {
+		t.Fatalf("async start must build the cached index once: %d", service.localIndexCalls)
+	}
+}
+
+func TestEnvironmentStartBusyReturns429(t *testing.T) {
+	collector := &stubCollector{block: make(chan struct{}), started: make(chan struct{})}
+	service := asyncService(collector)
+	handler := NewInvestigation(service, phaseFiveSelection())
+	first := httptest.NewRecorder()
+	handler.EnvironmentStart(first, httptest.NewRequest(http.MethodPost, "/api/v1/investigations/environment/start", nil))
+	if first.Code != http.StatusAccepted {
+		t.Fatalf("first start status=%d body=%s", first.Code, first.Body.String())
+	}
+	<-collector.started
+	second := httptest.NewRecorder()
+	handler.EnvironmentStart(second, httptest.NewRequest(http.MethodPost, "/api/v1/investigations/environment/start", nil))
+	if second.Code != http.StatusTooManyRequests {
+		t.Fatalf("busy start must be 429: %d body=%s", second.Code, second.Body.String())
+	}
+	close(collector.block)
+	var queued diagnostic.Run
+	_ = json.Unmarshal(first.Body.Bytes(), &queued)
+	waitRunDone(t, handler, queued.ID)
+}
+
+func TestEnvironmentStartWithoutCollectorIsUnavailable(t *testing.T) {
+	t.Parallel()
+	service := &countingInvestigationService{index: resourcecore.LocalIndexSnapshot{Generation: "gen-5"}}
+	handler := NewInvestigation(service, phaseFiveSelection())
+	response := httptest.NewRecorder()
+	handler.EnvironmentStart(response, httptest.NewRequest(http.MethodPost, "/api/v1/investigations/environment/start", nil))
+	if response.Code != http.StatusServiceUnavailable {
+		t.Fatalf("service without collector must be 503: %d body=%s", response.Code, response.Body.String())
+	}
+}
+
+func TestEnvironmentStartFencesGeneration(t *testing.T) {
+	selection := phaseFiveSelection()
+	selection.rejectFence = true
+	handler := NewInvestigation(asyncService(&stubCollector{}), selection)
+	response := httptest.NewRecorder()
+	handler.EnvironmentStart(response, httptest.NewRequest(http.MethodPost, "/api/v1/investigations/environment/start", nil))
+	if response.Code != http.StatusConflict {
+		t.Fatalf("fenced start must be 409: %d body=%s", response.Code, response.Body.String())
+	}
+}
+
+func TestRunProgressUnknownRunIsGoneAndRejectsQuery(t *testing.T) {
+	t.Parallel()
+	handler := NewInvestigation(asyncService(&stubCollector{}), phaseFiveSelection())
+	gone := httptest.NewRecorder()
+	handler.RunProgress(gone, asyncProgressRequest("run_unknown"))
+	if gone.Code != http.StatusGone {
+		t.Fatalf("unknown run must be 410: %d body=%s", gone.Code, gone.Body.String())
+	}
+	query := httptest.NewRecorder()
+	handler.RunProgress(query, httptest.NewRequest(http.MethodGet, "/api/v1/investigations/run_x?since=2", nil))
+	if query.Code != http.StatusBadRequest {
+		t.Fatalf("query must be 400: %d body=%s", query.Code, query.Body.String())
+	}
+}
+
+func TestNilEnvironmentStartAndRunProgressUnavailable(t *testing.T) {
+	t.Parallel()
+	start := httptest.NewRecorder()
+	(*InvestigationHandler)(nil).EnvironmentStart(start, httptest.NewRequest(http.MethodPost, "/api/v1/investigations/environment/start", nil))
+	if start.Code != http.StatusServiceUnavailable {
+		t.Fatalf("nil start status=%d", start.Code)
+	}
+	progress := httptest.NewRecorder()
+	(*InvestigationHandler)(nil).RunProgress(progress, asyncProgressRequest("run_x"))
+	if progress.Code != http.StatusServiceUnavailable {
+		t.Fatalf("nil progress status=%d", progress.Code)
 	}
 }
