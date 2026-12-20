@@ -4,15 +4,55 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/fvmoraes/kubepeep/internal/services/namespaces"
 	resourcecore "github.com/fvmoraes/kubepeep/internal/services/resources"
 )
 
-// Item 10: the complete session lifecycle under failure combinations. Every
-// scenario is deterministic: event-driven waits with bounded deadlines, no
-// sleeps, no wall-clock assumptions beyond the configured teardown budget.
+type delayedNamespacePort struct {
+	*handlerWatchPort
+	release chan struct{}
+}
+
+func (port *delayedNamespacePort) List(ctx context.Context, key resourcecore.WatchKey) (resourcecore.WatchSnapshot, error) {
+	if key.Namespace == "beta" {
+		select {
+		case <-ctx.Done():
+			return resourcecore.WatchSnapshot{}, ctx.Err()
+		case <-port.release:
+		}
+	}
+	return port.handlerWatchPort.List(ctx, key)
+}
+
+func TestResourceStreamFlushesEarlyDeltaAfterFinalSnapshot(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		port := &delayedNamespacePort{newHandlerWatchPort(), make(chan struct{})}
+		manager := resourcecore.NewWatchManager(port)
+		defer manager.Close()
+		handler, _, origin, csrf := streamHandlerFixture(t, &liveResourceStreamService{manager: manager}, []string{"alpha", "beta"})
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		recorder := newLiveResponseRecorder()
+		go handler.Resources(recorder, newAuthorizedStreamRequest(ctx, origin, csrf, ""))
+		synctest.Wait()
+		watch := port.stream("alpha")
+		if watch == nil {
+			t.Fatal("alpha watch did not start before beta finished listing")
+		}
+		watch.changes <- resourcecore.WatchChange{Type: "MODIFIED", ResourceVersion: "rv-change", Object: resourcecore.PodDTO{Namespace: "alpha", Name: "pod-alpha", Status: "Pending"}}
+		synctest.Wait()
+		close(port.release)
+		synctest.Wait()
+		body := recorder.String()
+		final := strings.Index(body, `"final":true`)
+		if final < 0 || strings.Count(body, `"Pending"`) != 1 || strings.Index(body, `"Pending"`) < final {
+			t.Fatalf("expected one Pending after final snapshot, got %d", strings.Count(body, `"Pending"`))
+		}
+	})
+}
 
 func bindingFor(generation string) namespaces.SelectionBinding {
 	return namespaces.SelectionBinding{ClusterProfileID: 1, Context: "ctx", Generation: generation}
@@ -26,9 +66,14 @@ func resolutionFor(scope string, namespaceList []string) namespaces.ScopeResolut
 // and vice versa, and the session registry must drain to base after the
 // configured retention budget.
 func TestStreamAlternationsKeepScopesIsolated(t *testing.T) {
+	synctest.Test(t, checkStreamAlternations)
+}
+
+func checkStreamAlternations(t *testing.T) {
 	port := newHandlerWatchPort()
 	port.itemsPerNamespace = 1
-	manager := resourcecore.NewWatchManager(port)
+	const idle = 100 * time.Millisecond
+	manager := resourcecore.NewWatchManagerWithConfig(port, resourcecore.WatchManagerConfig{IdleTimeout: idle})
 	defer manager.Close()
 	service := &liveResourceStreamService{manager: manager}
 	handler, _, _, _ := streamHandlerFixture(t, service, []string{"scope-a", "scope-b"})
@@ -62,7 +107,6 @@ func TestStreamAlternationsKeepScopesIsolated(t *testing.T) {
 			session.start()
 
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			var body strings.Builder
 			sawFinal := false
 			for !sawFinal {
 				delivery, nextErr := client.next(ctx)
@@ -72,13 +116,19 @@ func TestStreamAlternationsKeepScopesIsolated(t *testing.T) {
 				if delivery.terminal {
 					t.Fatalf("round %d %s: unexpected terminal %q", round, side.generation, delivery.entry.Event.Reason)
 				}
-				body.WriteString(delivery.entry.Event.Event)
-				if event := delivery.entry.Event; event.Event == "snapshot" {
-					for _, item := range event.Items {
-						if pod, ok := item.(resourcecore.PodDTO); ok {
-							body.WriteString(pod.Namespace)
-							body.WriteString(pod.Name)
-						}
+				event := delivery.entry.Event
+				if event.Generation != side.generation {
+					t.Fatalf("round %d: got generation %q, want %q", round, event.Generation, side.generation)
+				}
+				for _, item := range event.Items {
+					pod, ok := item.(resourcecore.PodDTO)
+					if !ok || pod.Namespace != side.namespace || pod.Name != side.object {
+						t.Fatalf("round %d: unexpected item for %s: %+v", round, side.namespace, item)
+					}
+				}
+				if event.Event == "snapshot" {
+					if len(event.Items) != 1 {
+						t.Fatalf("round %d: expected one snapshot item", round)
 					}
 					sawFinal = event.Final
 					if side.generation == "gen-a" {
@@ -89,38 +139,26 @@ func TestStreamAlternationsKeepScopesIsolated(t *testing.T) {
 				}
 			}
 			cancel()
-			session.detach(client)
-			session.stop()
-			content := body.String()
-			if side.generation == "gen-a" && strings.Contains(content, "scope-b") {
-				t.Fatalf("round %d: scope A stream leaked scope B content", round)
+			synctest.Wait()
+			if manager.SharedWatchCount() != 1 {
+				t.Fatal("expected one live watch")
 			}
-			if side.generation == "gen-b" && strings.Contains(content, "scope-a") {
-				t.Fatalf("round %d: scope B stream leaked scope A content", round)
+			session.detach(client)
+			// Advance the synthetic clock through both independent retention timers.
+			time.Sleep(handler.replayRetention)
+			synctest.Wait()
+			if session.ctx.Err() == nil || len(session.clients) != 0 || len(handler.streamSessions) != 0 {
+				t.Fatalf("round %d: detached session or client survived retention", round)
+			}
+			time.Sleep(idle)
+			synctest.Wait()
+			if manager.SharedWatchCount() != 0 {
+				t.Fatalf("round %d: watch survived idle timeout", round)
 			}
 		}
 	}
 	if snapshotA != alternations || snapshotB != alternations {
 		t.Fatalf("expected one transactional snapshot per alternation, got A=%d B=%d", snapshotA, snapshotB)
-	}
-
-	// Sessions, listeners and subscriptions drain to base within the
-	// configured retention budget: every detached session leaves the
-	// registry once its retention timer fires.
-	deadline := time.Now().Add(3 * time.Second)
-	handler.streamMu.Lock()
-	remaining := len(handler.streamSessions)
-	handler.streamMu.Unlock()
-	for remaining > 0 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-		handler.streamMu.Lock()
-		remaining = len(handler.streamSessions)
-		handler.streamMu.Unlock()
-	}
-	handler.streamMu.Lock()
-	defer handler.streamMu.Unlock()
-	if len(handler.streamSessions) != 0 {
-		t.Fatalf("%d sessions lingered past the retention budget", len(handler.streamSessions))
 	}
 }
 
@@ -143,28 +181,20 @@ func TestWatch410DuringLiveStreamRebuildsWithoutDuplication(t *testing.T) {
 	done := make(chan struct{})
 	go func() { handler.Resources(recorder, request); close(done) }()
 
-	body := recorder.waitContains(t, "event: snapshot", `"final":true`)
-	if !strings.Contains(body, "event: refresh") && !strings.Contains(body, "event: refreshed") {
-		// The rebuild notice is delivered to live clients; its presence is
-		// asserted after the expiry below.
-		t.Logf("no refreshed notice yet (first snapshot was fresh): %s", body)
-	}
-	body = recorder.waitContains(t, "event: refreshed")
-	// The rebuilt snapshot's final chunk lands after the notice under race
-	// timing; drain event-driven until the rebuild completes.
-	deadline := time.Now().Add(3 * time.Second)
-	for {
-		body = recorder.String()
-		if strings.Count(body, `"final":true`) >= 2 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("rebuilt snapshot never completed: finals=%d body=%s", strings.Count(body, `"final":true`), body)
-		}
+	body := recorder.waitContains(t, "event: refreshed")
+	deadline := time.NewTimer(3 * time.Second)
+	defer deadline.Stop()
+	for strings.Count(body, `"final":true`) < 2 {
 		select {
 		case <-recorder.notify:
-		case <-time.After(10 * time.Millisecond):
+			body = recorder.String()
+		case <-deadline.C:
+			t.Fatal("rebuilt snapshot never completed")
 		}
+	}
+	notice := strings.Index(body, "event: refreshed")
+	if notice < strings.Index(body, `"final":true`) || notice > strings.LastIndex(body, `"final":true`) {
+		t.Fatal("refresh must follow the first final chunk and precede the rebuilt snapshot")
 	}
 	first := strings.Count(body, `"final":true`)
 	if first != 2 {

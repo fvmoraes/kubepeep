@@ -386,10 +386,6 @@ func (session *resourceStreamSession) publishTerminal(event resourcecore.StreamE
 
 func (session *resourceStreamSession) run() {
 	incoming := make(chan resourceStreamIncoming, min(resourcecore.MaximumStreamQueueEvents, max(1, len(session.sources)*8)))
-	// Snapshot deliveries finish off the session loop; this channel carries
-	// the completion signal so the loop can flush the deltas buffered while
-	// the paced delivery was in flight.
-	deliveryDone := make(chan resourcecore.Topic, len(session.topics))
 	for _, source := range session.sources {
 		source := source
 		go func() {
@@ -424,17 +420,16 @@ func (session *resourceStreamSession) run() {
 		select {
 		case <-session.ctx.Done():
 			return
-		case topic := <-deliveryDone:
+		case topic := <-session.deliveryDone:
 			state := states[topic]
 			if state == nil {
 				continue
 			}
-			session.mu.Lock()
+			// Only this loop owns the accumulator. The sender only sees chunks.
 			state.delivering = false
 			buffered := state.buffered
 			state.buffered = nil
 			state.bufferedBytes = 0
-			session.mu.Unlock()
 			for _, event := range buffered {
 				if !session.publish(event) {
 					return
@@ -529,23 +524,17 @@ func (session *resourceStreamSession) run() {
 						// must keep draining the watch subscriptions while the
 						// bounded consumers catch up, and this topic's deltas
 						// keep buffering until the flush signal arrives.
-						session.deliverSnapshot(item.source.topic, state, chunks)
+						session.deliverSnapshot(item.source.topic, chunks)
 					}
 					continue
 				}
-				session.mu.Lock()
-				buffering := !state.complete || state.delivering
-				session.mu.Unlock()
-				if buffering {
-					if !state.buffer(event) {
-						session.publishTerminal(resourcecore.StreamEvent{Event: "reset", Topic: item.source.topic, Generation: session.binding.Generation, Reason: "slow_consumer", RefetchRequired: true})
-						return
-					}
-					continue
-				}
-				if !session.publish(event) {
+			}
+			if !state.complete || state.delivering {
+				if !state.buffer(event) {
+					session.publishTerminal(resourcecore.StreamEvent{Event: "reset", Topic: item.source.topic, Generation: session.binding.Generation, Reason: "slow_consumer", RefetchRequired: true})
 					return
 				}
+				continue
 			}
 			if !session.publish(event) {
 				return
@@ -676,7 +665,7 @@ func (session *resourceStreamSession) maxClientPending() int {
 // goroutine so pacing never stalls the session loop: the loop keeps draining
 // the watch subscriptions and buffering this topic's live deltas, and the
 // chunk order on the wire stays transactional.
-func (session *resourceStreamSession) deliverSnapshot(topic resourcecore.Topic, state *resourceTopicSnapshot, chunks []resourcecore.StreamEvent) {
+func (session *resourceStreamSession) deliverSnapshot(topic resourcecore.Topic, chunks []resourcecore.StreamEvent) {
 	go func() {
 		for _, chunk := range chunks {
 			if !session.paceSnapshotDelivery(session.ctx) {

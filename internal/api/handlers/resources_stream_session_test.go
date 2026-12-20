@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -47,6 +48,18 @@ type progressiveHandlerWatchPort struct {
 
 func (port *progressiveHandlerWatchPort) ListProgress(ctx context.Context, key resourcecore.WatchKey, emit func([]resourcecore.TopicObject) bool) (resourcecore.WatchSnapshot, error) {
 	items := []resourcecore.TopicObject{resourcecore.PodDTO{Namespace: key.Namespace, Name: "early", Status: "Running"}}
+	if port.itemsPerNamespace > 0 {
+		snapshot, err := port.List(ctx, key)
+		if err != nil {
+			return resourcecore.WatchSnapshot{}, err
+		}
+		items = snapshot.Items
+		for i, item := range items {
+			pod := item.(resourcecore.PodDTO)
+			pod.Name += strings.Repeat("y", 2000)
+			items[i] = pod
+		}
+	}
 	if !emit(items) {
 		return resourcecore.WatchSnapshot{}, context.Canceled
 	}
@@ -276,6 +289,24 @@ func TestResourceStreamPublishesOneTransactionalSnapshotPerTopic(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("stream did not stop after request cancellation")
 	}
+}
+
+func TestResourceStreamSplitsOversizedProgressByBytes(t *testing.T) {
+	port := &progressiveHandlerWatchPort{newHandlerWatchPort(), make(chan struct{})}
+	port.itemsPerNamespace = 32
+	manager := resourcecore.NewWatchManager(port)
+	defer manager.Close()
+	handler, _, origin, csrf := streamHandlerFixture(t, &liveResourceStreamService{manager: manager}, []string{"alpha"})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	recorder := newLiveResponseRecorder()
+	go handler.Resources(recorder, newAuthorizedStreamRequest(ctx, origin, csrf, ""))
+	body := recorder.waitContains(t, "pod-alpha-31-")
+	if strings.Count(body, "event: progress") < 2 || strings.Count(body, "pod-alpha-") != 32 {
+		t.Fatal("large preview was not split into bounded events")
+	}
+	close(port.release)
+	recorder.waitContains(t, `"final":true`)
 }
 
 func TestResourceStreamPublishesListPageBeforeTransactionalSnapshot(t *testing.T) {
@@ -674,6 +705,10 @@ func TestResourceStreamPacesSnapshotForSlowConsumerWithoutReset(t *testing.T) {
 // A consumer that never reads still reaches a terminal state in bounded time
 // instead of an unbounded intermediate phase (PH2-LIVE-RESET face two).
 func TestResourceStreamStalledConsumerReachesTerminalStateInBoundedTime(t *testing.T) {
+	synctest.Test(t, checkStalledConsumer)
+}
+
+func checkStalledConsumer(t *testing.T) {
 	port := newHandlerWatchPort()
 	port.itemsPerNamespace = 60
 	scopeNamespaces := make([]string, 0, 12)
@@ -700,7 +735,9 @@ func TestResourceStreamStalledConsumerReachesTerminalStateInBoundedTime(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer session.stop()
 	session.start()
+	synctest.Wait()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -708,7 +745,8 @@ func TestResourceStreamStalledConsumerReachesTerminalStateInBoundedTime(t *testi
 	// paced publisher walks its budget. After the stall window the very next
 	// delivery must be the documented terminal instead of an unbounded
 	// intermediate phase (PH2-LIVE-RESET face two).
-	time.Sleep(2 * time.Second)
+	time.Sleep(2 * time.Second) // Synthetic time; setup CPU cost does not consume the stall budget.
+	synctest.Wait()
 	delivery, nextErr := client.next(ctx)
 	if nextErr != nil {
 		t.Fatalf("stalled consumer stopped unexpectedly: %v", nextErr)

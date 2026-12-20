@@ -4,6 +4,7 @@ import (
 	"context"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"k8s.io/client-go/util/flowcontrol"
@@ -77,15 +78,10 @@ func waitForEntered(t *testing.T, limiter *recordingLimiter, want string) {
 
 func assertNotEntered(t *testing.T, limiter *recordingLimiter, absent string) {
 	t.Helper()
-	deadline := time.After(50 * time.Millisecond)
-	for {
-		select {
-		case id := <-limiter.entered:
-			if id == absent {
-				t.Fatalf("caller %s entered before every earlier interactive waiter", absent)
-			}
-		case <-deadline:
-			return
+	synctest.Wait()
+	for _, id := range limiter.enteredCalls() {
+		if id == absent {
+			t.Fatalf("caller %s entered before every earlier interactive waiter", absent)
 		}
 	}
 }
@@ -95,6 +91,10 @@ func assertNotEntered(t *testing.T, limiter *recordingLimiter, absent string) {
 // background waits, otherwise the first-page commit queues behind the whole
 // snapshot (incident PH3-1500).
 func TestGateServesInteractiveBeforeQueuedBackground(t *testing.T) {
+	synctest.Test(t, checkPriority)
+}
+
+func checkPriority(t *testing.T) {
 	limiter := newRecordingLimiter()
 	gate := NewGate(limiter)
 	background := func(id string) context.Context {
@@ -109,14 +109,12 @@ func TestGateServesInteractiveBeforeQueuedBackground(t *testing.T) {
 	waitForEntered(t, limiter, "bg-1")
 
 	go func() { backgroundErrors <- gate.Wait(background("bg-2")) }()
-	time.Sleep(20 * time.Millisecond)
+	synctest.Wait()
 	interactiveErrors := make(chan error, 1)
 	go func() { interactiveErrors <- gate.Wait(interactive("in-1")) }()
-	time.Sleep(20 * time.Millisecond)
 
 	// bg-1 holds admission; bg-2 and in-1 are queued. The gate must not let
 	// the background waiter that arrived earlier jump the interactive one.
-	time.Sleep(30 * time.Millisecond)
 	assertNotEntered(t, limiter, "bg-2")
 	assertNotEntered(t, limiter, "in-1")
 
@@ -131,14 +129,20 @@ func TestGateServesInteractiveBeforeQueuedBackground(t *testing.T) {
 	if err := <-interactiveErrors; err != nil {
 		t.Fatalf("interactive wait failed: %v", err)
 	}
-	if err := <-backgroundErrors; err != nil {
-		t.Fatalf("background waits failed: %v", err)
+	for range 2 {
+		if err := <-backgroundErrors; err != nil {
+			t.Fatalf("background waits failed: %v", err)
+		}
 	}
 }
 
 // Unmarked requests keep the interactive class: only explicitly background
 // work yields to later interactive arrivals.
 func TestGateDefaultsToInteractive(t *testing.T) {
+	synctest.Test(t, checkDefaultClass)
+}
+
+func checkDefaultClass(t *testing.T) {
 	limiter := newRecordingLimiter()
 	gate := NewGate(limiter)
 	unmarked := func(id string) context.Context { return withFakeCaller(context.Background(), id) }
@@ -149,10 +153,10 @@ func TestGateDefaultsToInteractive(t *testing.T) {
 
 	backgroundErrors := make(chan error, 1)
 	go func() { backgroundErrors <- gate.Wait(WithThrottleClass(unmarked("bg"), Background)) }()
-	time.Sleep(20 * time.Millisecond)
+	synctest.Wait()
 	markedErrors := make(chan error, 1)
 	go func() { markedErrors <- gate.Wait(WithThrottleClass(unmarked("marked"), Interactive)) }()
-	time.Sleep(20 * time.Millisecond)
+	synctest.Wait()
 
 	limiter.release("first")
 	waitForEntered(t, limiter, "marked")
@@ -161,6 +165,9 @@ func TestGateDefaultsToInteractive(t *testing.T) {
 	waitForEntered(t, limiter, "bg")
 	limiter.release("bg")
 
+	if err := <-firstErrors; err != nil {
+		t.Fatal(err)
+	}
 	if err := <-markedErrors; err != nil {
 		t.Fatalf("marked interactive wait failed: %v", err)
 	}
@@ -171,6 +178,10 @@ func TestGateDefaultsToInteractive(t *testing.T) {
 
 // A cancelled waiter leaves its queue without wedging admission.
 func TestGateCancelledWaiterDoesNotWedgeQueue(t *testing.T) {
+	synctest.Test(t, checkCancelledWaiter)
+}
+
+func checkCancelledWaiter(t *testing.T) {
 	limiter := newRecordingLimiter()
 	gate := NewGate(limiter)
 
@@ -181,15 +192,16 @@ func TestGateCancelledWaiterDoesNotWedgeQueue(t *testing.T) {
 	waitForEntered(t, limiter, "holder")
 
 	cancelledCtx, cancelWaiter := context.WithCancel(WithThrottleClass(withFakeCaller(context.Background(), "cancelled"), Interactive))
-	cancelWaiter()
 	waiterErrors := make(chan error, 1)
 	go func() { waiterErrors <- gate.Wait(cancelledCtx) }()
+	synctest.Wait()
+	cancelWaiter()
 	backgroundErrors := make(chan error, 1)
 	go func() {
 		backgroundErrors <- gate.Wait(WithThrottleClass(withFakeCaller(context.Background(), "bg"), Background))
 	}()
 
-	time.Sleep(30 * time.Millisecond)
+	synctest.Wait()
 	limiter.release("holder")
 	waitForEntered(t, limiter, "bg")
 	limiter.release("bg")
@@ -207,6 +219,17 @@ func TestGateCancelledWaiterDoesNotWedgeQueue(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("cancelled waiter never returned")
+	}
+}
+
+func TestGateRejectsCancelledContextBeforeAdmission(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	gate := NewGate(flowcontrol.NewFakeAlwaysRateLimiter())
+	for range 64 {
+		if err := gate.Wait(ctx); err != context.Canceled {
+			t.Fatalf("cancelled request reached limiter: %v", err)
+		}
 	}
 }
 

@@ -60,6 +60,9 @@ func NewGate(inner flowcontrol.RateLimiter) *Gate {
 }
 
 func (gate *Gate) Wait(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	slot := make(chan struct{})
 	gate.mu.Lock()
 	if !gate.admitted && len(gate.interactive) == 0 && len(gate.background) == 0 {
@@ -78,6 +81,9 @@ func (gate *Gate) Wait(ctx context.Context) error {
 		return ctx.Err()
 	}
 	defer gate.release()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	return gate.inner.Wait(ctx)
 }
 
@@ -121,10 +127,11 @@ func (gate *Gate) release() {
 	} else {
 		gate.admitted = false
 	}
-	gate.mu.Unlock()
 	if next != nil {
+		// Publish admission before abandon can observe a dequeued slot.
 		close(next)
 	}
+	gate.mu.Unlock()
 }
 
 func (gate *Gate) TryAccept() bool { return gate.inner.TryAccept() }

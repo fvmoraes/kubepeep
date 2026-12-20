@@ -35,9 +35,9 @@ func (ctx *dashboardWaiterContext) Done() <-chan struct{} {
 
 func TestDashboardBlocksShareReadsWithoutSharingCancellationOrMutableData(t *testing.T) {
 	t.Parallel()
+	client := kubefake.NewClientset()
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
-	client := kubefake.NewClientset()
 	var calls atomic.Int32
 	release := make(chan struct{})
 	var releaseOnce sync.Once

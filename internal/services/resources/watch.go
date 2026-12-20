@@ -822,14 +822,29 @@ func (worker *watchWorker) relist() (string, error) {
 				items = items[:remaining]
 			}
 			previewed += len(items)
-			if len(items) == 0 {
-				return true
-			}
-			for start := 0; start < len(items); start += maximumPreviewItemsPerEvent {
-				end := min(start+maximumPreviewItemsPerEvent, len(items))
-				if !worker.broadcast(StreamEvent{Event: "progress", Topic: worker.key.Topic, Generation: worker.key.Generation, Items: append([]TopicObject(nil), items[start:end]...)}) {
+			for len(items) > 0 {
+				event := StreamEvent{Event: "progress", Topic: worker.key.Topic, Generation: worker.key.Generation}
+				count := min(maximumPreviewItemsPerEvent, len(items))
+				// Leave room for the session's snapshot ID and namespace counters.
+				// An oversized preview is optional; the authoritative snapshot
+				// still enforces the per-object limit.
+				for count > 0 {
+					event.Items = items[:count]
+					encoded, err := json.Marshal(event)
+					if err == nil && len(encoded) <= MaximumStreamEventBytes-512 {
+						break
+					}
+					count /= 2
+				}
+				if count == 0 {
+					items = items[1:]
+					continue
+				}
+				event.Items = append([]TopicObject(nil), event.Items...)
+				if !worker.broadcast(event) {
 					return false
 				}
+				items = items[count:]
 			}
 			return true
 		})
