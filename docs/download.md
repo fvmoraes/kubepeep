@@ -100,6 +100,42 @@ such as `kubepeep-0.2.2-linux-amd64.deb`. Their download paths are
 `/releases/download/<version>/<asset>`; `/releases/latest/download/<asset>`
 is a moving link and is not a version pin.
 
+### Verifying a test CLI archive
+
+The manual **CLI provenance pilot** runs on the default branch of
+`fvmoraes/kubepeep`. It cross-compiles amd64 test archives for Linux, Windows
+and macOS. Running it records attestations on GitHub and stores temporary
+Actions artifacts for seven days. It creates no release or tag. These archives
+are for verification only. Desktop signatures and notarization are separate.
+
+Use a recent GitHub CLI with `gh attestation verify` and `trusted-root`.
+On a trusted connected machine, review the workflow and obtain its full
+40-character commit from the reviewed source history independently of the
+download. Download `pilot-<os>` and `bundle-<os>` from the same successful
+run and extract both into an empty directory. Prepare the trust roots separately:
+
+```sh
+gh attestation trusted-root > root.jsonl
+```
+
+For offline use, transfer the reviewed verification script, CLI and trusted
+roots through a trusted channel. Refresh roots before disconnecting. In the
+extracted directory, set `EXPECTED_COMMIT` to the reviewed commit and run:
+
+```sh
+sha256sum -c checksums.txt
+sh /trusted/scripts/release/verify-pilot.sh pilot-linux-amd64.tar.gz \
+  bundle.json "$EXPECTED_COMMIT" root.jsonl
+```
+
+Use `pilot-windows-amd64.zip` or `pilot-darwin-amd64.tar.gz` for the other
+targets. Require both checks to pass. The verifier requires GitHub-hosted
+runners, the exact repository, `.github/workflows/provenance-pilot.yml` and
+the expected source digest. The attestation covers the archive; the SPDX
+inventory is supplemental. If verification fails, discard the test files and
+keep the previously verified installation. To roll back the pilot, disable
+the manual workflow. Existing releases, startup and the updater are unchanged.
+
 ## Update and removal
 
 For scripted CLI installations, stop the web service and choose the target:
