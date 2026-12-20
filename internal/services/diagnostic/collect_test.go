@@ -309,3 +309,20 @@ func TestAsyncCollectionMergesCollectedHPAsIntoScaling(t *testing.T) {
 		t.Fatalf("collected inactive HPA must produce a W5 Potential finding: %#v", done.Findings)
 	}
 }
+
+func TestAsyncCollectionMergesCollectedGatewaysIntoConditions(t *testing.T) {
+	collector := &fakeCollector{result: CollectResult{
+		Operations: 1,
+		Gateways:   []resources.GatewayDTO{{Namespace: "portal", Name: "gw", Kind: "Gateway", APIVersion: "gateway.networking.k8s.io/v1", Conditions: []resources.ConditionDTO{{Type: "Accepted", Status: "False"}}}},
+	}}
+	c := NewCoordinator("gen", time.Now, nil)
+	run, err := c.StartEnvironmentAsync(context.Background(), "dev", 1, resources.LocalIndexSnapshot{Generation: "gen"}, collector, Budget{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := waitForDone(t, c, run.ID)
+	finding := find(done.Findings, "N3", "gw")
+	if finding == nil || finding.Certainty != Potential || finding.Domain != DomainNetwork {
+		t.Fatalf("collected not-accepted Gateway must produce an N3 Potential finding: %#v", done.Findings)
+	}
+}

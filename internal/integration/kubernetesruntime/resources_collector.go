@@ -32,6 +32,8 @@ type environmentCollector struct {
 	listPDBs func(ctx context.Context) (resources.ListResult[resources.PodDisruptionBudgetDTO], error)
 	// listHPAs performs the authorized bounded HPA list for W5. Injectable for tests.
 	listHPAs func(ctx context.Context) (resources.ListResult[resources.HorizontalPodAutoscalerDTO], error)
+	// listGateways performs the authorized bounded Gateway list for N3. Injectable for tests.
+	listGateways func(ctx context.Context) (resources.ListResult[resources.GatewayDTO], error)
 }
 
 // EnvironmentCollector returns the async Environment collector bound to a fixed
@@ -49,6 +51,9 @@ func (backend *ResourceBackend) EnvironmentCollector(binding namespaces.Selectio
 	}
 	collector.listHPAs = func(ctx context.Context) (resources.ListResult[resources.HorizontalPodAutoscalerDTO], error) {
 		return backend.ListHPAs(ctx, binding, resolution, resources.ListOptions{Limit: 100}, nil)
+	}
+	collector.listGateways = func(ctx context.Context) (resources.ListResult[resources.GatewayDTO], error) {
+		return backend.ListGatewayResources(ctx, binding, resolution, "gateways", resources.ListOptions{Limit: 100}, nil)
 	}
 	return collector
 }
@@ -162,6 +167,26 @@ func (c *environmentCollector) Collect(ctx context.Context, request diagnostic.C
 			Operations: result.Operations, Domain: diagnostic.DomainWorkload,
 		})
 	}
+	if request.CollectGateways && result.Operations < request.MaxOperations && ctx.Err() == nil {
+		if err := c.limiter.Wait(ctx); err != nil {
+			return result, err
+		}
+		result.Operations++
+		callCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		gateways, stop, err := c.collectGateways(callCtx)
+		cancel()
+		if err != nil {
+			return result, err
+		}
+		if stop {
+			result.Partial = true
+		}
+		result.Gateways = append(result.Gateways, gateways...)
+		progress(diagnostic.CollectProgress{
+			Collected: total, Pending: 0, Denied: denied,
+			Operations: result.Operations, Domain: diagnostic.DomainNetwork,
+		})
+	}
 	return result, nil
 }
 
@@ -220,6 +245,29 @@ func (c *environmentCollector) collectHPAs(ctx context.Context) ([]resources.Hor
 		case resources.CodeRateLimited:
 			return nil, true, nil
 		case resources.CodeForbidden:
+			return nil, false, nil
+		default:
+			return nil, true, nil
+		}
+	}
+	return result.Items, !result.Page.Complete || result.Page.Truncated, nil
+}
+
+// collectGateways lists Gateway API resources through the authorized collection
+// path within a bounded page. Same error contract as the other supplemental
+// collections: 401 aborts, 429 or a truncated page stops (partial), 403 leaves
+// Gateways uncollected so N3 stays silent rather than inferring absence. An
+// unserved Gateway API CRD (feature unavailable) is treated as uncollected, not
+// an error.
+func (c *environmentCollector) collectGateways(ctx context.Context) ([]resources.GatewayDTO, bool, error) {
+	result, err := c.listGateways(ctx)
+	if err != nil {
+		switch resources.ErrorCodeOf(err) {
+		case resources.CodeAuthenticationUnavailable:
+			return nil, false, err
+		case resources.CodeRateLimited:
+			return nil, true, nil
+		case resources.CodeForbidden, resources.CodeFeatureUnavailable:
 			return nil, false, nil
 		default:
 			return nil, true, nil

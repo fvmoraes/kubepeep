@@ -57,6 +57,9 @@ type LocalIndexSnapshot struct {
 	HPAs []HorizontalPodAutoscalerDTO `json:"-"`
 	// Ingresses retains cached Ingresses for the N3 backend-resolution rule.
 	Ingresses []IngressDTO `json:"-"`
+	// Gateways holds supplemental Gateway API resources collected for N3. Empty
+	// for synchronous local runs.
+	Gateways []GatewayDTO `json:"-"`
 }
 
 type Investigation struct {

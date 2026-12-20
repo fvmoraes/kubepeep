@@ -431,3 +431,65 @@ func TestCollectorHPASkippedWhenBudgetExhausted(t *testing.T) {
 		t.Fatalf("HPA collection must be skipped at the ceiling: calls=%d %#v err=%v", calls, result, err)
 	}
 }
+
+func gatewayCollector(listGateways func(context.Context) (resources.ListResult[resources.GatewayDTO], error)) *environmentCollector {
+	c := fastCollector(func(context.Context, diagnostic.PendingRef) error { return nil })
+	c.listGateways = listGateways
+	return c
+}
+
+func TestCollectorCollectsGatewaysWithinBudget(t *testing.T) {
+	t.Parallel()
+	c := gatewayCollector(func(context.Context) (resources.ListResult[resources.GatewayDTO], error) {
+		return resources.ListResult[resources.GatewayDTO]{Items: []resources.GatewayDTO{{Namespace: "portal", Name: "gw", Kind: "Gateway"}}, Page: resources.PageDTO{Complete: true}}, nil
+	})
+	result, err := c.Collect(context.Background(), diagnostic.CollectRequest{MaxOperations: 120, CollectGateways: true}, func(diagnostic.CollectProgress) {})
+	if err != nil || len(result.Gateways) != 1 || result.Operations != 1 || result.Partial {
+		t.Fatalf("Gateway collection wrong: %#v err=%v", result, err)
+	}
+}
+
+func TestCollectorGatewayUnauthorizedAborts(t *testing.T) {
+	t.Parallel()
+	c := gatewayCollector(func(context.Context) (resources.ListResult[resources.GatewayDTO], error) {
+		return resources.ListResult[resources.GatewayDTO]{}, unauthorizedErr()
+	})
+	if _, err := c.Collect(context.Background(), diagnostic.CollectRequest{MaxOperations: 120, CollectGateways: true}, func(diagnostic.CollectProgress) {}); err == nil {
+		t.Fatal("401 on Gateway collection must abort")
+	}
+}
+
+func TestCollectorGatewayRateLimitStopsPartial(t *testing.T) {
+	t.Parallel()
+	c := gatewayCollector(func(context.Context) (resources.ListResult[resources.GatewayDTO], error) {
+		return resources.ListResult[resources.GatewayDTO]{}, resources.NewRateLimitedError(5*time.Second, nil)
+	})
+	result, err := c.Collect(context.Background(), diagnostic.CollectRequest{MaxOperations: 120, CollectGateways: true}, func(diagnostic.CollectProgress) {})
+	if err != nil || !result.Partial || len(result.Gateways) != 0 {
+		t.Fatalf("429 must stop partial: %#v err=%v", result, err)
+	}
+}
+
+func TestCollectorGatewayUnservedCRDLeavesUncollected(t *testing.T) {
+	t.Parallel()
+	c := gatewayCollector(func(context.Context) (resources.ListResult[resources.GatewayDTO], error) {
+		return resources.ListResult[resources.GatewayDTO]{}, resourceDomain(resources.CodeFeatureUnavailable, "Gateway API not served", nil)
+	})
+	result, err := c.Collect(context.Background(), diagnostic.CollectRequest{MaxOperations: 120, CollectGateways: true}, func(diagnostic.CollectProgress) {})
+	if err != nil || len(result.Gateways) != 0 || result.Partial {
+		t.Fatalf("unserved Gateway CRD must leave uncollected without error: %#v err=%v", result, err)
+	}
+}
+
+func TestCollectorGatewaySkippedWhenBudgetExhausted(t *testing.T) {
+	t.Parallel()
+	calls := 0
+	c := gatewayCollector(func(context.Context) (resources.ListResult[resources.GatewayDTO], error) {
+		calls++
+		return resources.ListResult[resources.GatewayDTO]{}, nil
+	})
+	result, err := c.Collect(context.Background(), diagnostic.CollectRequest{MaxOperations: 1, CollectGateways: true, PendingRefs: []diagnostic.PendingRef{ref("ConfigMap", "a")}}, func(diagnostic.CollectProgress) {})
+	if err != nil || calls != 0 || len(result.Gateways) != 0 {
+		t.Fatalf("Gateway collection must be skipped at the ceiling: calls=%d %#v err=%v", calls, result, err)
+	}
+}

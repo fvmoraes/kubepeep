@@ -996,3 +996,27 @@ func TestReplicaConcentrationIsPotentialNeverConfirmed(t *testing.T) {
 		t.Fatal("a single replica must not be flagged")
 	}
 }
+
+func TestGatewayConditionsArePotentialNeverConfirmed(t *testing.T) {
+	t.Parallel()
+	index := resources.LocalIndexSnapshot{
+		Generation: "gen",
+		Gateways: []resources.GatewayDTO{
+			{Namespace: "portal", Name: "gw", Kind: "Gateway", APIVersion: "gateway.networking.k8s.io/v1", UID: "gw-uid", Conditions: []resources.ConditionDTO{{Type: "Accepted", Status: "False"}}},
+			{Namespace: "portal", Name: "route", Kind: "HTTPRoute", APIVersion: "gateway.networking.k8s.io/v1", Conditions: []resources.ConditionDTO{{Type: "ResolvedRefs", Status: "False"}}},
+			{Namespace: "portal", Name: "ok", Kind: "Gateway", APIVersion: "gateway.networking.k8s.io/v1", Conditions: []resources.ConditionDTO{{Type: "Accepted", Status: "True"}}},
+		},
+	}
+	got := Evaluate(Input{Index: index})
+	gw := find(got, "N3", "gw")
+	if gw == nil || gw.Certainty != Potential || gw.Impact != Warning || gw.Code != "GatewayNotAccepted" || gw.Domain != DomainNetwork || gw.Subject.APIGroup != "gateway.networking.k8s.io" {
+		t.Fatalf("Accepted=False must be Potential/Warning/Network (controller may reconcile, never Confirmed): %#v", gw)
+	}
+	route := find(got, "N3", "route")
+	if route == nil || route.Certainty != Potential || route.Code != "RefsNotResolved" {
+		t.Fatalf("ResolvedRefs=False must be Potential RefsNotResolved: %#v", route)
+	}
+	if find(got, "N3", "ok") != nil {
+		t.Fatal("accepted Gateway must not produce a finding")
+	}
+}

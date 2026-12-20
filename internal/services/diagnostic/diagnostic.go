@@ -167,6 +167,7 @@ func Evaluate(input Input) []Finding {
 	findings = append(findings, engine.podResources()...)
 	findings = append(findings, engine.ingressBackends()...)
 	findings = append(findings, engine.replicaDistribution()...)
+	findings = append(findings, engine.gatewayConditions()...)
 	for i := range findings {
 		findings[i].Domain = ruleDomain(findings[i].Rule)
 	}
@@ -970,6 +971,40 @@ func (e engine) replicaDistribution() []Finding {
 		entry := groups[key]
 		if entry.count >= 2 && len(entry.nodes) == 1 {
 			findings = append(findings, Finding{Rule: "E2", Subject: entry.subject, Code: "ReplicaConcentration", Certainty: Potential, Impact: Info, Evidence: []string{"SingleNode"}, NextCheck: "ListPods"})
+		}
+	}
+	return findings
+}
+
+// gatewayConditions projects N3 from supplemental Gateway API collection. An
+// Accepted=False condition means the controller has not accepted the Gateway/
+// route, and ResolvedRefs=False means backend references are unresolved (possibly
+// a missing ReferenceGrant). Both are Potential: the controller may still be
+// reconciling (observedGeneration lag) and static objects never prove
+// connectivity, so neither is ever Confirmed. At most one finding per object
+// (not-accepted takes priority); without collected Gateways nothing is inferred.
+func (e engine) gatewayConditions() []Finding {
+	var findings []Finding
+	for _, gateway := range e.input.Index.Gateways {
+		notAccepted, refsUnresolved := false, false
+		for _, condition := range gateway.Conditions {
+			if condition.Type == "Accepted" && condition.Status == "False" {
+				notAccepted = true
+			}
+			if condition.Type == "ResolvedRefs" && condition.Status == "False" {
+				refsUnresolved = true
+			}
+		}
+		apiGroup := gateway.APIVersion
+		if slash := strings.Index(apiGroup, "/"); slash >= 0 {
+			apiGroup = apiGroup[:slash]
+		}
+		subject := Subject{APIGroup: apiGroup, Kind: gateway.Kind, Namespace: gateway.Namespace, Name: gateway.Name, UID: gateway.UID}
+		switch {
+		case notAccepted:
+			findings = append(findings, Finding{Rule: "N3", Subject: subject, Code: "GatewayNotAccepted", Certainty: Potential, Impact: Warning, Evidence: []string{"AcceptedFalse"}, Gaps: []string{"ControllerReconcileUnverified"}, NextCheck: "GetGatewayResource"})
+		case refsUnresolved:
+			findings = append(findings, Finding{Rule: "N3", Subject: subject, Code: "RefsNotResolved", Certainty: Potential, Impact: Warning, Evidence: []string{"ResolvedRefsFalse"}, Gaps: []string{"ReferenceGrantUnverified"}, NextCheck: "GetGatewayResource"})
 		}
 	}
 	return findings
