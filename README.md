@@ -10,7 +10,8 @@ interface. It uses your existing kubeconfig and Kubernetes RBAC identity.
 Inspect workloads, Pods, Events, networking, storage, configuration, access
 control, Helm releases and Gateway API resources. Pin native resources or CRDs
 as custom views for each context. Lists use compact initial columns, saved
-column preferences and automatic refresh every 10 seconds; details open in a
+column preferences and automatic inventory refresh every 5 seconds (metric
+rows every 15 seconds); details open in a
 fixed bottom overlay occupying 70% of the window height.
 
 Read bounded logs and use restart, scale, Pod deletion, port-forward, exec and
