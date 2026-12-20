@@ -309,24 +309,21 @@ func (manager *WatchManager) Subscribe(ctx context.Context, key WatchKey) (*Subs
 		worker.initial = events
 	}
 	worker.subscribers[subscription] = struct{}{}
-	initial := append([]StreamEvent(nil), worker.initial...)
 	subscription.closeFn = func() { worker.remove(subscription) }
-	for _, event := range initial {
-		if !subscription.push(event) {
-			subscription.forceTerminal(StreamEvent{Event: "reset", Topic: key.Topic, Generation: key.Generation, Reason: "slow_consumer", RefetchRequired: true})
-			if created {
+	// A returning reader can traverse the live worker's immutable, already
+	// budgeted snapshot. A new worker must still pass cached replay admission.
+	if !created {
+		subscription.replay = worker.initial
+	} else {
+		for _, event := range worker.initial {
+			if !subscription.push(event) {
+				subscription.forceTerminal(StreamEvent{Event: "reset", Topic: key.Topic, Generation: key.Generation, Reason: "slow_consumer", RefetchRequired: true})
 				delete(manager.workers, identity)
 				worker.stopping = true
-			}
-			manager.mu.Unlock()
-			if created {
-				// run has not started, so its deferred cleanup cannot release
-				// the cache subscription or stop this rejected worker.
+				manager.mu.Unlock()
 				worker.finish()
-			} else {
-				worker.remove(subscription)
+				return subscription, nil
 			}
-			return subscription, nil
 		}
 	}
 	manager.mu.Unlock()
@@ -759,19 +756,8 @@ func (worker *watchWorker) tryInitialWatch() (WatchStream, string) {
 						worker.cacheSubscription.AbortRefresh(token)
 					}
 				}
-				worker.manager.mu.Lock()
-				installErr := worker.installSnapshotLocked(snapshot, events)
-				worker.manager.mu.Unlock()
-				if installErr != nil {
+				if err := worker.publishSnapshot(snapshot, events); err != nil {
 					return nil, ""
-				}
-				if worker.manager.onChange != nil {
-					worker.manager.onChange(worker.key)
-				}
-				for _, event := range events {
-					if !worker.broadcast(event) {
-						return nil, ""
-					}
 				}
 				ready = true
 				return stream, snapshot.ResourceVersion
@@ -876,21 +862,32 @@ func (worker *watchWorker) relist() (string, error) {
 			return "", errors.Join(cacheErr, invalidateErr)
 		}
 	}
-	worker.manager.mu.Lock()
-	installErr := worker.installSnapshotLocked(snapshot, events)
-	worker.manager.mu.Unlock()
-	if installErr != nil {
-		return "", installErr
+	if err := worker.publishSnapshot(snapshot, events); err != nil {
+		return "", err
 	}
+	return snapshot.ResourceVersion, nil
+}
+
+// Capture recipients in the same critical section as installation. Later
+// subscribers already have this snapshot through their replay cursor.
+func (worker *watchWorker) publishSnapshot(snapshot WatchSnapshot, events []StreamEvent) error {
+	worker.manager.mu.Lock()
+	if err := worker.installSnapshotLocked(snapshot, events); err != nil {
+		worker.manager.mu.Unlock()
+		return err
+	}
+	subscribers := worker.subscribersLocked()
+	worker.manager.mu.Unlock()
 	if worker.manager.onChange != nil {
 		worker.manager.onChange(worker.key)
 	}
 	for _, event := range events {
-		if !worker.broadcast(event) {
-			return "", context.Canceled
+		if err := worker.ctx.Err(); err != nil {
+			return err
 		}
+		worker.sendTo(subscribers, event)
 	}
-	return snapshot.ResourceVersion, nil
+	return nil
 }
 
 func (worker *watchWorker) updateSnapshot(event StreamEvent) bool {
@@ -1120,24 +1117,33 @@ func (worker *watchWorker) wait(duration time.Duration) bool {
 		return false
 	}
 }
-func (worker *watchWorker) broadcast(event StreamEvent) bool {
-	worker.manager.mu.Lock()
+func (worker *watchWorker) subscribersLocked() []*Subscription {
 	subscribers := make([]*Subscription, 0, len(worker.subscribers))
 	for subscription := range worker.subscribers {
 		subscribers = append(subscribers, subscription)
 	}
+	return subscribers
+}
+
+func (worker *watchWorker) broadcast(event StreamEvent) bool {
+	worker.manager.mu.Lock()
+	subscribers := worker.subscribersLocked()
 	stopping := worker.stopping
 	worker.manager.mu.Unlock()
 	if len(subscribers) == 0 {
 		return !stopping
 	}
+	worker.sendTo(subscribers, event)
+	return true
+}
+
+func (worker *watchWorker) sendTo(subscribers []*Subscription, event StreamEvent) {
 	for _, subscription := range subscribers {
 		if !subscription.push(event) {
 			subscription.forceTerminal(StreamEvent{Event: "reset", Topic: worker.key.Topic, Generation: worker.key.Generation, Reason: "slow_consumer", RefetchRequired: true})
 			worker.remove(subscription)
 		}
 	}
-	return true
 }
 func (worker *watchWorker) terminal(reason string) {
 	worker.broadcast(StreamEvent{Event: "reset", Topic: worker.key.Topic, Generation: worker.key.Generation, Reason: reason, RefetchRequired: true})
@@ -1254,6 +1260,7 @@ type Subscription struct {
 	ctx     context.Context
 	mu      sync.Mutex
 	signal  chan struct{}
+	replay  []StreamEvent
 	queue   []queuedEvent
 	bytes   int
 	closed  bool
@@ -1276,6 +1283,15 @@ func (subscription *Subscription) Next(ctx context.Context) (StreamEvent, error)
 	}
 	for {
 		subscription.mu.Lock()
+		if len(subscription.replay) > 0 {
+			event := subscription.replay[0]
+			subscription.replay = subscription.replay[1:]
+			if len(subscription.replay) == 0 {
+				subscription.replay = nil
+			}
+			subscription.mu.Unlock()
+			return event, nil
+		}
 		if len(subscription.queue) > 0 {
 			item := subscription.queue[0]
 			subscription.queue = subscription.queue[1:]
@@ -1363,6 +1379,7 @@ func (subscription *Subscription) forceTerminal(event StreamEvent) {
 		subscription.mu.Unlock()
 		return
 	}
+	subscription.replay = nil
 	subscription.queue = []queuedEvent{{event: event, bytes: wireBytes}}
 	subscription.bytes = wireBytes
 	subscription.closed = true
@@ -1379,6 +1396,7 @@ func (subscription *Subscription) Close() {
 		return
 	}
 	subscription.closed = true
+	subscription.replay = nil
 	closeFn := subscription.closeFn
 	subscription.closeFn = nil
 	select {
