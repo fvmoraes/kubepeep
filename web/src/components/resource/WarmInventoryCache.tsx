@@ -1,7 +1,8 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, type ReactNode } from 'react'
 import { useQueryClient, type QueryKey } from '@tanstack/react-query'
 import { useAutoRefresh } from './AutoRefreshProvider'
-import { autoRefreshInterval, resourceRefreshInterval } from './autoRefresh'
+import { autoRefreshInterval, resourceRefreshInterval, throttledWindow } from './autoRefresh'
+import { recordTraffic } from '../../observability/uxMetrics'
 
 const maximumWarmInventories = 5
 const WarmInventoryContext = createContext<((key: QueryKey) => void) | null>(null)
@@ -32,6 +33,19 @@ export function WarmInventoryCache({ children }: { children: ReactNode }) {
       if (busy || document.visibilityState === 'hidden') return
       busy = true
       try {
+        // Any throttled inventory suspends the whole background cycle: warm
+        // refreshes are the definition of inactive work and must never
+        // compete with the cluster's Retry-After window.
+        const pressured = recent.current.some((key) => {
+          const query = client.getQueryCache().find({ queryKey: key, exact: true })
+          if (!query) return false
+          const window = throttledWindow(query.state.error)
+          return window > 0 && Date.now() - (query.state.errorUpdatedAt ?? 0) < window
+        })
+        if (pressured) {
+          recordTraffic('throttled')
+          return
+        }
         // Sequential refresh prevents four background lists competing with
         // the foreground list. React Query deduplicates concurrent requests.
         for (const key of [...recent.current].reverse()) {
@@ -40,6 +54,7 @@ export function WarmInventoryCache({ children }: { children: ReactNode }) {
           if (!query || query.getObserversCount() > 0 || query.state.data === undefined || query.state.fetchStatus !== 'idle'
             || Date.now() - query.state.dataUpdatedAt < autoRefreshInterval || resourceRefreshInterval(query.state.error) === false) continue
           await client.refetchQueries({ queryKey: key, exact: true, type: 'inactive' }, { cancelRefetch: false })
+          recordTraffic('warm')
         }
       } finally { busy = false }
     }

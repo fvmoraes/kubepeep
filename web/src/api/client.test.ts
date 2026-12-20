@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { getContexts, getDashboardRestarts, getDashboardSummary, getPermissions, getPods, scanDashboardLogs, selectContext } from './client'
+import { APIError, getContexts, getDashboardRestarts, getDashboardSummary, getPermissions, getPods, getStatus, scanDashboardLogs, selectContext } from './client'
 
 function json(data: unknown): Response {
   return new Response(JSON.stringify({ data }), { status: 200, headers: { 'Content-Type': 'application/json; charset=utf-8' } })
@@ -138,4 +138,18 @@ describe('local API client security boundary', () => {
     }))
     expect(String(fetch.mock.calls[1][0])).not.toContain('scan-token')
   })
+})
+
+it('carries Retry-After from a 429 answer into the API error budget', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ code: 'RATE_LIMITED', message: 'The cluster is throttling requests.' }), { status: 429, headers: { 'Content-Type': 'application/json', 'Retry-After': '30' } })))
+  let thrown: unknown = null
+  try {
+    await getStatus()
+  } catch (error) {
+    thrown = error
+  }
+  expect(thrown).toBeInstanceOf(APIError)
+  expect((thrown as InstanceType<typeof APIError>).status).toBe(429)
+  expect((thrown as InstanceType<typeof APIError>).retryAfterMs).toBe(30_000)
+  vi.unstubAllGlobals()
 })

@@ -17,6 +17,8 @@ export interface UXMetricSample {
 
 export interface UXMetricsInspector {
   snapshot: () => UXMetricSample[]
+  /** Low-cardinality background-traffic counters (visible/warm/measurement/throttled). */
+  traffic: () => TrafficCounters
   reset: () => void
 }
 
@@ -219,6 +221,30 @@ export function snapshotUXMetrics(): UXMetricSample[] {
   return samples.map((sample) => ({ ...sample }))
 }
 
+export type TrafficClass = 'visible' | 'warm' | 'measurement' | 'throttled'
+
+export interface TrafficCounters {
+  /** List pages the operator can see (no prefetch or speculative work). */
+  visible: number
+  /** Visited-inventory warm refreshes issued by the background cycle. */
+  warm: number
+  /** Active metrics/diagnostic collections for loaded rows. */
+  measurement: number
+  /** Cycles skipped because a throttled query is inside its Retry-After window. */
+  throttled: number
+}
+
+const traffic: TrafficCounters = { visible: 0, warm: 0, measurement: 0, throttled: 0 }
+
+/** Low-cardinality background-traffic counters for the local report. */
+export function recordTraffic(kind: TrafficClass): void {
+  traffic[kind] += 1
+}
+
+export function trafficCounters(): TrafficCounters {
+  return { ...traffic }
+}
+
 export function resetUXMetrics(): void {
   samples.length = 0
   requestTimings.clear()
@@ -229,8 +255,12 @@ export function resetUXMetrics(): void {
   interactionSequence = 0
   shellReadyRecorded = false
   pendingNavigation = null
+  traffic.visible = 0
+  traffic.warm = 0
+  traffic.measurement = 0
+  traffic.throttled = 0
 }
 
 if (typeof window !== 'undefined') {
-  window.__KUBEPEEP_UX_METRICS__ = { snapshot: snapshotUXMetrics, reset: resetUXMetrics }
+  window.__KUBEPEEP_UX_METRICS__ = { snapshot: snapshotUXMetrics, reset: resetUXMetrics, traffic: trafficCounters }
 }

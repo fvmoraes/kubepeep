@@ -10,9 +10,28 @@ const inventories = new Set(['pods', 'workloads', 'events', 'nodes', 'services',
 /** A failed authorization review is retryable; only explicit denial or stale identity stops polling. */
 export function resourceRefreshInterval(error: unknown): number | false {
   if (error instanceof APIError && (error.status === 403 || error.code === 'GENERATION_CHANGED')) return false
+  // Under 429 pressure the next attempt waits out the Retry-After budget the
+  // server answered with (or a deterministic multiple of the calm cadence).
+  const throttled = throttledWindow(error)
+  if (throttled > 0) return throttled
   // AUTHORIZATION_UNAVAILABLE is an unknown decision, not a grant. The next
   // bounded read must pass backend authorization before rows can reappear.
   return autoRefreshInterval
+}
+
+/** Recovery cadence for a 429 without a Retry-After answer: three calm cycles. */
+export const throttledRetryInterval = 15_000
+
+/**
+ * Milliseconds a throttled query must stay suspended, or 0 when the failure
+ * is not 429-class. The window counts from the error's own timestamp, so
+ * background work can skip whole cycles while the cluster is under pressure.
+ */
+export function throttledWindow(error: unknown): number {
+  if (!(error instanceof APIError)) return 0
+  const throttled = error.status === 429 || error.code === 'RATE_LIMITED' || error.code === 'UPSTREAM_THROTTLED'
+  if (!throttled) return 0
+  return error.retryAfterMs ?? throttledRetryInterval
 }
 
 /** Refresh only bounded inventories. Detail, log and Secret data reads are explicit. */

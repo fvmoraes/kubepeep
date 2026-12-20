@@ -3,8 +3,8 @@ import { resourceRefreshInterval } from './autoRefresh'
 
 const AutoRefreshContext = createContext({ enabled: true, toggle: () => {} })
 
-export function AutoRefreshProvider({ children }: { children: ReactNode }) {
-  const [enabled, setEnabled] = useState(true)
+export function AutoRefreshProvider({ children, initialEnabled = true }: { children: ReactNode; initialEnabled?: boolean }) {
+  const [enabled, setEnabled] = useState(initialEnabled)
   const value = useMemo(() => ({ enabled, toggle: () => setEnabled((current) => !current) }), [enabled])
   return <AutoRefreshContext.Provider value={value}>{children}</AutoRefreshContext.Provider>
 }

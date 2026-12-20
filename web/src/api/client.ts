@@ -110,15 +110,26 @@ export class APIError extends Error {
   readonly code: string
   readonly requestId?: string
   readonly details?: unknown
+  /** Retry-After honored by the refresh budget; absent when the answer carried none. */
+  readonly retryAfterMs?: number
 
-  constructor(status: number, payload: APIErrorPayload, requestId?: string) {
+  constructor(status: number, payload: APIErrorPayload, requestId?: string, retryAfterMs?: number) {
     super(payload.message ?? 'The local API returned an unexpected response.')
     this.name = 'APIError'
     this.status = status
     this.code = payload.code ?? 'UNKNOWN'
     this.requestId = requestId ?? payload.requestId
     this.details = payload.details
+    this.retryAfterMs = retryAfterMs
   }
+}
+
+/** Retry-After is seconds per HTTP semantics; anything else is ignored. */
+function retryAfterMsFrom(response: ResponseLike): number | undefined {
+  const header = response.headers.get('Retry-After')
+  if (!header || !/^\d+$/.test(header.trim())) return undefined
+  const seconds = Number(header.trim())
+  return seconds > 0 ? seconds * 1_000 : undefined
 }
 
 // requestIdFrom extracts the backend correlation id (O-04) so support and
@@ -146,7 +157,7 @@ async function requestEnvelope<T>(path: string, init: RequestInit = {}): Promise
   }
   const body = (await decodeJSON(response)) as Envelope<T> & APIErrorPayload
   if (!response.ok) {
-    throw new APIError(response.status, body, requestIdFrom(response))
+    throw new APIError(response.status, body, requestIdFrom(response), retryAfterMsFrom(response))
   }
   if (body && typeof body === 'object' && 'data' in body) {
     return body
