@@ -171,6 +171,7 @@ func Evaluate(input Input) []Finding {
 	findings = append(findings, engine.gatewayConditions()...)
 	findings = append(findings, engine.quotaNearLimit()...)
 	findings = append(findings, engine.namedPorts()...)
+	findings = append(findings, engine.namespaceLifecycle()...)
 	for i := range findings {
 		findings[i].Domain = ruleDomain(findings[i].Rule)
 	}
@@ -1097,6 +1098,26 @@ func (e engine) namedPorts() []Finding {
 		if unresolved {
 			findings = append(findings, Finding{Rule: "W4", Subject: Subject{Kind: "Service", Namespace: service.Namespace, Name: service.Name, UID: service.UID}, Code: "NamedPortUnresolved", Certainty: Potential, Impact: Warning, Evidence: []string{"NamedTargetPortUnmatched"}, Gaps: []string{"PodPortCoveragePartial"}, NextCheck: "GetPod"})
 		}
+	}
+	return findings
+}
+
+// namespaceLifecycle projects E2 from supplemental namespace collection. A
+// namespace stuck in Terminating is a Potential lifecycle risk (deletion may be
+// blocked by finalizers); a prolonged termination adds evidence. It is never
+// Confirmed, and no finalizer removal is ever suggested. Without collected
+// namespaces nothing is inferred.
+func (e engine) namespaceLifecycle() []Finding {
+	var findings []Finding
+	for _, namespace := range e.input.Index.Namespaces {
+		if namespace.Phase != "Terminating" {
+			continue
+		}
+		evidence := []string{"PhaseTerminating"}
+		if namespace.AgeSeconds > 300 {
+			evidence = append(evidence, "ProlongedTermination")
+		}
+		findings = append(findings, Finding{Rule: "E2", Subject: Subject{Kind: "Namespace", Name: namespace.Name, UID: namespace.UID}, Code: "NamespaceTerminating", Certainty: Potential, Impact: Warning, Evidence: evidence, Gaps: []string{"FinalizerStateUnverified"}, NextCheck: "GetNamespace"})
 	}
 	return findings
 }

@@ -1078,3 +1078,30 @@ func TestNamedPortUnresolvedIsPotential(t *testing.T) {
 		t.Fatal("service without backing pods is N1 territory, not W4")
 	}
 }
+
+func TestNamespaceTerminatingIsPotentialNeverConfirmed(t *testing.T) {
+	t.Parallel()
+	index := resources.LocalIndexSnapshot{
+		Generation: "gen",
+		Namespaces: []resources.NamespaceDTO{
+			{Name: "stuck", UID: "u1", Phase: "Terminating", AgeSeconds: 600},
+			{Name: "fresh", UID: "u2", Phase: "Terminating", AgeSeconds: 10},
+			{Name: "active", UID: "u3", Phase: "Active", AgeSeconds: 1000},
+		},
+	}
+	got := Evaluate(Input{Index: index})
+	stuck := find(got, "E2", "stuck")
+	if stuck == nil || stuck.Certainty != Potential || stuck.Impact != Warning || stuck.Code != "NamespaceTerminating" || stuck.Domain != DomainWorkload {
+		t.Fatalf("terminating namespace must be Potential/Warning/Workload (never Confirmed, no finalizer removal): %#v", stuck)
+	}
+	if !reflect.DeepEqual(stuck.Evidence, []string{"PhaseTerminating", "ProlongedTermination"}) {
+		t.Fatalf("prolonged termination must add evidence: %#v", stuck.Evidence)
+	}
+	fresh := find(got, "E2", "fresh")
+	if fresh == nil || !reflect.DeepEqual(fresh.Evidence, []string{"PhaseTerminating"}) {
+		t.Fatalf("fresh termination must not be marked prolonged: %#v", fresh)
+	}
+	if find(got, "E2", "active") != nil {
+		t.Fatal("active namespace must not be flagged")
+	}
+}

@@ -36,6 +36,8 @@ type environmentCollector struct {
 	listGateways func(ctx context.Context) (resources.ListResult[resources.GatewayDTO], error)
 	// listResourceQuotas performs the authorized bounded ResourceQuota list for E2. Injectable for tests.
 	listResourceQuotas func(ctx context.Context) (resources.ListResult[resources.ResourceQuotaDTO], error)
+	// listNamespaces performs the authorized bounded namespace list for E2. Injectable for tests.
+	listNamespaces func(ctx context.Context) ([]resources.NamespaceDTO, bool, error)
 }
 
 // EnvironmentCollector returns the async Environment collector bound to a fixed
@@ -60,7 +62,29 @@ func (backend *ResourceBackend) EnvironmentCollector(binding namespaces.Selectio
 	collector.listResourceQuotas = func(ctx context.Context) (resources.ListResult[resources.ResourceQuotaDTO], error) {
 		return backend.ListResourceQuotas(ctx, binding, resolution, resources.ListOptions{Limit: 100}, nil)
 	}
+	collector.listNamespaces = collector.backendListNamespaces
 	return collector
+}
+
+// backendListNamespaces lists cluster-scoped namespaces through the authorized
+// unary client, projecting identity/phase/age only. The restricted identity's
+// token is the authorization boundary: a cluster without namespaces-list permission
+// returns Forbidden, which the caller treats as uncollected (never inferred).
+func (c *environmentCollector) backendListNamespaces(ctx context.Context) ([]resources.NamespaceDTO, bool, error) {
+	requestContext, cancel, clients, err := c.backend.unary(ctx, c.binding)
+	if err != nil {
+		return nil, false, err
+	}
+	defer cancel()
+	list, err := clients.kubernetes.CoreV1().Namespaces().List(requestContext, metav1.ListOptions{Limit: 100})
+	if err != nil {
+		return nil, false, mapResourceError(err)
+	}
+	items := make([]resources.NamespaceDTO, 0, len(list.Items))
+	for i := range list.Items {
+		items = append(items, resources.ConvertNamespace(&list.Items[i], c.backend.now()))
+	}
+	return items, list.Continue != "", nil
 }
 
 // backendGet dispatches to the metadata-only authorized readers. Secrets reuse
@@ -212,6 +236,26 @@ func (c *environmentCollector) Collect(ctx context.Context, request diagnostic.C
 			Operations: result.Operations, Domain: diagnostic.DomainWorkload,
 		})
 	}
+	if request.CollectNamespaces && result.Operations < request.MaxOperations && ctx.Err() == nil {
+		if err := c.limiter.Wait(ctx); err != nil {
+			return result, err
+		}
+		result.Operations++
+		callCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		ns, stop, err := c.collectNamespaces(callCtx)
+		cancel()
+		if err != nil {
+			return result, err
+		}
+		if stop {
+			result.Partial = true
+		}
+		result.Namespaces = append(result.Namespaces, ns...)
+		progress(diagnostic.CollectProgress{
+			Collected: total, Pending: 0, Denied: denied,
+			Operations: result.Operations, Domain: diagnostic.DomainWorkload,
+		})
+	}
 	return result, nil
 }
 
@@ -320,6 +364,27 @@ func (c *environmentCollector) collectResourceQuotas(ctx context.Context) ([]res
 		}
 	}
 	return result.Items, !result.Page.Complete || result.Page.Truncated, nil
+}
+
+// collectNamespaces lists namespaces through the authorized unary path within a
+// bounded page. Same error contract as the other supplemental collections: 401
+// aborts, 429 or a truncated page stops (partial), 403 leaves namespaces
+// uncollected so E2 stays silent rather than inferring absence.
+func (c *environmentCollector) collectNamespaces(ctx context.Context) ([]resources.NamespaceDTO, bool, error) {
+	items, truncated, err := c.listNamespaces(ctx)
+	if err != nil {
+		switch resources.ErrorCodeOf(err) {
+		case resources.CodeAuthenticationUnavailable:
+			return nil, false, err
+		case resources.CodeRateLimited:
+			return nil, true, nil
+		case resources.CodeForbidden:
+			return nil, false, nil
+		default:
+			return nil, true, nil
+		}
+	}
+	return items, truncated, nil
 }
 
 // verify performs one authorized metadata-only GET and maps the outcome. The

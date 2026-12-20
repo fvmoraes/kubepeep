@@ -343,3 +343,20 @@ func TestAsyncCollectionMergesCollectedQuotasIntoResilience(t *testing.T) {
 		t.Fatalf("collected near-limit quota must produce an E2 Potential finding: %#v", done.Findings)
 	}
 }
+
+func TestAsyncCollectionMergesCollectedNamespacesIntoLifecycle(t *testing.T) {
+	collector := &fakeCollector{result: CollectResult{
+		Operations: 1,
+		Namespaces: []resources.NamespaceDTO{{Name: "stuck", UID: "u1", Phase: "Terminating", AgeSeconds: 600}},
+	}}
+	c := NewCoordinator("gen", time.Now, nil)
+	run, err := c.StartEnvironmentAsync(context.Background(), "dev", 1, resources.LocalIndexSnapshot{Generation: "gen"}, collector, Budget{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := waitForDone(t, c, run.ID)
+	finding := find(done.Findings, "E2", "stuck")
+	if finding == nil || finding.Certainty != Potential || finding.Domain != DomainWorkload {
+		t.Fatalf("collected terminating namespace must produce an E2 Potential finding: %#v", done.Findings)
+	}
+}

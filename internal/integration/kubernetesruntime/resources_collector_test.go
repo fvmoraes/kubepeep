@@ -555,3 +555,76 @@ func TestCollectorQuotaSkippedWhenBudgetExhausted(t *testing.T) {
 		t.Fatalf("ResourceQuota collection must be skipped at the ceiling: calls=%d %#v err=%v", calls, result, err)
 	}
 }
+
+func namespaceCollector(listNamespaces func(context.Context) ([]resources.NamespaceDTO, bool, error)) *environmentCollector {
+	c := fastCollector(func(context.Context, diagnostic.PendingRef) error { return nil })
+	c.listNamespaces = listNamespaces
+	return c
+}
+
+func TestCollectorCollectsNamespacesWithinBudget(t *testing.T) {
+	t.Parallel()
+	c := namespaceCollector(func(context.Context) ([]resources.NamespaceDTO, bool, error) {
+		return []resources.NamespaceDTO{{Name: "stuck", Phase: "Terminating"}}, false, nil
+	})
+	result, err := c.Collect(context.Background(), diagnostic.CollectRequest{MaxOperations: 120, CollectNamespaces: true}, func(diagnostic.CollectProgress) {})
+	if err != nil || len(result.Namespaces) != 1 || result.Operations != 1 || result.Partial {
+		t.Fatalf("namespace collection wrong: %#v err=%v", result, err)
+	}
+}
+
+func TestCollectorNamespaceUnauthorizedAborts(t *testing.T) {
+	t.Parallel()
+	c := namespaceCollector(func(context.Context) ([]resources.NamespaceDTO, bool, error) {
+		return nil, false, unauthorizedErr()
+	})
+	if _, err := c.Collect(context.Background(), diagnostic.CollectRequest{MaxOperations: 120, CollectNamespaces: true}, func(diagnostic.CollectProgress) {}); err == nil {
+		t.Fatal("401 on namespace collection must abort")
+	}
+}
+
+func TestCollectorNamespaceRateLimitStopsPartial(t *testing.T) {
+	t.Parallel()
+	c := namespaceCollector(func(context.Context) ([]resources.NamespaceDTO, bool, error) {
+		return nil, false, resources.NewRateLimitedError(5*time.Second, nil)
+	})
+	result, err := c.Collect(context.Background(), diagnostic.CollectRequest{MaxOperations: 120, CollectNamespaces: true}, func(diagnostic.CollectProgress) {})
+	if err != nil || !result.Partial || len(result.Namespaces) != 0 {
+		t.Fatalf("429 must stop partial: %#v err=%v", result, err)
+	}
+}
+
+func TestCollectorNamespaceForbiddenLeavesUncollected(t *testing.T) {
+	t.Parallel()
+	c := namespaceCollector(func(context.Context) ([]resources.NamespaceDTO, bool, error) {
+		return nil, false, forbiddenErr()
+	})
+	result, err := c.Collect(context.Background(), diagnostic.CollectRequest{MaxOperations: 120, CollectNamespaces: true}, func(diagnostic.CollectProgress) {})
+	if err != nil || len(result.Namespaces) != 0 || result.Partial {
+		t.Fatalf("403 must leave namespaces uncollected: %#v err=%v", result, err)
+	}
+}
+
+func TestCollectorNamespaceTruncatedIsPartial(t *testing.T) {
+	t.Parallel()
+	c := namespaceCollector(func(context.Context) ([]resources.NamespaceDTO, bool, error) {
+		return []resources.NamespaceDTO{{Name: "stuck"}}, true, nil
+	})
+	result, err := c.Collect(context.Background(), diagnostic.CollectRequest{MaxOperations: 120, CollectNamespaces: true}, func(diagnostic.CollectProgress) {})
+	if err != nil || !result.Partial || len(result.Namespaces) != 1 {
+		t.Fatalf("truncated namespace page must be partial: %#v err=%v", result, err)
+	}
+}
+
+func TestCollectorNamespaceSkippedWhenBudgetExhausted(t *testing.T) {
+	t.Parallel()
+	calls := 0
+	c := namespaceCollector(func(context.Context) ([]resources.NamespaceDTO, bool, error) {
+		calls++
+		return nil, false, nil
+	})
+	result, err := c.Collect(context.Background(), diagnostic.CollectRequest{MaxOperations: 1, CollectNamespaces: true, PendingRefs: []diagnostic.PendingRef{ref("ConfigMap", "a")}}, func(diagnostic.CollectProgress) {})
+	if err != nil || calls != 0 || len(result.Namespaces) != 0 {
+		t.Fatalf("namespace collection must be skipped at the ceiling: calls=%d %#v err=%v", calls, result, err)
+	}
+}

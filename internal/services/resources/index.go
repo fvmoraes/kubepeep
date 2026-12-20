@@ -63,6 +63,9 @@ type LocalIndexSnapshot struct {
 	// ResourceQuotas holds supplemental ResourceQuotas collected for E2. Empty for
 	// synchronous local runs.
 	ResourceQuotas []ResourceQuotaDTO `json:"-"`
+	// Namespaces holds supplemental namespaces collected for E2. Empty for
+	// synchronous local runs.
+	Namespaces []NamespaceDTO `json:"-"`
 }
 
 type Investigation struct {
