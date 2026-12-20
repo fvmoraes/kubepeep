@@ -1,4 +1,5 @@
 import { useAutoRefreshQueryOptions } from './resource/AutoRefreshProvider'
+import { EnvironmentCollection } from './EnvironmentCollection'
 import { LoadingState } from './ui/LoadingState'
 import { useQuery } from '@tanstack/react-query'
 import {
@@ -770,6 +771,10 @@ function DashboardContent({ selection, cluster }: { selection: SelectionSummary;
             {(value) => <RestartsTable values={value} />}
           </ResultBody>
         </DashboardSection>
+      </div>
+
+      <div className="rounded-xl border border-kp-overlay-0 bg-kp-surface-0 p-4">
+        <EnvironmentCollection generation={selection.generation} csrfToken={session.data?.csrfToken ?? ''} />
       </div>
 
       <div className="grid items-start gap-4 lg:grid-cols-2">

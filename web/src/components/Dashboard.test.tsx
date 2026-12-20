@@ -120,6 +120,13 @@ describe('progressive dashboard', () => {
 		expect(screen.getByText('1 not Bound')).toBeInTheDocument()
 	})
 
+	it('embeds the Environment investigation with a start control in the overview', async () => {
+		vi.stubGlobal('fetch', vi.fn((input: string | URL | Request) => Promise.resolve(defaultResponse(String(input)))))
+		renderDashboard()
+		expect(await screen.findByRole('button', { name: 'Start investigation' })).toBeInTheDocument()
+		expect(screen.getByRole('region', { name: 'Environment investigation' })).toBeInTheDocument()
+	})
+
   it('keeps authorized PVCs visible when the Nodes read is denied', async () => {
     // Defect 01A at 0.14.0: the sequential infrastructure query stops at the
     // denied Nodes read, so PersistentVolumeClaims the identity may read
