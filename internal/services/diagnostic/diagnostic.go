@@ -74,6 +74,8 @@ type Finding struct {
 	Evidence  []string  `json:"evidence,omitempty"`
 	Gaps      []string  `json:"gaps,omitempty"`
 	NextCheck string    `json:"nextCheck,omitempty"`
+	// Counts carries bounded inventory aggregates (C1); never free text.
+	Counts map[string]int64 `json:"counts,omitempty"`
 }
 
 // Domain groups findings for the Environment view. It is derived from the rule
@@ -148,6 +150,8 @@ func Evaluate(input Input) []Finding {
 	findings = append(findings, engine.podAttention()...)
 	findings = append(findings, engine.warningEvents()...)
 	findings = append(findings, engine.pvcProvisioning()...)
+	findings = append(findings, engine.configInventory()...)
+	findings = append(findings, engine.configPending()...)
 	for i := range findings {
 		findings[i].Domain = ruleDomain(findings[i].Rule)
 	}
@@ -441,6 +445,162 @@ func (e engine) pvcProvisioning() []Finding {
 		}
 	}
 	return findings
+}
+
+// configInventory projects C1: per-namespace ConfigMap inventory counts from the
+// cached index and the structural references. Indirect references
+// (ServiceAccount, Ingress/Gateway TLS) are not projected yet, so the inventory
+// is Incomplete with an explicit gap (G1 partial). Counts are bounded aggregates,
+// never free text.
+func (e engine) configInventory() []Finding {
+	visible := make(map[string]map[string]struct{})
+	for _, config := range e.input.Index.ConfigMaps {
+		if visible[config.Namespace] == nil {
+			visible[config.Namespace] = make(map[string]struct{})
+		}
+		visible[config.Namespace][config.Name] = struct{}{}
+	}
+	type refStats struct {
+		referenced map[string]struct{}
+		optional   map[string]struct{}
+		required   map[string]struct{}
+	}
+	refs := make(map[string]*refStats)
+	collect := func(namespace string, list []resources.ConfigRefDTO) {
+		if len(list) == 0 {
+			return
+		}
+		if refs[namespace] == nil {
+			refs[namespace] = &refStats{referenced: make(map[string]struct{}), optional: make(map[string]struct{}), required: make(map[string]struct{})}
+		}
+		for _, ref := range list {
+			refs[namespace].referenced[ref.Name] = struct{}{}
+			if ref.Optional {
+				refs[namespace].optional[ref.Name] = struct{}{}
+			} else {
+				refs[namespace].required[ref.Name] = struct{}{}
+			}
+		}
+	}
+	for _, pod := range e.input.Index.Pods {
+		collect(pod.Namespace, pod.ConfigMapRefs)
+	}
+	for _, workload := range e.input.Index.Workloads {
+		collect(workload.Namespace, workload.ConfigMapRefs)
+	}
+	namespaces := make(map[string]struct{})
+	for namespace := range visible {
+		namespaces[namespace] = struct{}{}
+	}
+	for namespace := range refs {
+		namespaces[namespace] = struct{}{}
+	}
+	var findings []Finding
+	for namespace := range namespaces {
+		vis := visible[namespace]
+		stat := refs[namespace]
+		if stat == nil {
+			stat = &refStats{referenced: make(map[string]struct{}), optional: make(map[string]struct{}), required: make(map[string]struct{})}
+		}
+		resolved := 0
+		for name := range stat.referenced {
+			if _, ok := vis[name]; ok {
+				resolved++
+			}
+		}
+		unused := 0
+		for name := range vis {
+			if _, ok := stat.referenced[name]; !ok {
+				unused++
+			}
+		}
+		findings = append(findings, Finding{
+			Rule: "C1", Subject: Subject{Kind: "ConfigMap", Namespace: namespace},
+			Code: "ConfigMapInventory", Certainty: Incomplete, Impact: Info,
+			Counts: map[string]int64{
+				"visible": int64(len(vis)), "referenced": int64(len(stat.referenced)),
+				"resolved": int64(resolved), "optional": int64(len(stat.optional)),
+				"required": int64(len(stat.required)), "unused": int64(unused),
+			},
+			Gaps: []string{"IndirectRefsUnprojected"},
+		})
+	}
+	return findings
+}
+
+// configPending projects C2: a required (non-optional) ConfigMap reference whose
+// target is not visible is a pending reference. With a complete cached snapshot
+// it is Potential (a conclusive absence still needs an authorized GET); degraded
+// coverage caps certainty. Optional references are not required absence. Secret
+// references are Unknown because the cache index does not retain Secrets.
+func (e engine) configPending() []Finding {
+	visible := make(map[string]map[string]struct{})
+	for _, config := range e.input.Index.ConfigMaps {
+		if visible[config.Namespace] == nil {
+			visible[config.Namespace] = make(map[string]struct{})
+		}
+		visible[config.Namespace][config.Name] = struct{}{}
+	}
+	requiredConfig := make(map[string]map[string]struct{})
+	requiredSecret := make(map[string]map[string]struct{})
+	collect := func(namespace string, configs, secrets []resources.ConfigRefDTO) {
+		for _, ref := range configs {
+			if ref.Optional {
+				continue
+			}
+			if requiredConfig[namespace] == nil {
+				requiredConfig[namespace] = make(map[string]struct{})
+			}
+			requiredConfig[namespace][ref.Name] = struct{}{}
+		}
+		for _, ref := range secrets {
+			if ref.Optional {
+				continue
+			}
+			if requiredSecret[namespace] == nil {
+				requiredSecret[namespace] = make(map[string]struct{})
+			}
+			requiredSecret[namespace][ref.Name] = struct{}{}
+		}
+	}
+	for _, pod := range e.input.Index.Pods {
+		collect(pod.Namespace, pod.ConfigMapRefs, pod.SecretRefs)
+	}
+	for _, workload := range e.input.Index.Workloads {
+		collect(workload.Namespace, workload.ConfigMapRefs, workload.SecretRefs)
+	}
+	var findings []Finding
+	for namespace, names := range requiredConfig {
+		state := e.sourceState(resources.TopicConfigMaps, namespace)
+		for name := range names {
+			if _, ok := visible[namespace][name]; ok {
+				continue
+			}
+			certainty, gaps := pendingCertainty(state)
+			findings = append(findings, Finding{Rule: "C2", Subject: Subject{Kind: "ConfigMap", Namespace: namespace, Name: name}, Code: "ConfigMapPending", Certainty: certainty, Impact: Warning, Evidence: []string{"RequiredReference"}, Gaps: gaps, NextCheck: "GetConfigMap"})
+		}
+	}
+	for namespace, names := range requiredSecret {
+		for name := range names {
+			findings = append(findings, Finding{Rule: "C2", Subject: Subject{Kind: "Secret", Namespace: namespace, Name: name}, Code: "SecretPending", Certainty: Unknown, Impact: Warning, Evidence: []string{"RequiredReference"}, Gaps: []string{"SecretsNotLoaded"}, NextCheck: "GetSecretMetadata"})
+		}
+	}
+	return findings
+}
+
+// pendingCertainty maps source coverage to the certainty of a pending required
+// reference. A complete snapshot supports Potential, never Confirmed absence.
+func pendingCertainty(state SourceState) (Certainty, []string) {
+	switch state {
+	case SourceDenied:
+		return PermissionDenied, []string{"ConfigMapsDenied"}
+	case SourceIncomplete:
+		return Incomplete, []string{"ConfigMapsIncomplete"}
+	case SourceUnknown:
+		return Unknown, []string{"ConfigMapsUnknown"}
+	default:
+		return Potential, nil
+	}
 }
 
 // absenceCertainty combines consumer-source coverage into the certainty of an

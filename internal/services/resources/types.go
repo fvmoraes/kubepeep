@@ -193,6 +193,17 @@ type OwnerDTO struct {
 	UID        string `json:"uid,omitempty"`
 }
 
+// ConfigRefDTO is a structural ConfigMap/Secret reference carrying the optional
+// flag and the reference kind, so the diagnostic engine can distinguish a
+// required reference from an optional one (G1). It never carries data, keys or
+// values. Kind is a bounded enum: Env, EnvFrom, Volume, Projected,
+// ImagePullSecret.
+type ConfigRefDTO struct {
+	Name     string `json:"name"`
+	Optional bool   `json:"optional"`
+	Kind     string `json:"kind"`
+}
+
 type PodContainerDTO struct {
 	Spec         ContainerSpecDTO `json:"spec"`
 	Type         string           `json:"type"`

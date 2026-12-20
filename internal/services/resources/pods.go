@@ -3,6 +3,7 @@ package resources
 import (
 	"slices"
 	"sort"
+	"strconv"
 	"time"
 
 	"github.com/fvmoraes/kubepeep/internal/services/podhealth"
@@ -30,11 +31,13 @@ type PodDTO struct {
 	Problematic        bool                         `json:"problematic"`
 	// Inventory-only reason for attention (for example CrashLoopBackOff or
 	// Pending). Never container environment or Secret content.
-	Reason             string                       `json:"reason,omitempty"`
-	Starting           bool                         `json:"starting"`
-	Terminating        bool                         `json:"terminating,omitempty"`
-	ConfigMaps         []string                     `json:"configMaps,omitempty"`
-	PVCs               []string                     `json:"pvcs,omitempty"`
+	Reason        string         `json:"reason,omitempty"`
+	Starting      bool           `json:"starting"`
+	Terminating   bool           `json:"terminating,omitempty"`
+	ConfigMaps    []string       `json:"configMaps,omitempty"`
+	PVCs          []string       `json:"pvcs,omitempty"`
+	ConfigMapRefs []ConfigRefDTO `json:"configMapRefs,omitempty"`
+	SecretRefs    []ConfigRefDTO `json:"secretRefs,omitempty"`
 }
 
 // Inventory status only: never include container environment or Secret values.
@@ -102,6 +105,8 @@ func ConvertPod(value *corev1.Pod, now time.Time) PodDTO {
 		Terminating:        health.Terminating,
 		ConfigMaps:         podConfigMapRefs(value.Spec),
 		PVCs:               podPVCRefs(value.Spec),
+		ConfigMapRefs:      podConfigMapRefsDetailed(value.Spec),
+		SecretRefs:         podSecretRefsDetailed(value.Spec),
 	}
 }
 
@@ -215,6 +220,117 @@ func podPVCRefs(spec corev1.PodSpec) []string {
 	}
 	sort.Strings(values)
 	return slices.Compact(values)
+}
+
+// configRefCollector deduplicates structural references by name/kind/optional
+// and keeps a deterministic order. It never stores data, keys or values.
+type configRefCollector struct {
+	seen   map[string]struct{}
+	values []ConfigRefDTO
+}
+
+func (collector *configRefCollector) add(name, kind string, optional *bool) {
+	if name == "" {
+		return
+	}
+	isOptional := optional != nil && *optional
+	key := name + "\x00" + kind + "\x00" + strconv.FormatBool(isOptional)
+	if collector.seen == nil {
+		collector.seen = make(map[string]struct{})
+	}
+	if _, ok := collector.seen[key]; ok {
+		return
+	}
+	collector.seen[key] = struct{}{}
+	collector.values = append(collector.values, ConfigRefDTO{Name: name, Optional: isOptional, Kind: kind})
+}
+
+func (collector *configRefCollector) result() []ConfigRefDTO {
+	sort.Slice(collector.values, func(i, j int) bool {
+		if collector.values[i].Name != collector.values[j].Name {
+			return collector.values[i].Name < collector.values[j].Name
+		}
+		if collector.values[i].Kind != collector.values[j].Kind {
+			return collector.values[i].Kind < collector.values[j].Kind
+		}
+		return collector.values[i].Optional != collector.values[j].Optional && !collector.values[i].Optional
+	})
+	return collector.values
+}
+
+func configMapContainers(spec corev1.PodSpec) []corev1.Container {
+	containers := make([]corev1.Container, 0, len(spec.InitContainers)+len(spec.Containers)+len(spec.EphemeralContainers))
+	containers = append(containers, spec.InitContainers...)
+	containers = append(containers, spec.Containers...)
+	for _, ephemeral := range spec.EphemeralContainers {
+		containers = append(containers, corev1.Container{Env: ephemeral.Env, EnvFrom: ephemeral.EnvFrom})
+	}
+	return containers
+}
+
+// podConfigMapRefsDetailed projects structural ConfigMap references with the
+// optional flag and kind (G1), mirroring podConfigMapRefs without changing it.
+func podConfigMapRefsDetailed(spec corev1.PodSpec) []ConfigRefDTO {
+	collector := configRefCollector{}
+	for _, volume := range spec.Volumes {
+		if volume.ConfigMap != nil {
+			collector.add(volume.ConfigMap.Name, "Volume", volume.ConfigMap.Optional)
+		}
+		if volume.Projected != nil {
+			for _, source := range volume.Projected.Sources {
+				if source.ConfigMap != nil {
+					collector.add(source.ConfigMap.Name, "Projected", source.ConfigMap.Optional)
+				}
+			}
+		}
+	}
+	for _, container := range configMapContainers(spec) {
+		for _, source := range container.EnvFrom {
+			if source.ConfigMapRef != nil {
+				collector.add(source.ConfigMapRef.Name, "EnvFrom", source.ConfigMapRef.Optional)
+			}
+		}
+		for _, variable := range container.Env {
+			if variable.ValueFrom != nil && variable.ValueFrom.ConfigMapKeyRef != nil {
+				collector.add(variable.ValueFrom.ConfigMapKeyRef.Name, "Env", variable.ValueFrom.ConfigMapKeyRef.Optional)
+			}
+		}
+	}
+	return collector.result()
+}
+
+// podSecretRefsDetailed projects structural Secret references with the optional
+// flag and kind (G1), mirroring podSecretRefs without changing it.
+func podSecretRefsDetailed(spec corev1.PodSpec) []ConfigRefDTO {
+	collector := configRefCollector{}
+	for _, volume := range spec.Volumes {
+		if volume.Secret != nil {
+			collector.add(volume.Secret.SecretName, "Volume", volume.Secret.Optional)
+		}
+		if volume.Projected != nil {
+			for _, source := range volume.Projected.Sources {
+				if source.Secret != nil {
+					collector.add(source.Secret.Name, "Projected", source.Secret.Optional)
+				}
+			}
+		}
+	}
+	for _, ref := range spec.ImagePullSecrets {
+		collector.add(ref.Name, "ImagePullSecret", nil)
+	}
+	for _, container := range configMapContainers(spec) {
+		for _, source := range container.EnvFrom {
+			if source.SecretRef != nil {
+				collector.add(source.SecretRef.Name, "EnvFrom", source.SecretRef.Optional)
+			}
+		}
+		for _, variable := range container.Env {
+			if variable.ValueFrom != nil && variable.ValueFrom.SecretKeyRef != nil {
+				collector.add(variable.ValueFrom.SecretKeyRef.Name, "Env", variable.ValueFrom.SecretKeyRef.Optional)
+			}
+		}
+	}
+	return collector.result()
 }
 
 func PodDetail(value *corev1.Pod, relatedEvents []ResourceRef, now time.Time) PodDetailDTO {

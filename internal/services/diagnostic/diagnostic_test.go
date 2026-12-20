@@ -251,10 +251,13 @@ func TestEvaluateIsDeterministic(t *testing.T) {
 	if !reflect.DeepEqual(first, second) {
 		t.Fatalf("evaluation is not deterministic:\n%#v\n%#v", first, second)
 	}
-	if len(first) < 3 || first[0].Rule != "C3" || first[0].Subject.Name != "unused" {
+	if len(first) < 4 || first[0].Rule != "C1" || first[0].Subject.Namespace != "portal" {
 		t.Fatalf("findings must be stably ordered by rule then subject: %#v", first)
 	}
-	if first[1].Subject.Name != "alpha" || first[2].Subject.Name != "zeta" {
+	if first[1].Rule != "C3" || first[1].Subject.Name != "unused" {
+		t.Fatalf("C3 must follow the C1 inventory: %#v", first)
+	}
+	if first[2].Subject.Name != "alpha" || first[3].Subject.Name != "zeta" {
 		t.Fatalf("W2 findings must be ordered by subject name: %#v", first)
 	}
 }
@@ -449,5 +452,123 @@ func TestPVCPendingAndLostAreConfirmed(t *testing.T) {
 	}
 	if find(got, "S2", "bound") != nil {
 		t.Fatal("bound PVC must not produce a finding")
+	}
+}
+
+func TestConfigInventoryCountsAreBoundedAggregates(t *testing.T) {
+	t.Parallel()
+	index := resources.LocalIndexSnapshot{
+		Generation: "gen",
+		ConfigMaps: []resources.ConfigMapListDTO{
+			{Namespace: "portal", Name: "present", UID: "uid-present"},
+			{Namespace: "portal", Name: "unused", UID: "uid-unused"},
+		},
+		Pods: []resources.PodDTO{{Namespace: "portal", Name: "api", UID: "uid-pod", ConfigMapRefs: []resources.ConfigRefDTO{
+			{Name: "present", Kind: "Env"},
+			{Name: "missing", Kind: "Volume"},
+			{Name: "opt", Kind: "EnvFrom", Optional: true},
+		}}},
+		Workloads: []resources.WorkloadDTO{{Namespace: "portal", Kind: "Deployment", Name: "api", UID: "uid-wl", ConfigMapRefs: []resources.ConfigRefDTO{
+			{Name: "present", Kind: "EnvFrom"},
+		}}},
+		Coverage: []resources.IndexCoverage{completeCoverage(resources.TopicConfigMaps)},
+	}
+	got := Evaluate(Input{Index: index})
+	var inventory *Finding
+	for i := range got {
+		if got[i].Rule == "C1" && got[i].Subject.Namespace == "portal" {
+			inventory = &got[i]
+		}
+	}
+	if inventory == nil {
+		t.Fatalf("expected C1 inventory finding: %#v", got)
+	}
+	want := map[string]int64{"visible": 2, "referenced": 3, "resolved": 1, "optional": 1, "required": 2, "unused": 1}
+	if !reflect.DeepEqual(inventory.Counts, want) {
+		t.Fatalf("counts = %#v want %#v", inventory.Counts, want)
+	}
+	if inventory.Certainty != Incomplete || inventory.Impact != Info || inventory.Domain != DomainConfig {
+		t.Fatalf("C1 must be Incomplete/Info/Config: %#v", inventory)
+	}
+	if !reflect.DeepEqual(inventory.Gaps, []string{"IndirectRefsUnprojected"}) {
+		t.Fatalf("C1 must declare the indirect-ref gap: %#v", inventory.Gaps)
+	}
+}
+
+func TestConfigPendingRequiredReferenceExercisesCoverageStates(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name     string
+		coverage []resources.IndexCoverage
+		denied   []SourceRef
+		want     Certainty
+		wantGap  string
+	}{
+		{"complete snapshot stays potential", []resources.IndexCoverage{completeCoverage(resources.TopicConfigMaps)}, nil, Potential, ""},
+		{"partial snapshot is incomplete", []resources.IndexCoverage{{Topic: resources.TopicConfigMaps, State: resources.CacheStatePartial, Complete: false}}, nil, Incomplete, "ConfigMapsIncomplete"},
+		{"denied source is permission denied", []resources.IndexCoverage{completeCoverage(resources.TopicConfigMaps)}, []SourceRef{{Topic: resources.TopicConfigMaps, Namespace: "portal"}}, PermissionDenied, "ConfigMapsDenied"},
+		{"absent coverage is unknown not absence", nil, nil, Unknown, "ConfigMapsUnknown"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			index := resources.LocalIndexSnapshot{
+				Generation: "gen",
+				Pods: []resources.PodDTO{{Namespace: "portal", Name: "api", UID: "uid-pod", ConfigMapRefs: []resources.ConfigRefDTO{
+					{Name: "missing", Kind: "Env"},
+					{Name: "opt", Kind: "EnvFrom", Optional: true},
+				}}},
+				Coverage: tc.coverage,
+			}
+			got := Evaluate(Input{Index: index, Denied: tc.denied})
+			finding := find(got, "C2", "missing")
+			if finding == nil || finding.Certainty != tc.want || finding.Impact != Warning || finding.Code != "ConfigMapPending" || finding.Domain != DomainConfig {
+				t.Fatalf("finding=%#v want certainty=%s", finding, tc.want)
+			}
+			if tc.wantGap == "" {
+				if len(finding.Gaps) != 0 {
+					t.Fatalf("complete snapshot must not declare gaps: %#v", finding.Gaps)
+				}
+			} else if !reflect.DeepEqual(finding.Gaps, []string{tc.wantGap}) {
+				t.Fatalf("gaps = %#v want [%s]", finding.Gaps, tc.wantGap)
+			}
+			if find(got, "C2", "opt") != nil {
+				t.Fatal("optional reference must not produce a pending finding")
+			}
+		})
+	}
+}
+
+func TestConfigPendingResolvedAndSecretReferences(t *testing.T) {
+	t.Parallel()
+	index := resources.LocalIndexSnapshot{
+		Generation: "gen",
+		ConfigMaps: []resources.ConfigMapListDTO{{Namespace: "portal", Name: "present", UID: "uid-present"}},
+		Pods: []resources.PodDTO{{Namespace: "portal", Name: "api", UID: "uid-pod",
+			ConfigMapRefs: []resources.ConfigRefDTO{{Name: "present", Kind: "Env"}},
+			SecretRefs: []resources.ConfigRefDTO{
+				{Name: "creds", Kind: "Volume"},
+				{Name: "opt-secret", Kind: "Env", Optional: true},
+			},
+		}},
+		Coverage: []resources.IndexCoverage{completeCoverage(resources.TopicConfigMaps)},
+	}
+	got := Evaluate(Input{Index: index})
+	if find(got, "C2", "present") != nil {
+		t.Fatal("resolved required reference must not produce a pending finding")
+	}
+	secret := find(got, "C2", "creds")
+	if secret == nil || secret.Subject.Kind != "Secret" || secret.Code != "SecretPending" || secret.Certainty != Unknown || secret.Impact != Warning {
+		t.Fatalf("secret pending must be Unknown (cache does not retain Secrets): %#v", secret)
+	}
+	if !reflect.DeepEqual(secret.Gaps, []string{"SecretsNotLoaded"}) || secret.NextCheck != "GetSecretMetadata" {
+		t.Fatalf("secret pending gaps/nextCheck wrong: %#v", secret)
+	}
+	if find(got, "C2", "opt-secret") != nil {
+		t.Fatal("optional secret reference must not produce a pending finding")
+	}
+	encoded, _ := json.Marshal(got)
+	if strings.Contains(string(encoded), `"data"`) || strings.Contains(string(encoded), `"value"`) {
+		t.Fatalf("findings must never carry config data/values: %s", encoded)
 	}
 }

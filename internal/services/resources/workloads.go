@@ -23,22 +23,24 @@ const (
 )
 
 type WorkloadDTO struct {
-	Secrets    []string          `json:"secrets,omitempty"`
-	Resources  ResourceBudgetDTO `json:"resources"`
-	Namespace  string            `json:"namespace"`
-	Kind       string            `json:"kind"`
-	Name       string            `json:"name"`
-	UID        string            `json:"uid,omitempty"`
-	Labels     map[string]string `json:"labels,omitempty"`
-	Owner      *OwnerDTO         `json:"owner,omitempty"`
-	ConfigMaps []string          `json:"configMaps,omitempty"`
-	PVCs       []string          `json:"pvcs,omitempty"`
-	Ready      *int64            `json:"ready"`
-	Desired    *int64            `json:"desired"`
-	Available  *int64            `json:"available"`
-	Updated    *int64            `json:"updated"`
-	Status     WorkloadStatus    `json:"status"`
-	AgeSeconds int64             `json:"ageSeconds"`
+	Secrets       []string          `json:"secrets,omitempty"`
+	Resources     ResourceBudgetDTO `json:"resources"`
+	Namespace     string            `json:"namespace"`
+	Kind          string            `json:"kind"`
+	Name          string            `json:"name"`
+	UID           string            `json:"uid,omitempty"`
+	Labels        map[string]string `json:"labels,omitempty"`
+	Owner         *OwnerDTO         `json:"owner,omitempty"`
+	ConfigMaps    []string          `json:"configMaps,omitempty"`
+	PVCs          []string          `json:"pvcs,omitempty"`
+	ConfigMapRefs []ConfigRefDTO    `json:"configMapRefs,omitempty"`
+	SecretRefs    []ConfigRefDTO    `json:"secretRefs,omitempty"`
+	Ready         *int64            `json:"ready"`
+	Desired       *int64            `json:"desired"`
+	Available     *int64            `json:"available"`
+	Updated       *int64            `json:"updated"`
+	Status        WorkloadStatus    `json:"status"`
+	AgeSeconds    int64             `json:"ageSeconds"`
 }
 
 func (WorkloadDTO) resourceListItem() {}
@@ -130,6 +132,8 @@ func withWorkloadIndex(value WorkloadDTO, uid string, labels map[string]string, 
 	value.Owner = directOwner(owners)
 	value.ConfigMaps = podConfigMapRefs(spec)
 	value.Secrets = podSecretRefs(spec)
+	value.ConfigMapRefs = podConfigMapRefsDetailed(spec)
+	value.SecretRefs = podSecretRefsDetailed(spec)
 	value.Resources = podBudget(spec)
 	value.PVCs = podPVCRefs(spec)
 	return value

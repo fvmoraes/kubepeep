@@ -332,6 +332,7 @@ export interface DiagnosticFinding {
 	evidence?: string[]
 	gaps?: string[]
 	nextCheck?: string
+	counts?: Record<string, number>
 }
 
 export type DiagnosticRunState = 'queued' | 'collecting' | 'evaluating' | 'complete' | 'partial' | 'cancelled' | 'failed'
@@ -598,6 +599,8 @@ export interface Workload {
   updated: number | null
   status: WorkloadStatus
   ageSeconds: number
+  configMapRefs?: ConfigRef[]
+  secretRefs?: ConfigRef[]
 }
 
 export interface WorkloadDetail {
@@ -629,6 +632,12 @@ export interface ResourceOwner {
   name: string
 }
 
+export interface ConfigRef {
+  name: string
+  optional: boolean
+  kind: 'Env' | 'EnvFrom' | 'Volume' | 'Projected' | 'ImagePullSecret'
+}
+
 export interface Pod {
   uid?: string
   containerCount?: number
@@ -637,6 +646,8 @@ export interface Pod {
   resources?: ResourceBudget
   configMaps?: string[]
   secrets?: string[]
+  configMapRefs?: ConfigRef[]
+  secretRefs?: ConfigRef[]
   namespace: string
   name: string
   status: 'Running' | 'Pending' | 'Succeeded' | 'Failed' | 'Unknown'

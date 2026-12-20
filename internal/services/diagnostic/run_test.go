@@ -217,12 +217,13 @@ func TestStartEnvironmentAggregatesByDomainWithoutNeighborhoodScoping(t *testing
 		t.Fatalf("environment run must complete: %#v", run)
 	}
 	// Both namespaces' workloads are kept (no target-neighborhood scoping), plus
-	// the ConfigMap orphan: W2 api, W2 beta, C3 unused.
-	if len(run.Findings) != 3 {
+	// the ConfigMap orphan and the C1 inventory aggregate: W2 api, W2 beta,
+	// C3 unused, C1 portal.
+	if len(run.Findings) != 4 {
 		t.Fatalf("environment must aggregate across the index: %#v", run.Findings)
 	}
 	grouped := GroupByDomain(run.Findings)
-	if len(grouped[DomainWorkload]) != 2 || len(grouped[DomainConfig]) != 1 {
+	if len(grouped[DomainWorkload]) != 2 || len(grouped[DomainConfig]) != 2 {
 		t.Fatalf("domains must bucket findings: %#v", grouped)
 	}
 }

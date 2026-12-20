@@ -3,6 +3,8 @@ package resources
 import (
 	"bytes"
 	"encoding/json"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -130,5 +132,71 @@ func TestPodDetailRelatedEventsJSON(t *testing.T) {
 				t.Error("event reference was lost")
 			}
 		})
+	}
+}
+
+func TestConfigRefDetailedProjectionCarriesOptionalAndKind(t *testing.T) {
+	t.Parallel()
+	optional := true
+	spec := corev1.PodSpec{
+		Volumes: []corev1.Volume{
+			{Name: "vol-cm", VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: "settings"}, Optional: &optional}}},
+			{Name: "vol-secret", VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: "creds"}}},
+			{Name: "vol-projected", VolumeSource: corev1.VolumeSource{Projected: &corev1.ProjectedVolumeSource{Sources: []corev1.VolumeProjection{
+				{ConfigMap: &corev1.ConfigMapProjection{LocalObjectReference: corev1.LocalObjectReference{Name: "projected-cm"}}},
+				{Secret: &corev1.SecretProjection{LocalObjectReference: corev1.LocalObjectReference{Name: "projected-secret"}, Optional: &optional}},
+			}}}},
+		},
+		ImagePullSecrets: []corev1.LocalObjectReference{{Name: "registry"}},
+		InitContainers: []corev1.Container{{EnvFrom: []corev1.EnvFromSource{
+			{ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "init-cm"}}},
+			{SecretRef: &corev1.SecretEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "init-secret"}, Optional: &optional}},
+		}}},
+		Containers: []corev1.Container{{
+			EnvFrom: []corev1.EnvFromSource{{ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "settings"}}}},
+			Env: []corev1.EnvVar{
+				{Name: "A", ValueFrom: &corev1.EnvVarSource{ConfigMapKeyRef: &corev1.ConfigMapKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "settings"}, Key: "a", Optional: &optional}}},
+				{Name: "B", ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "creds"}, Key: "b"}}},
+				{Name: "C", ValueFrom: &corev1.EnvVarSource{ConfigMapKeyRef: &corev1.ConfigMapKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "settings"}, Key: "a", Optional: &optional}}},
+			},
+		}},
+	}
+	configs := podConfigMapRefsDetailed(spec)
+	wantConfigs := []ConfigRefDTO{
+		{Name: "init-cm", Kind: "EnvFrom"},
+		{Name: "projected-cm", Kind: "Projected"},
+		{Name: "settings", Kind: "Env", Optional: true},
+		{Name: "settings", Kind: "EnvFrom"},
+		{Name: "settings", Kind: "Volume", Optional: true},
+	}
+	if !reflect.DeepEqual(configs, wantConfigs) {
+		t.Fatalf("config refs = %#v want %#v", configs, wantConfigs)
+	}
+	secrets := podSecretRefsDetailed(spec)
+	wantSecrets := []ConfigRefDTO{
+		{Name: "creds", Kind: "Env"},
+		{Name: "creds", Kind: "Volume"},
+		{Name: "init-secret", Kind: "EnvFrom", Optional: true},
+		{Name: "projected-secret", Kind: "Projected", Optional: true},
+		{Name: "registry", Kind: "ImagePullSecret"},
+	}
+	if !reflect.DeepEqual(secrets, wantSecrets) {
+		t.Fatalf("secret refs = %#v want %#v", secrets, wantSecrets)
+	}
+	// Flat lists must stay unchanged (inventory parity): same names, sorted.
+	if !reflect.DeepEqual(podConfigMapRefs(spec), []string{"init-cm", "projected-cm", "settings"}) {
+		t.Fatalf("flat config map names changed: %#v", podConfigMapRefs(spec))
+	}
+	if !reflect.DeepEqual(podSecretRefs(spec), []string{"creds", "init-secret", "projected-secret", "registry"}) {
+		t.Fatalf("flat secret names changed: %#v", podSecretRefs(spec))
+	}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "portal", Name: "api", UID: "uid"}, Spec: spec}
+	dto := ConvertPod(pod, time.Unix(1000, 0))
+	if !reflect.DeepEqual(dto.ConfigMapRefs, configs) || !reflect.DeepEqual(dto.SecretRefs, secrets) {
+		t.Fatalf("ConvertPod must expose detailed refs: %#v %#v", dto.ConfigMapRefs, dto.SecretRefs)
+	}
+	encoded, err := json.Marshal(configs)
+	if err != nil || strings.Contains(string(encoded), `"key"`) || strings.Contains(string(encoded), `"value"`) || strings.Contains(string(encoded), `"data"`) {
+		t.Fatalf("refs must never carry keys/values/data: %s", encoded)
 	}
 }
