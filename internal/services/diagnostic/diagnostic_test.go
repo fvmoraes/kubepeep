@@ -1,0 +1,258 @@
+package diagnostic
+
+import (
+	"reflect"
+	"testing"
+	"time"
+
+	"github.com/fvmoraes/kubepeep/internal/services/resources"
+)
+
+func completeCoverage(topic resources.Topic) resources.IndexCoverage {
+	return resources.IndexCoverage{Topic: topic, State: resources.CacheStateFresh, Complete: true}
+}
+
+func workload(name string, desired, available *int64) resources.WorkloadDTO {
+	return resources.WorkloadDTO{Namespace: "portal", Kind: "Deployment", Name: name, UID: "uid-" + name, Desired: desired, Available: available}
+}
+
+func int64Ptr(value int64) *int64 { return &value }
+
+func find(findings []Finding, rule, name string) *Finding {
+	for i := range findings {
+		if findings[i].Rule == rule && findings[i].Subject.Name == name {
+			return &findings[i]
+		}
+	}
+	return nil
+}
+
+func TestWorkloadAvailabilityExercisesCertaintyStates(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name       string
+		workload   resources.WorkloadDTO
+		coverage   []resources.IndexCoverage
+		denied     []SourceRef
+		want       Certainty
+		wantImpact Impact
+		wantCode   string
+	}{
+		{
+			name:     "observed shortfall is confirmed critical",
+			workload: workload("api", int64Ptr(3), int64Ptr(0)),
+			coverage: []resources.IndexCoverage{completeCoverage(resources.TopicWorkloads)},
+			want:     Confirmed, wantImpact: Critical, wantCode: "ReplicasUnavailable",
+		},
+		{
+			name:     "scale to zero is not applicable",
+			workload: workload("api", int64Ptr(0), int64Ptr(0)),
+			coverage: []resources.IndexCoverage{completeCoverage(resources.TopicWorkloads)},
+			want:     NotApplicable, wantImpact: Info, wantCode: "ScaledToZero",
+		},
+		{
+			name:     "missing counts are unknown",
+			workload: workload("api", nil, int64Ptr(0)),
+			coverage: []resources.IndexCoverage{completeCoverage(resources.TopicWorkloads)},
+			want:     Unknown, wantImpact: Warning, wantCode: "ReplicasUnavailable",
+		},
+		{
+			name:     "incomplete source caps certainty",
+			workload: workload("api", int64Ptr(3), int64Ptr(0)),
+			coverage: []resources.IndexCoverage{{Topic: resources.TopicWorkloads, State: resources.CacheStatePartial, Complete: false}},
+			want:     Incomplete, wantImpact: Critical, wantCode: "ReplicasUnavailable",
+		},
+		{
+			name:     "denied source is permission denied",
+			workload: workload("api", int64Ptr(3), int64Ptr(0)),
+			coverage: []resources.IndexCoverage{completeCoverage(resources.TopicWorkloads)},
+			denied:   []SourceRef{{Topic: resources.TopicWorkloads, Namespace: "portal"}},
+			want:     PermissionDenied, wantImpact: Warning, wantCode: "ReplicasUnavailable",
+		},
+		{
+			name:     "absent coverage is unknown not absence",
+			workload: workload("api", int64Ptr(3), int64Ptr(0)),
+			coverage: nil,
+			want:     Unknown, wantImpact: Warning, wantCode: "ReplicasUnavailable",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			index := resources.LocalIndexSnapshot{Generation: "gen", Coverage: tc.coverage, Workloads: []resources.WorkloadDTO{tc.workload}}
+			got := Evaluate(Input{Index: index, Denied: tc.denied, Now: time.Unix(1_800_000_000, 0)})
+			finding := find(got, "W2", "api")
+			if finding == nil {
+				t.Fatalf("expected a W2 finding, got %#v", got)
+			}
+			if finding.Certainty != tc.want || finding.Impact != tc.wantImpact || finding.Code != tc.wantCode {
+				t.Fatalf("finding = %#v, want certainty=%s impact=%s code=%s", finding, tc.want, tc.wantImpact, tc.wantCode)
+			}
+			if finding.Subject.UID != "uid-api" {
+				t.Fatalf("finding must carry the subject UID: %#v", finding.Subject)
+			}
+		})
+	}
+}
+
+func TestWorkloadHealthyProducesNoFinding(t *testing.T) {
+	t.Parallel()
+	index := resources.LocalIndexSnapshot{
+		Generation: "gen",
+		Coverage:   []resources.IndexCoverage{completeCoverage(resources.TopicWorkloads)},
+		Workloads:  []resources.WorkloadDTO{workload("api", int64Ptr(3), int64Ptr(3))},
+	}
+	if got := Evaluate(Input{Index: index}); find(got, "W2", "api") != nil {
+		t.Fatalf("healthy workload must not produce a finding: %#v", got)
+	}
+}
+
+func configMapIndex(consumersWorkloads, consumersPods []string, coverage []resources.IndexCoverage) resources.LocalIndexSnapshot {
+	index := resources.LocalIndexSnapshot{
+		Generation: "gen",
+		Coverage:   coverage,
+		ConfigMaps: []resources.ConfigMapListDTO{{Namespace: "portal", Name: "portal-config", UID: "uid-cm"}},
+	}
+	if len(consumersWorkloads) > 0 {
+		index.Workloads = []resources.WorkloadDTO{{Namespace: "portal", Kind: "Deployment", Name: "api", ConfigMaps: consumersWorkloads}}
+	}
+	if len(consumersPods) > 0 {
+		index.Pods = []resources.PodDTO{{Namespace: "portal", Name: "api-abc", ConfigMaps: consumersPods}}
+	}
+	return index
+}
+
+func TestConfigMapOrphanExercisesAbsenceCertainty(t *testing.T) {
+	t.Parallel()
+	bothComplete := []resources.IndexCoverage{completeCoverage(resources.TopicWorkloads), completeCoverage(resources.TopicPods)}
+	cases := []struct {
+		name     string
+		index    resources.LocalIndexSnapshot
+		denied   []SourceRef
+		want     Certainty
+		wantFind bool
+	}{
+		{
+			name:  "no consumer with complete sources is potential info",
+			index: configMapIndex(nil, nil, bothComplete),
+			want:  Potential, wantFind: true,
+		},
+		{
+			name:     "a workload consumer is a legitimate negative",
+			index:    configMapIndex([]string{"portal-config"}, nil, bothComplete),
+			wantFind: false,
+		},
+		{
+			name:     "a pod consumer is a legitimate negative",
+			index:    configMapIndex(nil, []string{"portal-config"}, bothComplete),
+			wantFind: false,
+		},
+		{
+			name:   "denied consumer source is permission denied",
+			index:  configMapIndex(nil, nil, bothComplete),
+			denied: []SourceRef{{Topic: resources.TopicPods, Namespace: "portal"}},
+			want:   PermissionDenied, wantFind: true,
+		},
+		{
+			name:  "incomplete consumer source is incomplete",
+			index: configMapIndex(nil, nil, []resources.IndexCoverage{completeCoverage(resources.TopicWorkloads), {Topic: resources.TopicPods, State: resources.CacheStatePartial, Complete: false}}),
+			want:  Incomplete, wantFind: true,
+		},
+		{
+			name:  "unknown consumer source is unknown",
+			index: configMapIndex(nil, nil, []resources.IndexCoverage{completeCoverage(resources.TopicWorkloads)}),
+			want:  Unknown, wantFind: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := Evaluate(Input{Index: tc.index, Denied: tc.denied})
+			finding := find(got, "C3", "portal-config")
+			if !tc.wantFind {
+				if finding != nil {
+					t.Fatalf("expected no orphan finding, got %#v", finding)
+				}
+				return
+			}
+			if finding == nil {
+				t.Fatalf("expected an orphan finding, got %#v", got)
+			}
+			if finding.Certainty != tc.want {
+				t.Fatalf("certainty = %s, want %s", finding.Certainty, tc.want)
+			}
+			if finding.Impact != Info {
+				t.Fatalf("orphan impact must be Info (waste indication), got %s", finding.Impact)
+			}
+			if finding.Certainty == Confirmed {
+				t.Fatal("abandonment must never be Confirmed")
+			}
+		})
+	}
+}
+
+// Removing or degrading a necessary consumer source must never raise the
+// certainty of an absence claim above Potential, and never to Confirmed.
+func TestRemovingSourceNeverIncreasesAbsenceCertainty(t *testing.T) {
+	t.Parallel()
+	base := configMapIndex(nil, nil, []resources.IndexCoverage{completeCoverage(resources.TopicWorkloads), completeCoverage(resources.TopicPods)})
+	baseFinding := find(Evaluate(Input{Index: base}), "C3", "portal-config")
+	if baseFinding == nil || baseFinding.Certainty != Potential {
+		t.Fatalf("baseline must be Potential: %#v", baseFinding)
+	}
+	degradations := []struct {
+		name   string
+		mutate func(*resources.LocalIndexSnapshot)
+		denied []SourceRef
+	}{
+		{"drop pods coverage", func(s *resources.LocalIndexSnapshot) {
+			s.Coverage = []resources.IndexCoverage{completeCoverage(resources.TopicWorkloads)}
+		}, nil},
+		{"partial pods", func(s *resources.LocalIndexSnapshot) {
+			s.Coverage[1] = resources.IndexCoverage{Topic: resources.TopicPods, State: resources.CacheStatePartial, Complete: false}
+		}, nil},
+		{"deny pods", func(s *resources.LocalIndexSnapshot) {}, []SourceRef{{Topic: resources.TopicPods, Namespace: "portal"}}},
+		{"drop workloads coverage", func(s *resources.LocalIndexSnapshot) {
+			s.Coverage = []resources.IndexCoverage{completeCoverage(resources.TopicPods)}
+		}, nil},
+	}
+	for _, d := range degradations {
+		t.Run(d.name, func(t *testing.T) {
+			t.Parallel()
+			index := configMapIndex(nil, nil, []resources.IndexCoverage{completeCoverage(resources.TopicWorkloads), completeCoverage(resources.TopicPods)})
+			d.mutate(&index)
+			finding := find(Evaluate(Input{Index: index, Denied: d.denied}), "C3", "portal-config")
+			if finding == nil {
+				t.Fatalf("expected a finding with a gap, got none")
+			}
+			if finding.Certainty == Confirmed || finding.Certainty == Potential {
+				t.Fatalf("degrading a source must weaken absence certainty, got %s", finding.Certainty)
+			}
+			if len(finding.Gaps) == 0 {
+				t.Fatalf("degraded finding must declare a gap: %#v", finding)
+			}
+		})
+	}
+}
+
+func TestEvaluateIsDeterministic(t *testing.T) {
+	t.Parallel()
+	index := resources.LocalIndexSnapshot{
+		Generation: "gen",
+		Coverage:   []resources.IndexCoverage{completeCoverage(resources.TopicWorkloads), completeCoverage(resources.TopicPods)},
+		Workloads:  []resources.WorkloadDTO{workload("zeta", int64Ptr(2), int64Ptr(1)), workload("alpha", int64Ptr(1), int64Ptr(0))},
+		ConfigMaps: []resources.ConfigMapListDTO{{Namespace: "portal", Name: "unused", UID: "uid-cm"}},
+	}
+	input := Input{Index: index, Now: time.Unix(1_800_000_000, 0)}
+	first := Evaluate(input)
+	second := Evaluate(input)
+	if !reflect.DeepEqual(first, second) {
+		t.Fatalf("evaluation is not deterministic:\n%#v\n%#v", first, second)
+	}
+	if len(first) < 3 || first[0].Rule != "C3" || first[0].Subject.Name != "unused" {
+		t.Fatalf("findings must be stably ordered by rule then subject: %#v", first)
+	}
+	if first[1].Subject.Name != "alpha" || first[2].Subject.Name != "zeta" {
+		t.Fatalf("W2 findings must be ordered by subject name: %#v", first)
+	}
+}
