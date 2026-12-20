@@ -571,6 +571,13 @@ export function getInvestigationRun(id: string, signal?: AbortSignal): Promise<D
 	return request<DiagnosticRun>(`/api/v1/investigations/${encodeURIComponent(id)}`, { method: 'GET', signal })
 }
 
+// cancelInvestigation idempotently cancels a run. A terminal or unknown run
+// rejects with 409; cancellation retains the local partial summary and never
+// recovers bytes already sent.
+export function cancelInvestigation(id: string, csrfToken: string, signal?: AbortSignal): Promise<DiagnosticRun> {
+	return mutation<DiagnosticRun>(`/api/v1/investigations/${encodeURIComponent(id)}/cancel`, 'POST', {}, csrfToken, signal)
+}
+
 export function getYAMLDiff(collection: string, namespace: string, name: string, signal?: AbortSignal, expectedGeneration?: string): Promise<YAMLDiff> {
 	return requestEnvelope<YAMLDiff>(`/api/v1/resources/${encodeURIComponent(collection)}/${encodeURIComponent(namespace)}/${encodeURIComponent(name)}/yaml-diff`, { method: 'GET', signal }).then((response) => {
 		if (expectedGeneration && response.meta?.generation && response.meta.generation !== expectedGeneration) {
