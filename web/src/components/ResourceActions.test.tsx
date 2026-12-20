@@ -1,6 +1,7 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { MemoryRouter } from 'react-router'
 
 import type { PodDetail, SelectionSummary, WorkloadDetail } from '../api/types'
 import { PodActions, WorkloadActions } from './ResourceActions'
@@ -25,7 +26,7 @@ const pod: PodDetail = {
 }
 
 function wrapper(client: QueryClient, child: React.ReactNode) {
-  return <QueryClientProvider client={client}><ToastProvider>{child}</ToastProvider></QueryClientProvider>
+  return <QueryClientProvider client={client}><MemoryRouter><ToastProvider>{child}</ToastProvider></MemoryRouter></QueryClientProvider>
 }
 
 afterEach(() => {
@@ -115,7 +116,9 @@ describe('generation-bound authorized actions', () => {
     fireEvent.click(within(restartDialog).getByRole('checkbox'))
     fireEvent.click(within(restartDialog).getByRole('button', { name: 'Restart Deployment' }))
 
-    expect(await screen.findByRole('alert')).toHaveTextContent(/ACTION_FORBIDDEN/)
+    // The denial surfaces in the toast; denied capabilities also render their
+    // own PermissionHint alerts now, so scope by the failure text.
+    expect(await screen.findByText(/ACTION_FORBIDDEN/)).toBeInTheDocument()
     await waitFor(() => expect(permissionCalls).toBeGreaterThan(1))
     expect(screen.getByRole('button', { name: 'Restart Deployment' })).toBeDisabled()
     expect(invalidateQueries).toHaveBeenCalledWith({ queryKey: ['action-permissions', 'gen_42'] })
@@ -268,4 +271,64 @@ describe('workload action catalog RBAC matrix', () => {
       }
     },
   )
+})
+
+describe('denied capabilities name the exact check at the point of failure', () => {
+  it('a denied exec decision renders the exact SelfSubjectAccessReview hint', async () => {
+    vi.stubGlobal('fetch', vi.fn((input: string | URL | Request) => {
+      const path = String(input)
+      if (path.startsWith('/api/v1/permissions?')) return Promise.resolve(json({ generation: 'gen_42', complete: true, truncated: false, errors: [], decisions: [
+        { capabilityId: 'pods.delete', decision: 'denied', namespace: 'payments', apiGroup: '', resource: 'pods', subresource: '', verb: 'delete', resourceName: 'api-abc', reasonCode: 'OK' },
+        { capabilityId: 'pods.exec.create', decision: 'denied', namespace: 'payments', apiGroup: '', resource: 'pods', subresource: 'exec', verb: 'create', resourceName: 'api-abc', reasonCode: 'OK' },
+        { capabilityId: 'pods.portforward.create', decision: 'allowed', namespace: 'payments', apiGroup: '', resource: 'pods', subresource: 'portforward', verb: 'create', resourceName: 'api-abc', reasonCode: 'OK' },
+      ] }))
+      if (path.startsWith('/api/v1/pods/')) return Promise.resolve(json({ ticket: 'fixture-ticket', websocketUrl: 'ws://127.0.0.1.invalid/exec', protocols: [] }, 200))
+      throw new Error(`Unexpected request: ${path}`)
+    }))
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } })
+    render(wrapper(client, <PodActions detail={pod} selection={selection} />))
+
+    const alerts = await screen.findAllByRole('alert', { name: 'Permission required' })
+    const alert = alerts.find((node) => node.textContent?.includes('create pods/exec'))!
+    expect(alert).toHaveTextContent(/cannot create pods\/exec in namespace payments \(target api-abc\)/)
+    const link = within(alert).getByRole('link')
+    expect(link).toHaveAttribute('href', `/permissions?capabilitySearch=${encodeURIComponent('create pods/exec payments api-abc')}`)
+    expect(within(alert).getByText(/SelfSubjectAccessReview verb="create" resource="pods\/exec" namespace="payments" name="api-abc"/)).toBeInTheDocument()
+  })
+
+  it('a denied scale decision points at the workload scale subresource', async () => {
+    vi.stubGlobal('fetch', vi.fn((input: string | URL | Request) => {
+      const path = String(input)
+      if (path.startsWith('/api/v1/permissions?')) return Promise.resolve(json({ generation: 'gen_42', complete: true, truncated: false, errors: [], decisions: [
+        { capabilityId: 'deployments.restart', decision: 'denied', namespace: 'payments', apiGroup: 'apps', resource: 'deployments', subresource: '', verb: 'delete', resourceName: 'api', reasonCode: 'OK' },
+        { capabilityId: 'deployments.scale', decision: 'denied', namespace: 'payments', apiGroup: 'apps', resource: 'deployments', subresource: 'scale', verb: 'update', resourceName: 'api', reasonCode: 'OK' },
+        { capabilityId: 'deployments.delete', decision: 'denied', namespace: 'payments', apiGroup: 'apps', resource: 'deployments', subresource: '', verb: 'delete', resourceName: 'api', reasonCode: 'OK' },
+      ] }))
+      throw new Error(`Unexpected request: ${path}`)
+    }))
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } })
+    render(wrapper(client, <WorkloadActions detail={workload} selection={selection} />))
+
+    const alerts = await screen.findAllByRole('alert', { name: 'Permission required' })
+    const scaleHint = alerts.find((alert) => alert.textContent?.includes('update apps/deployments/scale'))
+    expect(scaleHint).toBeDefined()
+    expect(scaleHint).toHaveTextContent(/in namespace payments \(target api\)/)
+  })
+
+  it('an inconclusive review never claims denial', async () => {
+    vi.stubGlobal('fetch', vi.fn((input: string | URL | Request) => {
+      const path = String(input)
+      if (path.startsWith('/api/v1/permissions?')) return Promise.resolve(json({ generation: 'gen_42', complete: true, truncated: false, errors: [], decisions: [
+        { capabilityId: 'deployments.restart', decision: 'unknown' },
+        { capabilityId: 'deployments.scale', decision: 'unknown' },
+        { capabilityId: 'deployments.delete', decision: 'unknown' },
+      ] }))
+      throw new Error(`Unexpected request: ${path}`)
+    }))
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } })
+    render(wrapper(client, <WorkloadActions detail={workload} selection={selection} />))
+
+    expect((await screen.findAllByText(/could not be verified; action disabled/)).length).toBeGreaterThanOrEqual(3)
+    expect(screen.queryByRole('alert', { name: 'Permission required' })).not.toBeInTheDocument()
+  })
 })

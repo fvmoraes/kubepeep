@@ -18,6 +18,15 @@ id = "generic-api-key"
     ]
 
     [[rules.allowlists]]
+    description = "Kubernetes APIGroup field with a public Kubernetes API group in the cluster-scoped list hint; not a credential"
+    condition = "AND"
+    regexTarget = "match"
+    regexes = ["apiGroup: 'scheduling\\.k8s\\.io'"]
+    paths = [
+      '^web/src/components/AccessPages\.tsx$',
+    ]
+
+    [[rules.allowlists]]
     description = "RFC 6455 public sample nonce in WebSocket tests"
     condition = "AND"
     regexTarget = "secret"

@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { MemoryRouter, Route, Routes } from 'react-router'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
@@ -85,4 +85,19 @@ describe('Access and administration list controls', () => {
     expect(paths).toHaveLength(beforeClear)
     expect(screen.getByLabelText('Search resources')).toHaveValue('')
   })
+})
+
+it('a denied cluster-scoped list names the exact cluster check', async () => {
+  vi.stubGlobal('fetch', vi.fn((input: string | URL | Request) => {
+    const requested = String(input)
+    if (requested === '/api/v1/preferences') return Promise.resolve(json({ columns: { hidden: {} } }))
+    if (requested === '/api/v1/status') return Promise.resolve(json(selectedStatus()))
+    if (requested === '/api/v1/namespace-scopes/7') return Promise.resolve(json({ namespaces: ['payments'] }))
+    if (requested.startsWith('/api/v1/cluster-roles?')) return new Response(JSON.stringify({ code: 'FORBIDDEN', message: 'ClusterRoles is forbidden.' }), { status: 403, headers: { 'Content-Type': 'application/json' } })
+    throw new Error(`Unexpected request: ${requested}`)
+  }))
+  renderPage(<AccessControlPage />, '/access/cluster-roles', '/access/:tab')
+  const alert = await screen.findByRole('alert', { name: 'Permission required' })
+  expect(alert).toHaveTextContent(/cannot list rbac\.authorization\.k8s\.io\/clusterroles for this cluster-scoped resource/)
+  expect(within(alert).getByText(/SelfSubjectAccessReview verb="list" resource="rbac\.authorization\.k8s\.io\/clusterroles" cluster-scoped/)).toBeInTheDocument()
 })
