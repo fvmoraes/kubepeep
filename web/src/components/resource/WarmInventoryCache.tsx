@@ -30,26 +30,26 @@ export function WarmInventoryCache({ children }: { children: ReactNode }) {
     let stopped = false
     let busy = false
     async function refresh() {
-      if (busy || document.visibilityState === 'hidden') return
+      if (busy) return
       busy = true
       try {
         // Any throttled inventory suspends the whole background cycle: warm
         // refreshes are the definition of inactive work and must never
         // compete with the cluster's Retry-After window.
-        const pressured = recent.current.some((key) => {
+        const pressured = () => recent.current.some((key) => {
           const query = client.getQueryCache().find({ queryKey: key, exact: true })
           if (!query) return false
           const window = throttledWindow(query.state.error)
           return window > 0 && Date.now() - (query.state.errorUpdatedAt ?? 0) < window
         })
-        if (pressured) {
-          recordTraffic('throttled')
-          return
-        }
         // Sequential refresh prevents four background lists competing with
         // the foreground list. React Query deduplicates concurrent requests.
         for (const key of [...recent.current].reverse()) {
-          if (stopped) break
+          if (stopped || document.visibilityState === 'hidden') break
+          if (pressured()) {
+            recordTraffic('throttled')
+            break
+          }
           const query = client.getQueryCache().find({ queryKey: key, exact: true })
           if (!query || query.getObserversCount() > 0 || query.state.data === undefined || query.state.fetchStatus !== 'idle'
             || Date.now() - query.state.dataUpdatedAt < autoRefreshInterval || resourceRefreshInterval(query.state.error) === false) continue

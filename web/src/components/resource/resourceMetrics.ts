@@ -139,7 +139,10 @@ export function useRowMetrics(generation: string | undefined, namespaces: string
         unavailable = unavailable || query.isError
         return
       }
-      unavailable = unavailable || query.isError || response.block.errors.length > 0
+      const { complete, truncated, errors, coverage } = response.block
+      unavailable ||= query.isError || !complete || truncated || errors.length > 0 ||
+        Boolean(coverage && (coverage.completedNamespaces < coverage.requestedNamespaces ||
+          coverage.deniedNamespaces?.length || coverage.failed?.length))
       for (const pod of expirePods(response.block.value.pods, now, next)) {
         metricsByPod.set(`${pod.namespace}/${pod.pod}`, pod)
       }

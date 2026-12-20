@@ -126,10 +126,11 @@ export class APIError extends Error {
 
 /** Retry-After is seconds per HTTP semantics; anything else is ignored. */
 function retryAfterMsFrom(response: ResponseLike): number | undefined {
-  const header = response.headers.get('Retry-After')
-  if (!header || !/^\d+$/.test(header.trim())) return undefined
-  const seconds = Number(header.trim())
-  return seconds > 0 ? seconds * 1_000 : undefined
+  const header = response.headers.get('Retry-After')?.trim()
+  if (!header) return undefined
+  const delay = /^\d+$/.test(header) ? Number(header) * 1_000
+    : header.endsWith(' GMT') ? Date.parse(header) - Date.now() : NaN
+  return Number.isFinite(delay) && delay > 0 ? Math.min(delay, 2_147_483_647) : undefined
 }
 
 // requestIdFrom extracts the backend correlation id (O-04) so support and

@@ -6,6 +6,7 @@ import { describe, expect, it } from 'vitest'
 import { APIError } from '../../api/client'
 import type { CollectionResult } from '../../api/types'
 import { useInfiniteCollection } from './useInfiniteCollection'
+import { resetUXMetrics, trafficCounters } from '../../observability/uxMetrics'
 
 interface Row { name: string }
 
@@ -31,6 +32,20 @@ function wrapper() {
 }
 
 describe('infinite collection authorization identity', () => {
+  it('does not count inactive background refetches as visible traffic', async () => {
+    resetUXMetrics()
+    const client = new QueryClient()
+    const identity = ['resources', 'pods', 'gen-1']
+    const view = renderHook(() => useInfiniteCollection<Row>({
+      identity, filters: '', enabled: true, fetchPage: async () => page('pod'),
+    }), { wrapper: ({ children }) => <QueryClientProvider client={client}>{children}</QueryClientProvider> })
+    await waitFor(() => expect(view.result.current.items).toHaveLength(1))
+    view.unmount()
+    await client.refetchQueries({ queryKey: identity, type: 'inactive' })
+    expect(trafficCounters().visible).toBe(1)
+    client.clear()
+    resetUXMetrics()
+  })
   it('keeps a same-scope placeholder but drops it before another scope or generation loads', async () => {
     const sameScope = deferred<CollectionResult<Row>>()
     const otherScope = deferred<CollectionResult<Row>>()

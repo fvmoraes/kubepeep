@@ -108,6 +108,18 @@ it('suspends every warm-up refresh while a throttled query is inside its Retry-A
   expect(metricCalls().length).toBeGreaterThan(0)
 })
 
+it('stops the current cycle as soon as the tab becomes hidden', async () => {
+  vi.useFakeTimers()
+  const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible')
+  vi.stubGlobal('fetch', vi.fn(async () => {
+    visibility.mockReturnValue('hidden')
+    return new Response('{}')
+  }))
+  seedWarmQueries(mount(true))
+  await vi.advanceTimersByTimeAsync(10_000)
+  expect(metricCalls()).toHaveLength(1)
+})
+
 it('cuts background warm-up traffic by more than the 30% budget across a degraded window', async () => {
   vi.useFakeTimers()
   // Every warm query keeps answering 429 with Retry-After: 30 for the whole window.
@@ -120,6 +132,7 @@ it('cuts background warm-up traffic by more than the 30% budget across a degrade
   // attempts); the budget requires at least a 30% reduction.
   const baseline = (600 / 5) * warmKeys.length
   expect(metricCalls().length).toBeLessThanOrEqual(Math.floor(baseline * 0.7))
+  expect(metricCalls()).toHaveLength(20)
 })
 
 it('reports local background-traffic counters without touching the cluster', async () => {

@@ -30,6 +30,19 @@ function metricCalls() {
 
 
 describe('row metrics', () => {
+  it.each([
+    { truncated: true },
+    { complete: false },
+    { coverage: { requestedNamespaces: 2, completedNamespaces: 1, deniedNamespaces: ['other'], failed: [] } },
+  ])('reports partial coverage even without explicit errors: %j', async (partial) => {
+    const client = new QueryClient()
+    client.setQueryData(['dashboard', 'metrics', 'gen_rows', 'payments'], {
+      block: { ...block([{ namespace: 'payments', pod: 'api', cpuMillicores: 10, containers: [] }]), ...partial },
+    })
+    const view = render(createElement(QueryClientProvider, { client }, createElement(RowProbe, { generation: 'gen_rows', namespaces: ['payments'] })))
+    expect(view.container.textContent).toBe('pending=0 samples=1 values=1 unavailable=true')
+    view.unmount()
+  })
   it('stops waiting on a denied or unavailable collection and shows no sample instead', async () => {
     // Defect 01 at 0.14.0: a failed metrics query kept its namespaces in the
     // pending set forever, so every affected Pod row rendered 'Collecting…'

@@ -140,6 +140,20 @@ describe('local API client security boundary', () => {
   })
 })
 
+it('honors an HTTP date in Retry-After', async () => {
+  const now = Date.UTC(2026, 11, 20, 12)
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(now)
+  try {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('{"code":"RATE_LIMITED"}', {
+      status: 429, headers: { 'Content-Type': 'application/json', 'Retry-After': new Date(now + 30_000).toUTCString() },
+    })))
+    await expect(getStatus()).rejects.toMatchObject({ retryAfterMs: 30_000 })
+  } finally {
+    clock.mockRestore()
+    vi.unstubAllGlobals()
+  }
+})
+
 it('carries Retry-After from a 429 answer into the API error budget', async () => {
   vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ code: 'RATE_LIMITED', message: 'The cluster is throttling requests.' }), { status: 429, headers: { 'Content-Type': 'application/json', 'Retry-After': '30' } })))
   let thrown: unknown = null

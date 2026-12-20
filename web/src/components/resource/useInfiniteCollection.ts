@@ -26,9 +26,9 @@ export function useInfiniteCollection<T>(options: {
   const query = useInfiniteQuery({
     queryKey,
     initialPageParam: '',
-    queryFn: ({ pageParam, signal }) => {
+    queryFn: ({ pageParam, signal, client, queryKey }) => {
       const prefetch = pageParam !== '' && prefetchCursorRef.current === pageParam
-      if (!prefetch) recordTraffic('visible')
+      if (!prefetch && client.getQueryCache().find({ queryKey, exact: true })?.getObserversCount()) recordTraffic('visible')
       return options.fetchPage(pageParam, signal, prefetch, focus ? { fieldSelector: `metadata.name=${focus.name}` } : {})
     },
     getNextPageParam: (lastPage) => lastPage.page.next || undefined,
