@@ -333,9 +333,27 @@ export interface DiagnosticFinding {
 	nextCheck?: string
 }
 
+export type DiagnosticRunState = 'queued' | 'collecting' | 'evaluating' | 'complete' | 'partial' | 'cancelled' | 'failed'
+
+export interface DiagnosticRun {
+	id: string
+	mode: 'Resource' | 'Environment'
+	target: { kind: string; namespace: string; name: string }
+	generation: string
+	context: string
+	clusterProfileId: number
+	rulesVersion: string
+	state: DiagnosticRunState
+	revision: number
+	createdAt: string
+	deadline: string
+	findings?: DiagnosticFinding[]
+	partial: boolean
+}
+
 export interface LocalInvestigationResult {
 	investigation: Investigation
-	findings: DiagnosticFinding[]
+	run: DiagnosticRun
 }
 
 export interface LatencyPercentiles {

@@ -166,10 +166,15 @@ func TestDiagnoseReturnsGroupsAndFindingsFromCachedIndexWithoutExtraReads(t *tes
 	if value.Investigation.Target.UID != "uid-api" {
 		t.Fatalf("target must carry UID: %#v", value.Investigation.Target)
 	}
-	if len(value.Findings) != 2 {
-		t.Fatalf("expected W2 and C3 findings scoped to portal: %#v", value.Findings)
+	if value.Run.State != "complete" || value.Run.ID == "" || value.Run.Generation != "gen-5" {
+		t.Fatalf("run must complete with an opaque id and binding: %#v", value.Run)
 	}
-	for _, finding := range value.Findings {
+	// Neighborhood scoping keeps the target's W2 finding; the unreferenced
+	// ConfigMap orphan is outside the two hops and excluded.
+	if len(value.Run.Findings) != 1 || value.Run.Findings[0].Subject.Name != "api" || value.Run.Findings[0].Rule != "W2" {
+		t.Fatalf("expected the neighborhood-scoped W2 finding: %#v", value.Run.Findings)
+	}
+	for _, finding := range value.Run.Findings {
 		if finding.Subject.Namespace != "portal" {
 			t.Fatalf("finding outside target namespace: %#v", finding)
 		}
@@ -211,6 +216,49 @@ func TestNilDiagnoseReturnsUnavailable(t *testing.T) {
 	t.Parallel()
 	response := httptest.NewRecorder()
 	(*InvestigationHandler)(nil).Diagnose(response, diagnosePOST(`{"kind":"Pod","namespace":"portal","name":"api"}`))
+	if response.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+}
+
+func TestCancelTerminalOrUnknownRunConflicts(t *testing.T) {
+	t.Parallel()
+	desired, available := int64(3), int64(0)
+	service := investigationServiceStub{index: resourcecore.LocalIndexSnapshot{
+		Coverage:  []resourcecore.IndexCoverage{{Topic: resourcecore.TopicWorkloads, State: resourcecore.CacheStateFresh, Complete: true}},
+		Resources: []resourcecore.IndexedResource{{Kind: "Deployment", Namespace: "portal", Name: "api", UID: "uid-api"}},
+		Workloads: []resourcecore.WorkloadDTO{{Namespace: "portal", Kind: "Deployment", Name: "api", UID: "uid-api", Desired: &desired, Available: &available}},
+	}}
+	handler := NewInvestigation(service, phaseFiveSelection())
+	started := httptest.NewRecorder()
+	handler.Diagnose(started, diagnosePOST(`{"kind":"Deployment","namespace":"portal","name":"api"}`))
+	var value diagnoseResponse
+	if err := json.Unmarshal(started.Body.Bytes(), &value); err != nil {
+		t.Fatal(err)
+	}
+
+	cancel := func(id string) *httptest.ResponseRecorder {
+		request := httptest.NewRequest(http.MethodPost, "/api/v1/investigations/"+id+"/cancel", nil)
+		request.SetPathValue("id", id)
+		response := httptest.NewRecorder()
+		handler.Cancel(response, request)
+		return response
+	}
+	// A synchronously completed local run is terminal: cancel conflicts.
+	if response := cancel(value.Run.ID); response.Code != http.StatusConflict {
+		t.Fatalf("terminal cancel status=%d body=%s", response.Code, response.Body.String())
+	}
+	if response := cancel("run_unknown"); response.Code != http.StatusConflict {
+		t.Fatalf("unknown cancel status=%d body=%s", response.Code, response.Body.String())
+	}
+}
+
+func TestNilCancelReturnsUnavailable(t *testing.T) {
+	t.Parallel()
+	request := httptest.NewRequest(http.MethodPost, "/api/v1/investigations/run_x/cancel", nil)
+	request.SetPathValue("id", "run_x")
+	response := httptest.NewRecorder()
+	(*InvestigationHandler)(nil).Cancel(response, request)
 	if response.Code != http.StatusServiceUnavailable {
 		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
 	}

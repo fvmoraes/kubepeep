@@ -169,8 +169,8 @@ it('carries Retry-After from a 429 answer into the API error budget', async () =
 })
 
 describe('runLocalInvestigation', () => {
-	it('posts a validated target with the session CSRF nonce and returns groups plus findings', async () => {
-		const payload = { investigation: { target: { kind: 'Deployment', namespace: 'portal', name: 'api', uid: 'uid-api' }, ownerChain: [], pods: [], services: [], endpointSlices: [], configMaps: [], pvcs: [], events: [], coverage: [] }, findings: [{ rule: 'W2', subject: { kind: 'Deployment', namespace: 'portal', name: 'api', uid: 'uid-api' }, code: 'ReplicasUnavailable', certainty: 'Confirmed', impact: 'Critical' }] }
+	it('posts a validated target with the session CSRF nonce and returns groups plus a run', async () => {
+		const payload = { investigation: { target: { kind: 'Deployment', namespace: 'portal', name: 'api', uid: 'uid-api' }, ownerChain: [], pods: [], services: [], endpointSlices: [], configMaps: [], pvcs: [], events: [], coverage: [] }, run: { id: 'run_x', mode: 'Resource', target: { kind: 'Deployment', namespace: 'portal', name: 'api' }, generation: 'gen', context: 'dev', clusterProfileId: 1, rulesVersion: 'v1', state: 'complete', revision: 4, createdAt: '2026-12-20T00:00:00Z', deadline: '2026-12-20T00:00:10Z', partial: false, findings: [{ rule: 'W2', subject: { kind: 'Deployment', namespace: 'portal', name: 'api', uid: 'uid-api' }, code: 'ReplicasUnavailable', certainty: 'Confirmed', impact: 'Critical' }] } }
 		const fetch = vi.fn().mockResolvedValue(new Response(JSON.stringify(payload), { status: 200, headers: { 'Content-Type': 'application/json' } }))
 		vi.stubGlobal('fetch', fetch)
 
@@ -181,6 +181,7 @@ describe('runLocalInvestigation', () => {
 		expect(fetch.mock.calls[0][1].headers).toMatchObject({ 'Content-Type': 'application/json', 'X-KubePeep-CSRF': 'nonce' })
 		expect(JSON.parse(fetch.mock.calls[0][1].body)).toEqual({ kind: 'Deployment', namespace: 'portal', name: 'api' })
 		expect(result.investigation.target.uid).toBe('uid-api')
-		expect(result.findings[0].certainty).toBe('Confirmed')
+		expect(result.run.state).toBe('complete')
+		expect(result.run.findings?.[0].certainty).toBe('Confirmed')
 	})
 })

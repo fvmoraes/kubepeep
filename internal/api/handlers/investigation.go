@@ -19,12 +19,13 @@ type InvestigationService interface {
 }
 
 type InvestigationHandler struct {
-	service   InvestigationService
-	selection SelectionReader
+	service     InvestigationService
+	selection   SelectionReader
+	coordinator *diagnostic.Coordinator
 }
 
 func NewInvestigation(service InvestigationService, selection SelectionReader) *InvestigationHandler {
-	return &InvestigationHandler{service: service, selection: selection}
+	return &InvestigationHandler{service: service, selection: selection, coordinator: diagnostic.NewCoordinator("", time.Now, nil)}
 }
 
 func (handler *InvestigationHandler) Get(w http.ResponseWriter, r *http.Request) {
@@ -77,18 +78,19 @@ type diagnoseRequest struct {
 	Name      string `json:"name"`
 }
 
-// diagnoseResponse preserves the seven investigation groups and adds the
-// deterministic six-state findings. Both come from the cached local index, so
-// opening the expanded investigation performs no extra Kubernetes read.
+// diagnoseResponse preserves the seven investigation groups and adds the local
+// run (state, opaque id, revision and the six-state findings scoped to the
+// target neighborhood). Both come from the cached local index, so opening the
+// expanded investigation performs no extra Kubernetes read.
 type diagnoseResponse struct {
 	Investigation resourcecore.Investigation `json:"investigation"`
-	Findings      []diagnostic.Finding       `json:"findings"`
+	Run           diagnostic.Run             `json:"run"`
 }
 
 // Diagnose runs the local Resource investigation: the existing seven groups
-// plus the deterministic diagnostic findings scoped to the target namespace.
-// It is a local control (POST) protected by the shared browser security chain;
-// it never mutates Kubernetes and never reads beyond the cached index.
+// plus a deterministic run whose findings are scoped to the target's two-hop
+// neighborhood. It is a local control (POST) protected by the shared browser
+// security chain; it never mutates Kubernetes and never reads beyond the cache.
 func (handler *InvestigationHandler) Diagnose(w http.ResponseWriter, r *http.Request) {
 	if handler == nil || handler.service == nil || handler.selection == nil {
 		api.WriteError(w, r, api.NewHTTPError(http.StatusServiceUnavailable, api.CodeFeatureUnavailable, "The local investigation index is unavailable.", nil, nil))
@@ -111,14 +113,39 @@ func (handler *InvestigationHandler) Diagnose(w http.ResponseWriter, r *http.Req
 	}
 	index := handler.service.LocalIndex(binding.Generation, resolution.Namespaces)
 	investigation := index.Investigate(kind, namespace, name)
-	findings := diagnostic.Evaluate(diagnostic.Input{Index: index, Now: time.Now().UTC()})
-	scoped := make([]diagnostic.Finding, 0, len(findings))
-	for _, finding := range findings {
-		if finding.Subject.Namespace == namespace {
-			scoped = append(scoped, finding)
-		}
+	handler.coordinator.DiscardGeneration(binding.Generation)
+	run, err := handler.coordinator.Start(diagnostic.RunTarget{Kind: kind, Namespace: namespace, Name: name}, binding.Context, binding.ClusterProfileID, index, investigation, diagnostic.Budget{})
+	if err != nil {
+		api.WriteError(w, r, api.NewHTTPError(http.StatusBadRequest, api.CodeValidationFailed, "The investigation run could not be started.", nil, nil))
+		return
 	}
-	handler.writeCurrent(w, r, binding, diagnoseResponse{Investigation: investigation, Findings: scoped})
+	handler.writeCurrent(w, r, binding, diagnoseResponse{Investigation: investigation, Run: *run})
+}
+
+// Cancel idempotently cancels a local run. A terminal or unknown run yields 409
+// so the caller knows nothing changed; cancellation never recovers sent bytes.
+func (handler *InvestigationHandler) Cancel(w http.ResponseWriter, r *http.Request) {
+	if handler == nil || handler.selection == nil {
+		api.WriteError(w, r, api.NewHTTPError(http.StatusServiceUnavailable, api.CodeFeatureUnavailable, "The local investigation index is unavailable.", nil, nil))
+		return
+	}
+	binding, _ := handler.selection.Snapshot()
+	if binding.Generation == "" {
+		api.WriteError(w, r, api.NewHTTPError(http.StatusServiceUnavailable, api.CodeFeatureUnavailable, "The local investigation index is unavailable.", nil, nil))
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		api.WriteError(w, r, api.NewHTTPError(http.StatusBadRequest, api.CodeValidationFailed, "The investigation run id is required.", nil, nil))
+		return
+	}
+	handler.coordinator.DiscardGeneration(binding.Generation)
+	if !handler.coordinator.Cancel(id) {
+		api.WriteError(w, r, api.NewHTTPError(http.StatusConflict, api.CodeGenerationChanged, "The investigation run is already terminal or unknown.", nil, nil))
+		return
+	}
+	run, _ := handler.coordinator.Get(id)
+	handler.writeCurrent(w, r, binding, run)
 }
 
 func (handler *InvestigationHandler) writeCurrent(w http.ResponseWriter, r *http.Request, binding namespaces.SelectionBinding, value any) {
