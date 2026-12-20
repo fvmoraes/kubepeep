@@ -878,3 +878,32 @@ func TestResiliencePDBNoMarginIsPotentialNeverConfirmed(t *testing.T) {
 		t.Fatal("PDB expecting no pods must not produce a finding")
 	}
 }
+
+func TestHPAScalingInactiveAndLimitedArePotential(t *testing.T) {
+	t.Parallel()
+	index := resources.LocalIndexSnapshot{
+		Generation: "gen",
+		HPAs: []resources.HorizontalPodAutoscalerDTO{
+			{Namespace: "portal", Name: "inactive", Conditions: []resources.ConditionDTO{{Type: "ScalingActive", Status: "False"}}},
+			{Namespace: "portal", Name: "limited", Conditions: []resources.ConditionDTO{{Type: "ScalingLimited", Status: "True"}}},
+			{Namespace: "portal", Name: "healthy", Conditions: []resources.ConditionDTO{{Type: "ScalingActive", Status: "True"}}},
+			{Namespace: "portal", Name: "both", Conditions: []resources.ConditionDTO{{Type: "ScalingLimited", Status: "True"}, {Type: "ScalingActive", Status: "False"}}},
+		},
+	}
+	got := Evaluate(Input{Index: index})
+	inactive := find(got, "W5", "inactive")
+	if inactive == nil || inactive.Certainty != Potential || inactive.Impact != Warning || inactive.Code != "ScalingInactive" || inactive.Domain != DomainWorkload {
+		t.Fatalf("ScalingActive=False must be Potential/Warning/Workload (metrics absence is never zero): %#v", inactive)
+	}
+	limited := find(got, "W5", "limited")
+	if limited == nil || limited.Certainty != Potential || limited.Code != "ScalingLimited" {
+		t.Fatalf("ScalingLimited=True must be Potential (cap may be intentional): %#v", limited)
+	}
+	if find(got, "W5", "healthy") != nil {
+		t.Fatal("healthy HPA must not produce a finding")
+	}
+	both := find(got, "W5", "both")
+	if both == nil || both.Code != "ScalingInactive" {
+		t.Fatalf("inactive must take priority over limited (one finding per HPA): %#v", both)
+	}
+}

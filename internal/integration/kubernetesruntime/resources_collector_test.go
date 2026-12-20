@@ -369,3 +369,65 @@ func TestCollectorPDBSkippedWhenBudgetExhausted(t *testing.T) {
 		t.Fatalf("PDB collection must be skipped at the ceiling: calls=%d %#v err=%v", calls, result, err)
 	}
 }
+
+func hpaCollector(listHPAs func(context.Context) (resources.ListResult[resources.HorizontalPodAutoscalerDTO], error)) *environmentCollector {
+	c := fastCollector(func(context.Context, diagnostic.PendingRef) error { return nil })
+	c.listHPAs = listHPAs
+	return c
+}
+
+func TestCollectorCollectsHPAsWithinBudget(t *testing.T) {
+	t.Parallel()
+	c := hpaCollector(func(context.Context) (resources.ListResult[resources.HorizontalPodAutoscalerDTO], error) {
+		return resources.ListResult[resources.HorizontalPodAutoscalerDTO]{Items: []resources.HorizontalPodAutoscalerDTO{{Namespace: "portal", Name: "api"}}, Page: resources.PageDTO{Complete: true}}, nil
+	})
+	result, err := c.Collect(context.Background(), diagnostic.CollectRequest{MaxOperations: 120, CollectHPAs: true}, func(diagnostic.CollectProgress) {})
+	if err != nil || len(result.HPAs) != 1 || result.Operations != 1 || result.Partial {
+		t.Fatalf("HPA collection wrong: %#v err=%v", result, err)
+	}
+}
+
+func TestCollectorHPAUnauthorizedAborts(t *testing.T) {
+	t.Parallel()
+	c := hpaCollector(func(context.Context) (resources.ListResult[resources.HorizontalPodAutoscalerDTO], error) {
+		return resources.ListResult[resources.HorizontalPodAutoscalerDTO]{}, unauthorizedErr()
+	})
+	if _, err := c.Collect(context.Background(), diagnostic.CollectRequest{MaxOperations: 120, CollectHPAs: true}, func(diagnostic.CollectProgress) {}); err == nil {
+		t.Fatal("401 on HPA collection must abort")
+	}
+}
+
+func TestCollectorHPARateLimitStopsPartial(t *testing.T) {
+	t.Parallel()
+	c := hpaCollector(func(context.Context) (resources.ListResult[resources.HorizontalPodAutoscalerDTO], error) {
+		return resources.ListResult[resources.HorizontalPodAutoscalerDTO]{}, resources.NewRateLimitedError(5*time.Second, nil)
+	})
+	result, err := c.Collect(context.Background(), diagnostic.CollectRequest{MaxOperations: 120, CollectHPAs: true}, func(diagnostic.CollectProgress) {})
+	if err != nil || !result.Partial || len(result.HPAs) != 0 {
+		t.Fatalf("429 must stop partial: %#v err=%v", result, err)
+	}
+}
+
+func TestCollectorHPAForbiddenLeavesUncollected(t *testing.T) {
+	t.Parallel()
+	c := hpaCollector(func(context.Context) (resources.ListResult[resources.HorizontalPodAutoscalerDTO], error) {
+		return resources.ListResult[resources.HorizontalPodAutoscalerDTO]{}, forbiddenErr()
+	})
+	result, err := c.Collect(context.Background(), diagnostic.CollectRequest{MaxOperations: 120, CollectHPAs: true}, func(diagnostic.CollectProgress) {})
+	if err != nil || len(result.HPAs) != 0 || result.Partial {
+		t.Fatalf("403 must leave HPAs uncollected: %#v err=%v", result, err)
+	}
+}
+
+func TestCollectorHPASkippedWhenBudgetExhausted(t *testing.T) {
+	t.Parallel()
+	calls := 0
+	c := hpaCollector(func(context.Context) (resources.ListResult[resources.HorizontalPodAutoscalerDTO], error) {
+		calls++
+		return resources.ListResult[resources.HorizontalPodAutoscalerDTO]{}, nil
+	})
+	result, err := c.Collect(context.Background(), diagnostic.CollectRequest{MaxOperations: 1, CollectHPAs: true, PendingRefs: []diagnostic.PendingRef{ref("ConfigMap", "a")}}, func(diagnostic.CollectProgress) {})
+	if err != nil || calls != 0 || len(result.HPAs) != 0 {
+		t.Fatalf("HPA collection must be skipped at the ceiling: calls=%d %#v err=%v", calls, result, err)
+	}
+}

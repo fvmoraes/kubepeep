@@ -292,3 +292,20 @@ func TestAsyncCollectionMergesCollectedPDBsIntoResilience(t *testing.T) {
 		t.Fatalf("collected restrictive PDB must produce an E2 Potential finding: %#v", done.Findings)
 	}
 }
+
+func TestAsyncCollectionMergesCollectedHPAsIntoScaling(t *testing.T) {
+	collector := &fakeCollector{result: CollectResult{
+		Operations: 1,
+		HPAs:       []resources.HorizontalPodAutoscalerDTO{{Namespace: "portal", Name: "inactive", Conditions: []resources.ConditionDTO{{Type: "ScalingActive", Status: "False"}}}},
+	}}
+	c := NewCoordinator("gen", time.Now, nil)
+	run, err := c.StartEnvironmentAsync(context.Background(), "dev", 1, resources.LocalIndexSnapshot{Generation: "gen"}, collector, Budget{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := waitForDone(t, c, run.ID)
+	finding := find(done.Findings, "W5", "inactive")
+	if finding == nil || finding.Certainty != Potential || finding.Domain != DomainWorkload {
+		t.Fatalf("collected inactive HPA must produce a W5 Potential finding: %#v", done.Findings)
+	}
+}

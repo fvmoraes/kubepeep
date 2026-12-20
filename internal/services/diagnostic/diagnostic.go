@@ -163,6 +163,7 @@ func Evaluate(input Input) []Finding {
 	findings = append(findings, engine.claimConsumers()...)
 	findings = append(findings, engine.storageInventory()...)
 	findings = append(findings, engine.resilience()...)
+	findings = append(findings, engine.hpaScaling()...)
 	for i := range findings {
 		findings[i].Domain = ruleDomain(findings[i].Rule)
 	}
@@ -836,6 +837,35 @@ func (e engine) resilience() []Finding {
 	for _, pdb := range e.input.Index.PDBs {
 		if pdb.DisruptionsAllowed == 0 && pdb.ExpectedPods > 0 {
 			findings = append(findings, Finding{Rule: "E2", Subject: Subject{Kind: "PodDisruptionBudget", Namespace: pdb.Namespace, Name: pdb.Name}, Code: "NoDisruptionMargin", Certainty: Potential, Impact: Warning, Evidence: []string{"DisruptionsAllowedZero"}, NextCheck: "GetPDB"})
+		}
+	}
+	return findings
+}
+
+// hpaScaling projects W5 from supplemental HPA collection. A ScalingActive=False
+// condition is a Potential scaling risk (the metrics source may be unavailable;
+// absence of Metrics Server or a 503 is never treated as zero, so it is never
+// Confirmed). A ScalingLimited=True condition means the HPA is at its cap, which
+// may be intentional, so it is also Potential. At most one finding per HPA
+// (inactive takes priority); without collected HPAs nothing is inferred.
+func (e engine) hpaScaling() []Finding {
+	var findings []Finding
+	for _, hpa := range e.input.Index.HPAs {
+		inactive, limited := false, false
+		for _, condition := range hpa.Conditions {
+			if condition.Type == "ScalingActive" && condition.Status == "False" {
+				inactive = true
+			}
+			if condition.Type == "ScalingLimited" && condition.Status == "True" {
+				limited = true
+			}
+		}
+		subject := Subject{Kind: "HorizontalPodAutoscaler", Namespace: hpa.Namespace, Name: hpa.Name}
+		switch {
+		case inactive:
+			findings = append(findings, Finding{Rule: "W5", Subject: subject, Code: "ScalingInactive", Certainty: Potential, Impact: Warning, Evidence: []string{"ScalingActiveFalse"}, Gaps: []string{"MetricsSourceUnverified"}, NextCheck: "GetHPA"})
+		case limited:
+			findings = append(findings, Finding{Rule: "W5", Subject: subject, Code: "ScalingLimited", Certainty: Potential, Impact: Warning, Evidence: []string{"ScalingLimitedTrue"}, NextCheck: "GetHPA"})
 		}
 	}
 	return findings

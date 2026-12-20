@@ -52,6 +52,9 @@ type LocalIndexSnapshot struct {
 	// PDBs holds supplemental PodDisruptionBudgets collected for E2. Empty for
 	// synchronous local runs.
 	PDBs []PodDisruptionBudgetDTO `json:"-"`
+	// HPAs holds supplemental HorizontalPodAutoscalers collected for W5. Empty for
+	// synchronous local runs.
+	HPAs []HorizontalPodAutoscalerDTO `json:"-"`
 }
 
 type Investigation struct {

@@ -30,6 +30,8 @@ type environmentCollector struct {
 	listPVs func(ctx context.Context) (resources.ListResult[resources.PersistentVolumeDTO], error)
 	// listPDBs performs the authorized bounded PDB list for E2. Injectable for tests.
 	listPDBs func(ctx context.Context) (resources.ListResult[resources.PodDisruptionBudgetDTO], error)
+	// listHPAs performs the authorized bounded HPA list for W5. Injectable for tests.
+	listHPAs func(ctx context.Context) (resources.ListResult[resources.HorizontalPodAutoscalerDTO], error)
 }
 
 // EnvironmentCollector returns the async Environment collector bound to a fixed
@@ -44,6 +46,9 @@ func (backend *ResourceBackend) EnvironmentCollector(binding namespaces.Selectio
 	}
 	collector.listPDBs = func(ctx context.Context) (resources.ListResult[resources.PodDisruptionBudgetDTO], error) {
 		return backend.ListPDBs(ctx, binding, resolution, resources.ListOptions{Limit: 100}, nil)
+	}
+	collector.listHPAs = func(ctx context.Context) (resources.ListResult[resources.HorizontalPodAutoscalerDTO], error) {
+		return backend.ListHPAs(ctx, binding, resolution, resources.ListOptions{Limit: 100}, nil)
 	}
 	return collector
 }
@@ -137,6 +142,26 @@ func (c *environmentCollector) Collect(ctx context.Context, request diagnostic.C
 			Operations: result.Operations, Domain: diagnostic.DomainWorkload,
 		})
 	}
+	if request.CollectHPAs && result.Operations < request.MaxOperations && ctx.Err() == nil {
+		if err := c.limiter.Wait(ctx); err != nil {
+			return result, err
+		}
+		result.Operations++
+		callCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		hpas, stop, err := c.collectHPAs(callCtx)
+		cancel()
+		if err != nil {
+			return result, err
+		}
+		if stop {
+			result.Partial = true
+		}
+		result.HPAs = append(result.HPAs, hpas...)
+		progress(diagnostic.CollectProgress{
+			Collected: total, Pending: 0, Denied: denied,
+			Operations: result.Operations, Domain: diagnostic.DomainWorkload,
+		})
+	}
 	return result, nil
 }
 
@@ -167,6 +192,27 @@ func (c *environmentCollector) collectPersistentVolumes(ctx context.Context) ([]
 // incomplete rather than inferring absence.
 func (c *environmentCollector) collectPDBs(ctx context.Context) ([]resources.PodDisruptionBudgetDTO, bool, error) {
 	result, err := c.listPDBs(ctx)
+	if err != nil {
+		switch resources.ErrorCodeOf(err) {
+		case resources.CodeAuthenticationUnavailable:
+			return nil, false, err
+		case resources.CodeRateLimited:
+			return nil, true, nil
+		case resources.CodeForbidden:
+			return nil, false, nil
+		default:
+			return nil, true, nil
+		}
+	}
+	return result.Items, !result.Page.Complete || result.Page.Truncated, nil
+}
+
+// collectHPAs lists HorizontalPodAutoscalers through the authorized collection
+// path within a bounded page. Same error contract as PV/PDB collection: 401
+// aborts, 429 or a truncated page stops (partial), 403 leaves HPAs uncollected so
+// W5 stays silent rather than inferring absence.
+func (c *environmentCollector) collectHPAs(ctx context.Context) ([]resources.HorizontalPodAutoscalerDTO, bool, error) {
+	result, err := c.listHPAs(ctx)
 	if err != nil {
 		switch resources.ErrorCodeOf(err) {
 		case resources.CodeAuthenticationUnavailable:

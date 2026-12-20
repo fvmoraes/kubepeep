@@ -66,6 +66,9 @@ type CollectRequest struct {
 	// CollectPDBs requests supplemental PodDisruptionBudget collection for the E2
 	// resilience rules, within the same operation budget.
 	CollectPDBs bool
+	// CollectHPAs requests supplemental HorizontalPodAutoscaler collection for the
+	// W5 scaling rules, within the same operation budget.
+	CollectHPAs bool
 }
 
 // CollectResult carries verification outcomes and accounting. Denied lists
@@ -81,6 +84,8 @@ type CollectResult struct {
 	PVs []resources.PersistentVolumeDTO
 	// PDBs holds supplemental PodDisruptionBudgets collected for E2.
 	PDBs []resources.PodDisruptionBudgetDTO
+	// HPAs holds supplemental HorizontalPodAutoscalers collected for W5.
+	HPAs []resources.HorizontalPodAutoscalerDTO
 }
 
 // Collector performs bounded, authorized collection beyond the cached index. It
@@ -178,6 +183,7 @@ func (c *Coordinator) driveCollection(ctx context.Context, run *Run, index resou
 		MaxOperations: budget.MaxOperations, PendingRefs: pendingConfigRefs(index),
 		CollectPersistentVolumes: true,
 		CollectPDBs:              true,
+		CollectHPAs:              true,
 	}
 	progress := func(p CollectProgress) {
 		c.mu.Lock()
@@ -204,6 +210,9 @@ func (c *Coordinator) driveCollection(ctx context.Context, run *Run, index resou
 	}
 	if len(result.PDBs) > 0 {
 		index.PDBs = append(index.PDBs, result.PDBs...)
+	}
+	if len(result.HPAs) > 0 {
+		index.HPAs = append(index.HPAs, result.HPAs...)
 	}
 	findings := Evaluate(Input{Index: index, Now: c.now().UTC(), Denied: result.Denied})
 	findings = applyVerifications(findings, result.Verifications)
