@@ -1020,3 +1020,31 @@ func TestGatewayConditionsArePotentialNeverConfirmed(t *testing.T) {
 		t.Fatal("accepted Gateway must not produce a finding")
 	}
 }
+
+func TestQuotaNearLimitIsPotentialNeverConfirmed(t *testing.T) {
+	t.Parallel()
+	index := resources.LocalIndexSnapshot{
+		Generation: "gen",
+		ResourceQuotas: []resources.ResourceQuotaDTO{
+			{Namespace: "portal", Name: "tight", Hard: map[string]string{"pods": "10"}, Used: map[string]string{"pods": "9"}},
+			{Namespace: "portal", Name: "ok", Hard: map[string]string{"pods": "10"}, Used: map[string]string{"pods": "5"}},
+			{Namespace: "portal", Name: "mem", Hard: map[string]string{"memory": "1Gi"}, Used: map[string]string{"memory": "950Mi"}},
+			{Namespace: "portal", Name: "zero", Hard: map[string]string{"pods": "0"}, Used: map[string]string{"pods": "0"}},
+		},
+	}
+	got := Evaluate(Input{Index: index})
+	tight := find(got, "E2", "tight")
+	if tight == nil || tight.Certainty != Potential || tight.Impact != Warning || tight.Code != "QuotaNearLimit" || tight.Domain != DomainWorkload {
+		t.Fatalf("quota at 90%% must be Potential/Warning/Workload (usage fluctuates, never Confirmed): %#v", tight)
+	}
+	mem := find(got, "E2", "mem")
+	if mem == nil || mem.Certainty != Potential {
+		t.Fatalf("memory quota near limit must be Potential (Kubernetes quantity parsing): %#v", mem)
+	}
+	if find(got, "E2", "ok") != nil {
+		t.Fatal("quota well below the limit must not be flagged")
+	}
+	if find(got, "E2", "zero") != nil {
+		t.Fatal("zero-hard quota must be skipped")
+	}
+}

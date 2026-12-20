@@ -72,6 +72,9 @@ type CollectRequest struct {
 	// CollectGateways requests supplemental Gateway API collection for the N3
 	// route/gateway rules, within the same operation budget.
 	CollectGateways bool
+	// CollectResourceQuotas requests supplemental ResourceQuota collection for the
+	// E2 resilience rules, within the same operation budget.
+	CollectResourceQuotas bool
 }
 
 // CollectResult carries verification outcomes and accounting. Denied lists
@@ -91,6 +94,8 @@ type CollectResult struct {
 	HPAs []resources.HorizontalPodAutoscalerDTO
 	// Gateways holds supplemental Gateway API resources collected for N3.
 	Gateways []resources.GatewayDTO
+	// ResourceQuotas holds supplemental ResourceQuotas collected for E2.
+	ResourceQuotas []resources.ResourceQuotaDTO
 }
 
 // Collector performs bounded, authorized collection beyond the cached index. It
@@ -190,6 +195,7 @@ func (c *Coordinator) driveCollection(ctx context.Context, run *Run, index resou
 		CollectPDBs:              true,
 		CollectHPAs:              true,
 		CollectGateways:          true,
+		CollectResourceQuotas:    true,
 	}
 	progress := func(p CollectProgress) {
 		c.mu.Lock()
@@ -222,6 +228,9 @@ func (c *Coordinator) driveCollection(ctx context.Context, run *Run, index resou
 	}
 	if len(result.Gateways) > 0 {
 		index.Gateways = append(index.Gateways, result.Gateways...)
+	}
+	if len(result.ResourceQuotas) > 0 {
+		index.ResourceQuotas = append(index.ResourceQuotas, result.ResourceQuotas...)
 	}
 	findings := Evaluate(Input{Index: index, Now: c.now().UTC(), Denied: result.Denied})
 	findings = applyVerifications(findings, result.Verifications)

@@ -60,6 +60,9 @@ type LocalIndexSnapshot struct {
 	// Gateways holds supplemental Gateway API resources collected for N3. Empty
 	// for synchronous local runs.
 	Gateways []GatewayDTO `json:"-"`
+	// ResourceQuotas holds supplemental ResourceQuotas collected for E2. Empty for
+	// synchronous local runs.
+	ResourceQuotas []ResourceQuotaDTO `json:"-"`
 }
 
 type Investigation struct {

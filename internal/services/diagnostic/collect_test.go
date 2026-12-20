@@ -326,3 +326,20 @@ func TestAsyncCollectionMergesCollectedGatewaysIntoConditions(t *testing.T) {
 		t.Fatalf("collected not-accepted Gateway must produce an N3 Potential finding: %#v", done.Findings)
 	}
 }
+
+func TestAsyncCollectionMergesCollectedQuotasIntoResilience(t *testing.T) {
+	collector := &fakeCollector{result: CollectResult{
+		Operations:     1,
+		ResourceQuotas: []resources.ResourceQuotaDTO{{Namespace: "portal", Name: "tight", Hard: map[string]string{"pods": "10"}, Used: map[string]string{"pods": "10"}}},
+	}}
+	c := NewCoordinator("gen", time.Now, nil)
+	run, err := c.StartEnvironmentAsync(context.Background(), "dev", 1, resources.LocalIndexSnapshot{Generation: "gen"}, collector, Budget{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := waitForDone(t, c, run.ID)
+	finding := find(done.Findings, "E2", "tight")
+	if finding == nil || finding.Certainty != Potential || finding.Domain != DomainWorkload {
+		t.Fatalf("collected near-limit quota must produce an E2 Potential finding: %#v", done.Findings)
+	}
+}

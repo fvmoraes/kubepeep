@@ -34,6 +34,8 @@ type environmentCollector struct {
 	listHPAs func(ctx context.Context) (resources.ListResult[resources.HorizontalPodAutoscalerDTO], error)
 	// listGateways performs the authorized bounded Gateway list for N3. Injectable for tests.
 	listGateways func(ctx context.Context) (resources.ListResult[resources.GatewayDTO], error)
+	// listResourceQuotas performs the authorized bounded ResourceQuota list for E2. Injectable for tests.
+	listResourceQuotas func(ctx context.Context) (resources.ListResult[resources.ResourceQuotaDTO], error)
 }
 
 // EnvironmentCollector returns the async Environment collector bound to a fixed
@@ -54,6 +56,9 @@ func (backend *ResourceBackend) EnvironmentCollector(binding namespaces.Selectio
 	}
 	collector.listGateways = func(ctx context.Context) (resources.ListResult[resources.GatewayDTO], error) {
 		return backend.ListGatewayResources(ctx, binding, resolution, "gateways", resources.ListOptions{Limit: 100}, nil)
+	}
+	collector.listResourceQuotas = func(ctx context.Context) (resources.ListResult[resources.ResourceQuotaDTO], error) {
+		return backend.ListResourceQuotas(ctx, binding, resolution, resources.ListOptions{Limit: 100}, nil)
 	}
 	return collector
 }
@@ -187,6 +192,26 @@ func (c *environmentCollector) Collect(ctx context.Context, request diagnostic.C
 			Operations: result.Operations, Domain: diagnostic.DomainNetwork,
 		})
 	}
+	if request.CollectResourceQuotas && result.Operations < request.MaxOperations && ctx.Err() == nil {
+		if err := c.limiter.Wait(ctx); err != nil {
+			return result, err
+		}
+		result.Operations++
+		callCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		quotas, stop, err := c.collectResourceQuotas(callCtx)
+		cancel()
+		if err != nil {
+			return result, err
+		}
+		if stop {
+			result.Partial = true
+		}
+		result.ResourceQuotas = append(result.ResourceQuotas, quotas...)
+		progress(diagnostic.CollectProgress{
+			Collected: total, Pending: 0, Denied: denied,
+			Operations: result.Operations, Domain: diagnostic.DomainWorkload,
+		})
+	}
 	return result, nil
 }
 
@@ -268,6 +293,27 @@ func (c *environmentCollector) collectGateways(ctx context.Context) ([]resources
 		case resources.CodeRateLimited:
 			return nil, true, nil
 		case resources.CodeForbidden, resources.CodeFeatureUnavailable:
+			return nil, false, nil
+		default:
+			return nil, true, nil
+		}
+	}
+	return result.Items, !result.Page.Complete || result.Page.Truncated, nil
+}
+
+// collectResourceQuotas lists ResourceQuotas through the authorized collection
+// path within a bounded page. Same error contract as the other supplemental
+// collections: 401 aborts, 429 or a truncated page stops (partial), 403 leaves
+// quotas uncollected so E2 stays silent rather than inferring absence.
+func (c *environmentCollector) collectResourceQuotas(ctx context.Context) ([]resources.ResourceQuotaDTO, bool, error) {
+	result, err := c.listResourceQuotas(ctx)
+	if err != nil {
+		switch resources.ErrorCodeOf(err) {
+		case resources.CodeAuthenticationUnavailable:
+			return nil, false, err
+		case resources.CodeRateLimited:
+			return nil, true, nil
+		case resources.CodeForbidden:
 			return nil, false, nil
 		default:
 			return nil, true, nil

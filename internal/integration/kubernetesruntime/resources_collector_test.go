@@ -493,3 +493,65 @@ func TestCollectorGatewaySkippedWhenBudgetExhausted(t *testing.T) {
 		t.Fatalf("Gateway collection must be skipped at the ceiling: calls=%d %#v err=%v", calls, result, err)
 	}
 }
+
+func quotaCollector(listQuotas func(context.Context) (resources.ListResult[resources.ResourceQuotaDTO], error)) *environmentCollector {
+	c := fastCollector(func(context.Context, diagnostic.PendingRef) error { return nil })
+	c.listResourceQuotas = listQuotas
+	return c
+}
+
+func TestCollectorCollectsResourceQuotasWithinBudget(t *testing.T) {
+	t.Parallel()
+	c := quotaCollector(func(context.Context) (resources.ListResult[resources.ResourceQuotaDTO], error) {
+		return resources.ListResult[resources.ResourceQuotaDTO]{Items: []resources.ResourceQuotaDTO{{Namespace: "portal", Name: "tight"}}, Page: resources.PageDTO{Complete: true}}, nil
+	})
+	result, err := c.Collect(context.Background(), diagnostic.CollectRequest{MaxOperations: 120, CollectResourceQuotas: true}, func(diagnostic.CollectProgress) {})
+	if err != nil || len(result.ResourceQuotas) != 1 || result.Operations != 1 || result.Partial {
+		t.Fatalf("ResourceQuota collection wrong: %#v err=%v", result, err)
+	}
+}
+
+func TestCollectorQuotaUnauthorizedAborts(t *testing.T) {
+	t.Parallel()
+	c := quotaCollector(func(context.Context) (resources.ListResult[resources.ResourceQuotaDTO], error) {
+		return resources.ListResult[resources.ResourceQuotaDTO]{}, unauthorizedErr()
+	})
+	if _, err := c.Collect(context.Background(), diagnostic.CollectRequest{MaxOperations: 120, CollectResourceQuotas: true}, func(diagnostic.CollectProgress) {}); err == nil {
+		t.Fatal("401 on ResourceQuota collection must abort")
+	}
+}
+
+func TestCollectorQuotaRateLimitStopsPartial(t *testing.T) {
+	t.Parallel()
+	c := quotaCollector(func(context.Context) (resources.ListResult[resources.ResourceQuotaDTO], error) {
+		return resources.ListResult[resources.ResourceQuotaDTO]{}, resources.NewRateLimitedError(5*time.Second, nil)
+	})
+	result, err := c.Collect(context.Background(), diagnostic.CollectRequest{MaxOperations: 120, CollectResourceQuotas: true}, func(diagnostic.CollectProgress) {})
+	if err != nil || !result.Partial || len(result.ResourceQuotas) != 0 {
+		t.Fatalf("429 must stop partial: %#v err=%v", result, err)
+	}
+}
+
+func TestCollectorQuotaForbiddenLeavesUncollected(t *testing.T) {
+	t.Parallel()
+	c := quotaCollector(func(context.Context) (resources.ListResult[resources.ResourceQuotaDTO], error) {
+		return resources.ListResult[resources.ResourceQuotaDTO]{}, forbiddenErr()
+	})
+	result, err := c.Collect(context.Background(), diagnostic.CollectRequest{MaxOperations: 120, CollectResourceQuotas: true}, func(diagnostic.CollectProgress) {})
+	if err != nil || len(result.ResourceQuotas) != 0 || result.Partial {
+		t.Fatalf("403 must leave quotas uncollected: %#v err=%v", result, err)
+	}
+}
+
+func TestCollectorQuotaSkippedWhenBudgetExhausted(t *testing.T) {
+	t.Parallel()
+	calls := 0
+	c := quotaCollector(func(context.Context) (resources.ListResult[resources.ResourceQuotaDTO], error) {
+		calls++
+		return resources.ListResult[resources.ResourceQuotaDTO]{}, nil
+	})
+	result, err := c.Collect(context.Background(), diagnostic.CollectRequest{MaxOperations: 1, CollectResourceQuotas: true, PendingRefs: []diagnostic.PendingRef{ref("ConfigMap", "a")}}, func(diagnostic.CollectProgress) {})
+	if err != nil || calls != 0 || len(result.ResourceQuotas) != 0 {
+		t.Fatalf("ResourceQuota collection must be skipped at the ceiling: calls=%d %#v err=%v", calls, result, err)
+	}
+}

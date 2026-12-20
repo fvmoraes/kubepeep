@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/fvmoraes/kubepeep/internal/services/resources"
+	"k8s.io/apimachinery/pkg/api/resource"
 )
 
 // Certainty is the confidence that a condition holds, independent of how much
@@ -168,6 +169,7 @@ func Evaluate(input Input) []Finding {
 	findings = append(findings, engine.ingressBackends()...)
 	findings = append(findings, engine.replicaDistribution()...)
 	findings = append(findings, engine.gatewayConditions()...)
+	findings = append(findings, engine.quotaNearLimit()...)
 	for i := range findings {
 		findings[i].Domain = ruleDomain(findings[i].Rule)
 	}
@@ -1005,6 +1007,42 @@ func (e engine) gatewayConditions() []Finding {
 			findings = append(findings, Finding{Rule: "N3", Subject: subject, Code: "GatewayNotAccepted", Certainty: Potential, Impact: Warning, Evidence: []string{"AcceptedFalse"}, Gaps: []string{"ControllerReconcileUnverified"}, NextCheck: "GetGatewayResource"})
 		case refsUnresolved:
 			findings = append(findings, Finding{Rule: "N3", Subject: subject, Code: "RefsNotResolved", Certainty: Potential, Impact: Warning, Evidence: []string{"ResolvedRefsFalse"}, Gaps: []string{"ReferenceGrantUnverified"}, NextCheck: "GetGatewayResource"})
+		}
+	}
+	return findings
+}
+
+// quotaNearLimit projects E2 from supplemental ResourceQuota collection: a quota
+// whose used quantity reaches at least 90% of its hard limit for any resource is
+// a Potential resilience risk. Usage fluctuates and a tight quota may be
+// intentional, so it is never Confirmed, and no monetary cost is estimated.
+// Quantities are parsed with Kubernetes types; unparseable or zero-hard entries
+// are skipped. Without collected quotas nothing is inferred.
+func (e engine) quotaNearLimit() []Finding {
+	var findings []Finding
+	for _, quota := range e.input.Index.ResourceQuotas {
+		near := false
+		for name, hardStr := range quota.Hard {
+			usedStr, ok := quota.Used[name]
+			if !ok {
+				continue
+			}
+			hard, err := resource.ParseQuantity(hardStr)
+			if err != nil {
+				continue
+			}
+			used, err := resource.ParseQuantity(usedStr)
+			if err != nil {
+				continue
+			}
+			hardFloat := hard.AsApproximateFloat64()
+			if hardFloat > 0 && used.AsApproximateFloat64()/hardFloat >= 0.9 {
+				near = true
+				break
+			}
+		}
+		if near {
+			findings = append(findings, Finding{Rule: "E2", Subject: Subject{Kind: "ResourceQuota", Namespace: quota.Namespace, Name: quota.Name}, Code: "QuotaNearLimit", Certainty: Potential, Impact: Warning, Evidence: []string{"UsedNearHard"}, NextCheck: "GetResourceQuota"})
 		}
 	}
 	return findings
