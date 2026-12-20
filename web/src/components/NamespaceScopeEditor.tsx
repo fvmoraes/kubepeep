@@ -99,6 +99,7 @@ export function NamespaceScopeForm({ selection, csrfToken, sessionError, onSessi
   const [pickerLimit, setPickerLimit] = useState(namespacePickerPageSize)
   const [wizardStep, setWizardStep] = useState<'scope' | 'namespaces'>('scope')
   const [manualEntry, setManualEntry] = useState(false)
+  const manualInput = useRef<HTMLTextAreaElement>(null)
   const wizardHeading = useRef<HTMLHeadingElement>(null)
   const focusWizardHeading = useRef(false)
   const editing = scope !== null
@@ -278,8 +279,17 @@ export function NamespaceScopeForm({ selection, csrfToken, sessionError, onSessi
   useEffect(() => {
     if (!focusWizardHeading.current) return
     focusWizardHeading.current = false
+    // Item 05: on the denied first-scope path the manual input is the working
+    // field, so focus lands there instead of the step heading.
+    if (firstScope && mode === 'list' && clusterNamespaces.isError) return
     wizardHeading.current?.focus({ preventScroll: true })
-  }, [wizardStep])
+  }, [wizardStep, firstScope, mode, clusterNamespaces.isError])
+
+  // Item 05: when listing is denied on the first scope, the manual path is the
+  // way forward — put the keyboard where the work happens.
+  useEffect(() => {
+    if (firstScope && mode === 'list' && clusterNamespaces.isError && showManualInput) manualInput.current?.focus()
+  }, [firstScope, mode, wizardStep, clusterNamespaces.isError, showManualInput])
 
   const namespacePicker = hasPicker ? (
     <div className="grid gap-2 rounded-md border border-kp-overlay-0 bg-kp-surface-1 p-2.5" aria-label="Namespaces in this cluster">
@@ -353,6 +363,13 @@ export function NamespaceScopeForm({ selection, csrfToken, sessionError, onSessi
               </label>
             ))}
           </fieldset>
+
+          {firstScope && clusterListDenied ? (
+            <div className="grid max-w-[620px] gap-2 rounded-md border border-kp-blue-border bg-kp-blue-bg px-3 py-2.5" role="note">
+              <p className="m-0 text-content leading-relaxed text-kp-text">Listing every namespace is optional. If you already know your namespace, use it directly — KubePeep will only read what this identity is allowed to read.</p>
+              <div><Button variant="secondary" onClick={() => { updateMode('list'); moveToStep('namespaces') }}>I know my namespace</Button></div>
+            </div>
+          ) : null}
         </> : null}
 
         {showNamespaceSettings && mode === 'all' ? (
@@ -365,13 +382,14 @@ export function NamespaceScopeForm({ selection, csrfToken, sessionError, onSessi
           <>
             {firstScope ? namespacePicker : null}
             {firstScope && !hasPicker && clusterNamespaces.isPending && !manualEntry ? <LoadingState label="Loading namespaces…" layout="inline" /> : null}
-            {firstScope && (hasPicker || clusterNamespaces.isPending) ? (
+            {firstScope && (hasPicker || clusterNamespaces.isPending || clusterNamespaces.isError) ? (
               <Button variant="secondary" className="justify-self-start" aria-expanded={showManualInput} onClick={() => setManualEntry(!manualEntry)}>{manualEntry ? 'Hide manual entry' : 'Enter names manually'}</Button>
             ) : null}
             {showManualInput ? <>
             <label className="grid gap-1">
               <span className="text-content font-semibold text-kp-text">Namespace input</span>
               <textarea
+                ref={manualInput}
                 aria-label="Namespace input"
                 value={rawInput}
                 onChange={(event) => updateRawInput(event.target.value)}
