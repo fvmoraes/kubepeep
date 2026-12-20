@@ -75,6 +75,27 @@ A composição concreta fica em `internal/application`; os runtimes CLI e
 desktop montam essa mesma plataforma. O scaffold Ginger foi referência
 histórica, sem introduzir dependência do template CLI.
 
+### 3.2 Entrypoints e a exigência do Wails
+
+Há dois `package main` finos, ambos delegando a `internal/cli.Execute()` — a
+lógica real de CLI/lifecycle vive em `internal/cli` e `internal/application`,
+nunca nos entrypoints:
+
+| Entrypoint | Papel | Build |
+| --- | --- | --- |
+| `cmd/kubePeep/main.go` | binário CLI/web (server) | `go build ./cmd/kubePeep` (`make build`, `CGO_ENABLED=0`) |
+| `main.go` (raiz) | entrypoint desktop compilado pelo Wails | `wails build -tags desktop` (`make build-desktop`) |
+
+O `main.go` permanece na **raiz por exigência técnica do Wails v2**: `wails build`
+compila o pacote main do diretório do projeto (onde está `wails.json`) e não
+oferece opção de main-package-path. Movê-lo para `cmd/` quebraria o build desktop
+e o workflow de release (`.github/workflows/release.yml` usa `wails build` para
+linux/windows/darwin). A tag `desktop` seleciona `internal/desktop/runner` →
+`internal/desktop/wails`, onde o runtime Wails é invocado; os assets do frontend
+já são embutidos por `internal/web/embed.go` (`go:embed all:dist`), independentes
+do Wails. Assim a raiz contém apenas o shim exigido pela ferramenta, e o
+entrypoint convencional do servidor fica em `cmd/kubePeep`.
+
 ## 4. Regra hexagonal
 
 Dependências apontam para dentro:
