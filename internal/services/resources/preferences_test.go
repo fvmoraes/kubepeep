@@ -57,6 +57,24 @@ func TestColumnOrderRoundTripAndValidation(t *testing.T) {
 	}
 }
 
+func TestPreferencePutAcceptsEveryNavigationGroupInTheSidebar(t *testing.T) {
+	// Defect 03B at 0.14.0: the sidebar persists collapsedGroups containing
+	// 'custom-resources' and App writes the full group list on the first
+	// toggle, so every preferences PUT failed with 400 and the collapsed state
+	// never survived a reload. The allowlist must cover every sidebar group.
+	repository := &fakePreferenceRepository{}
+	service := &PreferenceService{Repository: repository, Detector: DefaultSensitiveDetector{}}
+	value := DefaultPreferences()
+	value.Shell.CollapsedGroups = []string{"cluster", "workloads", "helm", "network", "configuration", "custom-resources", "storage", "access-control", "observability", "administration"}
+	if _, err := service.Put(context.Background(), value); err != nil {
+		t.Fatalf("every sidebar group must be accepted: %v", err)
+	}
+	value.Shell.CollapsedGroups = []string{"custom-resources", "not-a-sidebar-group"}
+	if _, err := service.Put(context.Background(), value); err == nil {
+		t.Fatal("unknown navigation groups must still be rejected")
+	}
+}
+
 func TestPreferencePutValidatesAndReplacesAllKeysTransactionally(t *testing.T) {
 	repository := &fakePreferenceRepository{}
 	service := &PreferenceService{Repository: repository, Detector: DefaultSensitiveDetector{}}

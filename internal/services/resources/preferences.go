@@ -118,7 +118,7 @@ type RecentItem struct {
 	RecordedAt string `json:"recordedAt"`
 }
 
-var navigationGroupIDs = []string{"cluster", "workloads", "helm", "network", "configuration", "storage", "access-control", "observability", "administration"}
+var navigationGroupIDs = []string{"cluster", "workloads", "helm", "network", "configuration", "custom-resources", "storage", "access-control", "observability", "administration"}
 
 var columnCollectionIDs = []string{"permissions", "port-forwards", "workloads", "pods", "events", "services", "ingresses", "endpoint-slices", "configmaps", "secrets", "nodes", "leases", "persistent-volumes", "persistent-volume-claims", "volume-attachments", "storage-classes", "csi-nodes", "csi-drivers", "service-accounts", "resource-quotas", "limit-ranges", "hpas", "pdbs", "roles", "role-bindings", "cluster-roles", "cluster-role-bindings", "customresourcedefinitions", "priority-classes", "runtime-classes", "mutating-webhook-configurations", "validating-webhook-configurations", "ingress-classes", "network-policies", "endpoints"}
 

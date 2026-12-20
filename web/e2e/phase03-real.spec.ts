@@ -91,13 +91,10 @@ test('loads the 50-namespace Kind Pod scope with real authorization and paints a
   expect(markers.firstPodRowMs).not.toBeNull()
   expect(firstVisibleRow?.value).toBeDefined()
   expect(network.some((item) => item.path === '/api/v1/pods' && item.status === 200)).toBe(true)
-  // Known defect 03B at 0.14.0: the sidebar persists collapsedGroups containing
-  // 'custom-resources', which the backend allowlist rejects, so the preferences
-  // PUT fails with 400 and the collapsed state never survives a reload. Phase 1
-  // removes this defect; this block then asserts zero failed preferences calls.
-  const failedPreferences = network.filter((item) => item.path === '/api/v1/preferences' && item.status !== 200)
-  expect(failedPreferences.length).toBeLessThanOrEqual(2)
-  expect(failedPreferences.every((item) => item.status === 400)).toBe(true)
+  // Defect 03B (sidebar collapsedGroups PUT 400) is fixed: the backend
+  // allowlist covers every sidebar group, so every preferences call in this
+  // flow must succeed and the collapsed state persists across reloads.
+  expect(network.filter((item) => item.path === '/api/v1/preferences' && item.status !== 200)).toEqual([])
   if (dwellMs >= 1_000 && !process.env.KUBEPEEP_PHASE03_DELAY_HTTP) {
     expect(markers.firstPodRowMs).toBeLessThan(500)
     expect(firstVisibleRow!.value).toBeLessThan(500)
