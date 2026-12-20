@@ -152,6 +152,9 @@ func Evaluate(input Input) []Finding {
 	findings = append(findings, engine.pvcProvisioning()...)
 	findings = append(findings, engine.configInventory()...)
 	findings = append(findings, engine.configPending()...)
+	findings = append(findings, engine.batchWorkloads()...)
+	findings = append(findings, engine.endpointReadiness()...)
+	findings = append(findings, engine.claimConsumers()...)
 	for i := range findings {
 		findings[i].Domain = ruleDomain(findings[i].Rule)
 	}
@@ -601,6 +604,121 @@ func pendingCertainty(state SourceState) (Certainty, []string) {
 	default:
 		return Potential, nil
 	}
+}
+
+// batchWorkloads projects W3 from the observed Job/CronJob status. A terminal
+// failure is a directly observed condition (Confirmed/Warning); suspend is
+// intentional (NotApplicable); an Unknown status (for example a CronJob whose
+// Job history is incomplete) stays Unknown. Completed/healthy batches produce no
+// finding. Recurrence is never inferred without history.
+func (e engine) batchWorkloads() []Finding {
+	var findings []Finding
+	for _, workload := range e.input.Index.Workloads {
+		if workload.Kind != "Job" && workload.Kind != "CronJob" {
+			continue
+		}
+		subject := Subject{APIGroup: workloadAPIGroup(workload.Kind), Kind: workload.Kind, Namespace: workload.Namespace, Name: workload.Name, UID: workload.UID}
+		switch workload.Status {
+		case resources.WorkloadFailed:
+			findings = append(findings, Finding{Rule: "W3", Subject: subject, Code: "BatchFailed", Certainty: Confirmed, Impact: Warning, Evidence: []string{"TerminalFailure"}, NextCheck: "GetWorkload"})
+		case resources.WorkloadSuspended:
+			findings = append(findings, Finding{Rule: "W3", Subject: subject, Code: "Suspended", Certainty: NotApplicable, Impact: Info})
+		case resources.WorkloadUnknown:
+			findings = append(findings, Finding{Rule: "W3", Subject: subject, Code: "BatchStateUnknown", Certainty: Unknown, Impact: Warning, Gaps: []string{"HistoryIncomplete"}, NextCheck: "GetWorkload"})
+		}
+	}
+	return findings
+}
+
+// endpointReadiness projects N2: a selector-backed Service whose joined
+// EndpointSlices expose no ready endpoint is only Potential (propagation delay,
+// scale-to-zero and publishNotReadyAddresses are legitimate). ready=nil is not
+// false, so an all-nil readiness is Unknown. Degraded slice coverage caps
+// certainty. Addresses and ports are never exported.
+func (e engine) endpointReadiness() []Finding {
+	slicesByService := make(map[string][]resources.EndpointSliceDTO)
+	for _, slice := range e.input.Index.EndpointSlices {
+		if slice.ServiceName == "" {
+			continue
+		}
+		key := slice.Namespace + "\x00" + slice.ServiceName
+		slicesByService[key] = append(slicesByService[key], slice)
+	}
+	var findings []Finding
+	for _, service := range e.input.Index.Services {
+		if len(service.Selector) == 0 || service.Type == "ExternalName" {
+			continue
+		}
+		subject := Subject{Kind: "Service", Namespace: service.Namespace, Name: service.Name, UID: service.UID}
+		state := e.sourceState(resources.TopicEndpointSlices, service.Namespace)
+		switch state {
+		case SourceDenied:
+			findings = append(findings, Finding{Rule: "N2", Subject: subject, Code: "EndpointsUnknown", Certainty: PermissionDenied, Impact: Warning, Gaps: []string{"EndpointSlicesDenied"}, NextCheck: "ListEndpointSlices"})
+			continue
+		case SourceUnknown:
+			findings = append(findings, Finding{Rule: "N2", Subject: subject, Code: "EndpointsUnknown", Certainty: Unknown, Impact: Warning, Gaps: []string{"EndpointSlicesUnknown"}, NextCheck: "ListEndpointSlices"})
+			continue
+		}
+		total, ready, unknownReady := 0, 0, 0
+		for _, slice := range slicesByService[service.Namespace+"\x00"+service.Name] {
+			for _, endpoint := range slice.Endpoints {
+				total++
+				switch {
+				case endpoint.Conditions.Ready == nil:
+					unknownReady++
+				case *endpoint.Conditions.Ready:
+					ready++
+				}
+			}
+		}
+		if ready > 0 {
+			continue
+		}
+		if total > 0 && unknownReady == total {
+			findings = append(findings, Finding{Rule: "N2", Subject: subject, Code: "ReadinessUnknown", Certainty: Unknown, Impact: Warning, Gaps: []string{"EndpointReadinessNil"}, NextCheck: "ListEndpointSlices"})
+			continue
+		}
+		certainty, gaps := Potential, []string(nil)
+		if state == SourceIncomplete {
+			certainty, gaps = Incomplete, []string{"EndpointSlicesIncomplete"}
+		}
+		findings = append(findings, Finding{Rule: "N2", Subject: subject, Code: "NoReadyEndpoints", Certainty: certainty, Impact: Warning, Evidence: []string{"EndpointSliceConditions"}, Gaps: gaps, NextCheck: "ListEndpointSlices"})
+	}
+	return findings
+}
+
+// claimConsumers projects S3: a Bound PVC with no observable consumer is only
+// Potential, and only while every consumer source is complete. StatefulSet
+// ordinals, post-scale retention, clones, snapshots and historical Jobs are
+// legitimate alternatives, so abandonment is never Confirmed and no deletion is
+// ever recommended. Pending/Lost claims are handled by S2.
+func (e engine) claimConsumers() []Finding {
+	consumers := make(map[string]map[string]struct{})
+	for _, pod := range e.input.Index.Pods {
+		for _, name := range pod.PVCs {
+			addConsumer(consumers, pod.Namespace, name)
+		}
+	}
+	for _, workload := range e.input.Index.Workloads {
+		for _, name := range workload.PVCs {
+			addConsumer(consumers, workload.Namespace, name)
+		}
+	}
+	var findings []Finding
+	for _, claim := range e.input.Index.PVCs {
+		if claim.Status != "Bound" {
+			continue
+		}
+		if _, used := consumers[claim.Namespace][claim.Name]; used {
+			continue
+		}
+		subject := Subject{Kind: "PersistentVolumeClaim", Namespace: claim.Namespace, Name: claim.Name, UID: claim.UID}
+		pods := e.sourceState(resources.TopicPods, claim.Namespace)
+		workloads := e.sourceState(resources.TopicWorkloads, claim.Namespace)
+		certainty, gaps := absenceCertainty(pods, workloads)
+		findings = append(findings, Finding{Rule: "S3", Subject: subject, Code: "ClaimWithoutConsumer", Certainty: certainty, Impact: Info, Gaps: gaps, NextCheck: "ListConsumers"})
+	}
+	return findings
 }
 
 // absenceCertainty combines consumer-source coverage into the certainty of an

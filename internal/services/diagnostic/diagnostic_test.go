@@ -572,3 +572,167 @@ func TestConfigPendingResolvedAndSecretReferences(t *testing.T) {
 		t.Fatalf("findings must never carry config data/values: %s", encoded)
 	}
 }
+
+func boolPtr(value bool) *bool { return &value }
+
+func int32Ptr(value int32) *int32 { return &value }
+
+func TestBatchWorkloadsProjectsTerminalStates(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name       string
+		kind       string
+		status     resources.WorkloadStatus
+		want       Certainty
+		wantImpact Impact
+		wantCode   string
+		wantFind   bool
+	}{
+		{"failed job is confirmed warning", "Job", resources.WorkloadFailed, Confirmed, Warning, "BatchFailed", true},
+		{"failed cronjob is confirmed warning", "CronJob", resources.WorkloadFailed, Confirmed, Warning, "BatchFailed", true},
+		{"suspended is not applicable", "CronJob", resources.WorkloadSuspended, NotApplicable, Info, "Suspended", true},
+		{"unknown history stays unknown", "CronJob", resources.WorkloadUnknown, Unknown, Warning, "BatchStateUnknown", true},
+		{"completed job has no finding", "Job", resources.WorkloadCompleted, "", "", "", false},
+		{"healthy job has no finding", "Job", resources.WorkloadHealthy, "", "", "", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			index := resources.LocalIndexSnapshot{Generation: "gen", Workloads: []resources.WorkloadDTO{
+				{Namespace: "portal", Kind: tc.kind, Name: "batch", UID: "uid-batch", Status: tc.status},
+			}}
+			got := Evaluate(Input{Index: index})
+			finding := find(got, "W3", "batch")
+			if !tc.wantFind {
+				if finding != nil {
+					t.Fatalf("expected no W3 finding: %#v", finding)
+				}
+				return
+			}
+			if finding == nil || finding.Certainty != tc.want || finding.Impact != tc.wantImpact || finding.Code != tc.wantCode || finding.Domain != DomainWorkload {
+				t.Fatalf("finding=%#v want certainty=%s impact=%s code=%s", finding, tc.want, tc.wantImpact, tc.wantCode)
+			}
+		})
+	}
+}
+
+func TestEndpointReadinessExercisesCoverageAndReadiness(t *testing.T) {
+	t.Parallel()
+	selector := map[string]string{"app": "portal"}
+	readySlice := resources.EndpointSliceDTO{Namespace: "portal", Name: "s1", ServiceName: "api", Endpoints: []resources.EndpointDTO{{Conditions: resources.EndpointConditionsDTO{Ready: boolPtr(true)}}}}
+	notReadySlice := resources.EndpointSliceDTO{Namespace: "portal", Name: "s1", ServiceName: "api", Endpoints: []resources.EndpointDTO{{Conditions: resources.EndpointConditionsDTO{Ready: boolPtr(false)}}}}
+	nilReadySlice := resources.EndpointSliceDTO{Namespace: "portal", Name: "s1", ServiceName: "api", Endpoints: []resources.EndpointDTO{{Conditions: resources.EndpointConditionsDTO{Ready: nil}}}}
+	cases := []struct {
+		name     string
+		service  resources.ServiceDTO
+		slices   []resources.EndpointSliceDTO
+		coverage []resources.IndexCoverage
+		denied   []SourceRef
+		want     Certainty
+		wantCode string
+		wantFind bool
+	}{
+		{"ready endpoint is healthy", resources.ServiceDTO{Namespace: "portal", Name: "api", Selector: selector}, []resources.EndpointSliceDTO{readySlice}, []resources.IndexCoverage{completeCoverage(resources.TopicEndpointSlices)}, nil, "", "", false},
+		{"not ready stays potential", resources.ServiceDTO{Namespace: "portal", Name: "api", Selector: selector}, []resources.EndpointSliceDTO{notReadySlice}, []resources.IndexCoverage{completeCoverage(resources.TopicEndpointSlices)}, nil, Potential, "NoReadyEndpoints", true},
+		{"no slices stays potential", resources.ServiceDTO{Namespace: "portal", Name: "api", Selector: selector}, nil, []resources.IndexCoverage{completeCoverage(resources.TopicEndpointSlices)}, nil, Potential, "NoReadyEndpoints", true},
+		{"nil readiness is unknown not false", resources.ServiceDTO{Namespace: "portal", Name: "api", Selector: selector}, []resources.EndpointSliceDTO{nilReadySlice}, []resources.IndexCoverage{completeCoverage(resources.TopicEndpointSlices)}, nil, Unknown, "ReadinessUnknown", true},
+		{"partial coverage caps certainty", resources.ServiceDTO{Namespace: "portal", Name: "api", Selector: selector}, []resources.EndpointSliceDTO{notReadySlice}, []resources.IndexCoverage{{Topic: resources.TopicEndpointSlices, State: resources.CacheStatePartial, Complete: false}}, nil, Incomplete, "NoReadyEndpoints", true},
+		{"denied source is permission denied", resources.ServiceDTO{Namespace: "portal", Name: "api", Selector: selector}, nil, []resources.IndexCoverage{completeCoverage(resources.TopicEndpointSlices)}, []SourceRef{{Topic: resources.TopicEndpointSlices, Namespace: "portal"}}, PermissionDenied, "EndpointsUnknown", true},
+		{"absent coverage is unknown", resources.ServiceDTO{Namespace: "portal", Name: "api", Selector: selector}, nil, nil, nil, Unknown, "EndpointsUnknown", true},
+		{"external name is not applicable", resources.ServiceDTO{Namespace: "portal", Name: "api", Type: "ExternalName", Selector: selector}, nil, []resources.IndexCoverage{completeCoverage(resources.TopicEndpointSlices)}, nil, "", "", false},
+		{"selectorless service is skipped", resources.ServiceDTO{Namespace: "portal", Name: "api"}, nil, []resources.IndexCoverage{completeCoverage(resources.TopicEndpointSlices)}, nil, "", "", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			index := resources.LocalIndexSnapshot{Generation: "gen", Services: []resources.ServiceDTO{tc.service}, EndpointSlices: tc.slices, Coverage: tc.coverage}
+			got := Evaluate(Input{Index: index, Denied: tc.denied})
+			finding := find(got, "N2", "api")
+			if !tc.wantFind {
+				if finding != nil {
+					t.Fatalf("expected no N2 finding: %#v", finding)
+				}
+				return
+			}
+			if finding == nil || finding.Certainty != tc.want || finding.Code != tc.wantCode || finding.Domain != DomainNetwork {
+				t.Fatalf("finding=%#v want certainty=%s code=%s", finding, tc.want, tc.wantCode)
+			}
+		})
+	}
+}
+
+func TestEndpointReadinessNeverExportsAddressesOrPorts(t *testing.T) {
+	t.Parallel()
+	index := resources.LocalIndexSnapshot{
+		Generation: "gen",
+		Services:   []resources.ServiceDTO{{Namespace: "portal", Name: "api", Selector: map[string]string{"app": "portal"}}},
+		EndpointSlices: []resources.EndpointSliceDTO{{Namespace: "portal", Name: "s1", ServiceName: "api",
+			Ports:     []resources.EndpointSlicePortDTO{{Port: int32Ptr(8080)}},
+			Endpoints: []resources.EndpointDTO{{Addresses: []string{"10-0-0-1.canary"}, Conditions: resources.EndpointConditionsDTO{Ready: boolPtr(false)}}},
+		}},
+		Coverage: []resources.IndexCoverage{completeCoverage(resources.TopicEndpointSlices)},
+	}
+	got := Evaluate(Input{Index: index})
+	encoded, _ := json.Marshal(got)
+	if strings.Contains(string(encoded), "10-0-0-1.canary") || strings.Contains(string(encoded), "8080") || strings.Contains(string(encoded), "addresses") {
+		t.Fatalf("N2 must never export addresses/ports: %s", encoded)
+	}
+}
+
+func TestClaimConsumersExercisesAbsenceCoverage(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name     string
+		pods     []resources.PodDTO
+		coverage []resources.IndexCoverage
+		denied   []SourceRef
+		want     Certainty
+		wantFind bool
+	}{
+		{"pod consumer resolves claim", []resources.PodDTO{{Namespace: "portal", Name: "api", PVCs: []string{"data"}}}, []resources.IndexCoverage{completeCoverage(resources.TopicPods), completeCoverage(resources.TopicWorkloads)}, nil, "", false},
+		{"no consumer with complete sources is potential", nil, []resources.IndexCoverage{completeCoverage(resources.TopicPods), completeCoverage(resources.TopicWorkloads)}, nil, Potential, true},
+		{"denied pod source is permission denied", nil, []resources.IndexCoverage{completeCoverage(resources.TopicPods), completeCoverage(resources.TopicWorkloads)}, []SourceRef{{Topic: resources.TopicPods, Namespace: "portal"}}, PermissionDenied, true},
+		{"partial pod source is incomplete", nil, []resources.IndexCoverage{{Topic: resources.TopicPods, State: resources.CacheStatePartial, Complete: false}, completeCoverage(resources.TopicWorkloads)}, nil, Incomplete, true},
+		{"absent coverage is unknown not absence", nil, nil, nil, Unknown, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			index := resources.LocalIndexSnapshot{Generation: "gen", PVCs: []resources.PersistentVolumeClaimDTO{{Namespace: "portal", Name: "data", UID: "uid-pvc", Status: "Bound"}}, Pods: tc.pods, Coverage: tc.coverage}
+			got := Evaluate(Input{Index: index, Denied: tc.denied})
+			finding := find(got, "S3", "data")
+			if !tc.wantFind {
+				if finding != nil {
+					t.Fatalf("expected no S3 finding: %#v", finding)
+				}
+				return
+			}
+			if finding == nil || finding.Certainty != tc.want || finding.Impact != Info || finding.Code != "ClaimWithoutConsumer" || finding.Domain != DomainStorage {
+				t.Fatalf("finding=%#v want certainty=%s", finding, tc.want)
+			}
+			if finding.Certainty == Confirmed {
+				t.Fatal("abandonment must never be Confirmed")
+			}
+		})
+	}
+}
+
+func TestClaimConsumersSkipsNonBoundAndCountsWorkloadConsumer(t *testing.T) {
+	t.Parallel()
+	index := resources.LocalIndexSnapshot{
+		Generation: "gen",
+		PVCs: []resources.PersistentVolumeClaimDTO{
+			{Namespace: "portal", Name: "pending", Status: "Pending"},
+			{Namespace: "portal", Name: "used", Status: "Bound"},
+		},
+		Workloads: []resources.WorkloadDTO{{Namespace: "portal", Kind: "StatefulSet", Name: "db", PVCs: []string{"used"}}},
+		Coverage:  []resources.IndexCoverage{completeCoverage(resources.TopicPods), completeCoverage(resources.TopicWorkloads)},
+	}
+	got := Evaluate(Input{Index: index})
+	if find(got, "S3", "pending") != nil {
+		t.Fatal("pending claim must not produce an S3 finding (S2 handles it)")
+	}
+	if find(got, "S3", "used") != nil {
+		t.Fatal("workload consumer must resolve the claim")
+	}
+}
