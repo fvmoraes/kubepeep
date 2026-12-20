@@ -49,6 +49,9 @@ type LocalIndexSnapshot struct {
 	// PVs holds supplemental PersistentVolumes collected beyond the cache by the
 	// async Environment collection (S1). Empty for synchronous local runs.
 	PVs []PersistentVolumeDTO `json:"-"`
+	// PDBs holds supplemental PodDisruptionBudgets collected for E2. Empty for
+	// synchronous local runs.
+	PDBs []PodDisruptionBudgetDTO `json:"-"`
 }
 
 type Investigation struct {

@@ -307,3 +307,65 @@ func TestCollectorPVSkippedWhenBudgetExhausted(t *testing.T) {
 		t.Fatalf("PV collection must be skipped at the budget ceiling: calls=%d %#v err=%v", calls, result, err)
 	}
 }
+
+func pdbCollector(listPDBs func(context.Context) (resources.ListResult[resources.PodDisruptionBudgetDTO], error)) *environmentCollector {
+	c := fastCollector(func(context.Context, diagnostic.PendingRef) error { return nil })
+	c.listPDBs = listPDBs
+	return c
+}
+
+func TestCollectorCollectsPDBsWithinBudget(t *testing.T) {
+	t.Parallel()
+	c := pdbCollector(func(context.Context) (resources.ListResult[resources.PodDisruptionBudgetDTO], error) {
+		return resources.ListResult[resources.PodDisruptionBudgetDTO]{Items: []resources.PodDisruptionBudgetDTO{{Namespace: "portal", Name: "tight", DisruptionsAllowed: 0, ExpectedPods: 2}}, Page: resources.PageDTO{Complete: true}}, nil
+	})
+	result, err := c.Collect(context.Background(), diagnostic.CollectRequest{MaxOperations: 120, CollectPDBs: true}, func(diagnostic.CollectProgress) {})
+	if err != nil || len(result.PDBs) != 1 || result.Operations != 1 || result.Partial {
+		t.Fatalf("PDB collection wrong: %#v err=%v", result, err)
+	}
+}
+
+func TestCollectorPDBUnauthorizedAborts(t *testing.T) {
+	t.Parallel()
+	c := pdbCollector(func(context.Context) (resources.ListResult[resources.PodDisruptionBudgetDTO], error) {
+		return resources.ListResult[resources.PodDisruptionBudgetDTO]{}, unauthorizedErr()
+	})
+	if _, err := c.Collect(context.Background(), diagnostic.CollectRequest{MaxOperations: 120, CollectPDBs: true}, func(diagnostic.CollectProgress) {}); err == nil {
+		t.Fatal("401 on PDB collection must abort")
+	}
+}
+
+func TestCollectorPDBRateLimitStopsPartial(t *testing.T) {
+	t.Parallel()
+	c := pdbCollector(func(context.Context) (resources.ListResult[resources.PodDisruptionBudgetDTO], error) {
+		return resources.ListResult[resources.PodDisruptionBudgetDTO]{}, resources.NewRateLimitedError(5*time.Second, nil)
+	})
+	result, err := c.Collect(context.Background(), diagnostic.CollectRequest{MaxOperations: 120, CollectPDBs: true}, func(diagnostic.CollectProgress) {})
+	if err != nil || !result.Partial || len(result.PDBs) != 0 {
+		t.Fatalf("429 must stop partial: %#v err=%v", result, err)
+	}
+}
+
+func TestCollectorPDBForbiddenLeavesUncollected(t *testing.T) {
+	t.Parallel()
+	c := pdbCollector(func(context.Context) (resources.ListResult[resources.PodDisruptionBudgetDTO], error) {
+		return resources.ListResult[resources.PodDisruptionBudgetDTO]{}, forbiddenErr()
+	})
+	result, err := c.Collect(context.Background(), diagnostic.CollectRequest{MaxOperations: 120, CollectPDBs: true}, func(diagnostic.CollectProgress) {})
+	if err != nil || len(result.PDBs) != 0 || result.Partial {
+		t.Fatalf("403 must leave PDBs uncollected: %#v err=%v", result, err)
+	}
+}
+
+func TestCollectorPDBSkippedWhenBudgetExhausted(t *testing.T) {
+	t.Parallel()
+	calls := 0
+	c := pdbCollector(func(context.Context) (resources.ListResult[resources.PodDisruptionBudgetDTO], error) {
+		calls++
+		return resources.ListResult[resources.PodDisruptionBudgetDTO]{}, nil
+	})
+	result, err := c.Collect(context.Background(), diagnostic.CollectRequest{MaxOperations: 1, CollectPDBs: true, PendingRefs: []diagnostic.PendingRef{ref("ConfigMap", "a")}}, func(diagnostic.CollectProgress) {})
+	if err != nil || calls != 0 || len(result.PDBs) != 0 {
+		t.Fatalf("PDB collection must be skipped at the ceiling: calls=%d %#v err=%v", calls, result, err)
+	}
+}

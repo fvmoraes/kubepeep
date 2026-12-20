@@ -95,6 +95,11 @@ func ruleDomain(rule string) Domain {
 	if rule == "" {
 		return ""
 	}
+	// E2 resilience (PDB margin, quota, node pressure) bears on workload
+	// availability, not on the Event domain used by E1 correlation.
+	if rule == "E2" {
+		return DomainWorkload
+	}
 	switch rule[0] {
 	case 'W':
 		return DomainWorkload
@@ -157,6 +162,7 @@ func Evaluate(input Input) []Finding {
 	findings = append(findings, engine.endpointReadiness()...)
 	findings = append(findings, engine.claimConsumers()...)
 	findings = append(findings, engine.storageInventory()...)
+	findings = append(findings, engine.resilience()...)
 	for i := range findings {
 		findings[i].Domain = ruleDomain(findings[i].Rule)
 	}
@@ -817,6 +823,21 @@ func (e engine) storageInventory() []Finding {
 		},
 		Gaps: []string{"StorageCollectionPartial"},
 	})
+	return findings
+}
+
+// resilience projects E2 from supplemental collection. A PodDisruptionBudget
+// with no disruptions allowed while it expects pods is a Potential resilience
+// risk: a restrictive PDB may be intentional, so it is never Confirmed, and no
+// finalizer removal is ever suggested. PDBs come from the bounded async
+// collection; without collected PDBs nothing is inferred.
+func (e engine) resilience() []Finding {
+	var findings []Finding
+	for _, pdb := range e.input.Index.PDBs {
+		if pdb.DisruptionsAllowed == 0 && pdb.ExpectedPods > 0 {
+			findings = append(findings, Finding{Rule: "E2", Subject: Subject{Kind: "PodDisruptionBudget", Namespace: pdb.Namespace, Name: pdb.Name}, Code: "NoDisruptionMargin", Certainty: Potential, Impact: Warning, Evidence: []string{"DisruptionsAllowedZero"}, NextCheck: "GetPDB"})
+		}
+	}
 	return findings
 }
 

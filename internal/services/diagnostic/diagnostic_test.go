@@ -855,3 +855,26 @@ func TestStorageInventoryNoDivergenceWithoutCollectedPVs(t *testing.T) {
 		t.Fatalf("PVC-only inventory must still count phases: %#v", inventory)
 	}
 }
+
+func TestResiliencePDBNoMarginIsPotentialNeverConfirmed(t *testing.T) {
+	t.Parallel()
+	index := resources.LocalIndexSnapshot{
+		Generation: "gen",
+		PDBs: []resources.PodDisruptionBudgetDTO{
+			{Namespace: "portal", Name: "tight", DisruptionsAllowed: 0, ExpectedPods: 3},
+			{Namespace: "portal", Name: "ok", DisruptionsAllowed: 1, ExpectedPods: 3},
+			{Namespace: "portal", Name: "empty", DisruptionsAllowed: 0, ExpectedPods: 0},
+		},
+	}
+	got := Evaluate(Input{Index: index})
+	tight := find(got, "E2", "tight")
+	if tight == nil || tight.Certainty != Potential || tight.Impact != Warning || tight.Code != "NoDisruptionMargin" || tight.Domain != DomainWorkload {
+		t.Fatalf("restrictive PDB must be Potential/Warning/Workload (never Confirmed): %#v", tight)
+	}
+	if find(got, "E2", "ok") != nil {
+		t.Fatal("PDB with disruptions allowed must not produce a finding")
+	}
+	if find(got, "E2", "empty") != nil {
+		t.Fatal("PDB expecting no pods must not produce a finding")
+	}
+}

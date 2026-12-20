@@ -63,6 +63,9 @@ type CollectRequest struct {
 	// CollectPersistentVolumes requests supplemental cluster-scoped PV collection
 	// for the S1 storage inventory, within the same operation budget.
 	CollectPersistentVolumes bool
+	// CollectPDBs requests supplemental PodDisruptionBudget collection for the E2
+	// resilience rules, within the same operation budget.
+	CollectPDBs bool
 }
 
 // CollectResult carries verification outcomes and accounting. Denied lists
@@ -76,6 +79,8 @@ type CollectResult struct {
 	Partial       bool
 	// PVs holds supplemental PersistentVolumes collected for S1 (cluster-scoped).
 	PVs []resources.PersistentVolumeDTO
+	// PDBs holds supplemental PodDisruptionBudgets collected for E2.
+	PDBs []resources.PodDisruptionBudgetDTO
 }
 
 // Collector performs bounded, authorized collection beyond the cached index. It
@@ -172,6 +177,7 @@ func (c *Coordinator) driveCollection(ctx context.Context, run *Run, index resou
 		Generation: run.Generation, Context: run.Context, ClusterProfileID: run.ClusterProfileID,
 		MaxOperations: budget.MaxOperations, PendingRefs: pendingConfigRefs(index),
 		CollectPersistentVolumes: true,
+		CollectPDBs:              true,
 	}
 	progress := func(p CollectProgress) {
 		c.mu.Lock()
@@ -195,6 +201,9 @@ func (c *Coordinator) driveCollection(ctx context.Context, run *Run, index resou
 	c.transition(run, RunEvaluating)
 	if len(result.PVs) > 0 {
 		index.PVs = append(index.PVs, result.PVs...)
+	}
+	if len(result.PDBs) > 0 {
+		index.PDBs = append(index.PDBs, result.PDBs...)
 	}
 	findings := Evaluate(Input{Index: index, Now: c.now().UTC(), Denied: result.Denied})
 	findings = applyVerifications(findings, result.Verifications)
