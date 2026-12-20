@@ -970,3 +970,29 @@ func TestIngressBackendSkipsDeniedOrUnknownServiceCoverage(t *testing.T) {
 		t.Fatal("denied Service coverage must skip N3")
 	}
 }
+
+func TestReplicaConcentrationIsPotentialNeverConfirmed(t *testing.T) {
+	t.Parallel()
+	node1, node2 := "worker-1", "worker-2"
+	index := resources.LocalIndexSnapshot{
+		Generation: "gen",
+		Pods: []resources.PodDTO{
+			{Namespace: "portal", Name: "api-a", Owner: &resources.OwnerDTO{Kind: "ReplicaSet", Name: "api-rs", UID: "rs-uid"}, Node: &node1},
+			{Namespace: "portal", Name: "api-b", Owner: &resources.OwnerDTO{Kind: "ReplicaSet", Name: "api-rs", UID: "rs-uid"}, Node: &node1},
+			{Namespace: "portal", Name: "web-a", Owner: &resources.OwnerDTO{Kind: "ReplicaSet", Name: "web-rs"}, Node: &node1},
+			{Namespace: "portal", Name: "web-b", Owner: &resources.OwnerDTO{Kind: "ReplicaSet", Name: "web-rs"}, Node: &node2},
+			{Namespace: "portal", Name: "single", Owner: &resources.OwnerDTO{Kind: "ReplicaSet", Name: "single-rs"}, Node: &node1},
+		},
+	}
+	got := Evaluate(Input{Index: index})
+	concentrated := find(got, "E2", "api-rs")
+	if concentrated == nil || concentrated.Certainty != Potential || concentrated.Impact != Info || concentrated.Code != "ReplicaConcentration" || concentrated.Domain != DomainWorkload {
+		t.Fatalf("single-node replicas must be Potential/Info/Workload (may be intentional, never Confirmed): %#v", concentrated)
+	}
+	if find(got, "E2", "web-rs") != nil {
+		t.Fatal("replicas spread across nodes must not be flagged")
+	}
+	if find(got, "E2", "single-rs") != nil {
+		t.Fatal("a single replica must not be flagged")
+	}
+}

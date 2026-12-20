@@ -166,6 +166,7 @@ func Evaluate(input Input) []Finding {
 	findings = append(findings, engine.hpaScaling()...)
 	findings = append(findings, engine.podResources()...)
 	findings = append(findings, engine.ingressBackends()...)
+	findings = append(findings, engine.replicaDistribution()...)
 	for i := range findings {
 		findings[i].Domain = ruleDomain(findings[i].Rule)
 	}
@@ -929,6 +930,46 @@ func (e engine) ingressBackends() []Finding {
 		}
 		if unresolved {
 			findings = append(findings, Finding{Rule: "N3", Subject: Subject{Kind: "Ingress", Namespace: ingress.Namespace, Name: ingress.Name}, Code: "BackendServiceUnresolved", Certainty: Potential, Impact: Warning, Evidence: []string{"BackendServiceNotVisible"}, Gaps: []string{"ServicesCoveragePartial"}, NextCheck: "GetService"})
+		}
+	}
+	return findings
+}
+
+// replicaDistribution projects E2 from the cached Pod inventory: two or more
+// replicas of the same ReplicaSet/StatefulSet scheduled on a single node are a
+// Potential concentration risk. Concentration may be intentional (affinity,
+// topology, small clusters), so it is never Confirmed and no rebalance is forced.
+// Pods without an owner or node are skipped.
+func (e engine) replicaDistribution() []Finding {
+	type group struct {
+		count   int
+		nodes   map[string]struct{}
+		subject Subject
+	}
+	groups := make(map[string]*group)
+	var order []string
+	for _, pod := range e.input.Index.Pods {
+		if pod.Owner == nil || pod.Node == nil || *pod.Node == "" {
+			continue
+		}
+		if pod.Owner.Kind != "ReplicaSet" && pod.Owner.Kind != "StatefulSet" {
+			continue
+		}
+		key := pod.Namespace + "\x00" + pod.Owner.Kind + "\x00" + pod.Owner.Name
+		entry := groups[key]
+		if entry == nil {
+			entry = &group{nodes: make(map[string]struct{}), subject: Subject{APIGroup: workloadAPIGroup(pod.Owner.Kind), Kind: pod.Owner.Kind, Namespace: pod.Namespace, Name: pod.Owner.Name, UID: pod.Owner.UID}}
+			groups[key] = entry
+			order = append(order, key)
+		}
+		entry.count++
+		entry.nodes[*pod.Node] = struct{}{}
+	}
+	var findings []Finding
+	for _, key := range order {
+		entry := groups[key]
+		if entry.count >= 2 && len(entry.nodes) == 1 {
+			findings = append(findings, Finding{Rule: "E2", Subject: entry.subject, Code: "ReplicaConcentration", Certainty: Potential, Impact: Info, Evidence: []string{"SingleNode"}, NextCheck: "ListPods"})
 		}
 	}
 	return findings
