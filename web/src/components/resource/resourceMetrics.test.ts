@@ -30,6 +30,25 @@ function metricCalls() {
 
 
 describe('row metrics', () => {
+  it('stops waiting on a denied or unavailable collection and shows no sample instead', async () => {
+    // Defect 01 at 0.14.0: a failed metrics query kept its namespaces in the
+    // pending set forever, so every affected Pod row rendered 'Collecting…'
+    // even though the provider answer was final.
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {
+      const namespace = new URL(String(input), 'http://127.0.0.1:2748').searchParams.get('namespace') ?? ''
+      return namespace === 'payments'
+        ? new Response(JSON.stringify({ code: 'FEATURE_UNAVAILABLE', message: 'Metrics Server is unavailable.' }), { status: 503, headers: { 'Content-Type': 'application/json' } })
+        : new Response(JSON.stringify({ code: 'FORBIDDEN', message: 'Metrics are forbidden.' }), { status: 403, headers: { 'Content-Type': 'application/json' } })
+    }))
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    const element = createElement(QueryClientProvider, { client }, createElement(RowProbe, { generation: 'gen_rows', namespaces: ['payments', 'billing'] }))
+    const view = render(element)
+    await vi.waitFor(() => expect(metricCalls()).toHaveLength(2))
+    view.rerender(element)
+    expect(view.container.textContent).toBe('pending=0 samples=0 values=0 unavailable=true')
+    vi.unstubAllGlobals()
+  })
+
   it('fetches one collection per namespace present in the loaded rows and merges the samples', async () => {
     vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {
       const namespace = new URL(String(input), 'http://127.0.0.1:2748').searchParams.get('namespace') ?? ''

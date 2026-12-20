@@ -42,7 +42,9 @@ export function useResourceMetrics(generation?: string, namespace?: string) {
     return () => window.clearTimeout(timer)
   }, [view.nextExpiry, clock.now])
   const data = query.data && view.value ? { ...query.data, block: { ...query.data.block, value: view.value } } : undefined
-  return { ...query, data, waitingForFirstSample: view.waiting }
+  // A failed collection is final (defect 01): never report 'Collecting…' while
+  // the provider already answered with an error.
+  return { ...query, data, waitingForFirstSample: view.waiting && !query.isError }
 }
 
 export interface RowMetrics {
@@ -100,8 +102,14 @@ export function useRowMetrics(generation: string | undefined, namespaces: string
     queries.forEach((query, index) => {
       const response = query.data
       if (!response) {
-        if (perNamespace) pendingNamespaces.add(targets[index])
-        else needed.forEach((namespace) => pendingNamespaces.add(namespace))
+        // A failed collection is a final answer, not a pending one (defect 01):
+        // waiting forever would pin every affected row on 'Collecting…'. The
+        // table keeps the samples it already has and flags unavailability.
+        if (!query.isError) {
+          if (perNamespace) pendingNamespaces.add(targets[index])
+          else needed.forEach((namespace) => pendingNamespaces.add(namespace))
+        }
+        unavailable = unavailable || query.isError
         return
       }
       unavailable = unavailable || query.isError || response.block.errors.length > 0
@@ -136,7 +144,6 @@ function expireMetrics(value: DashboardMetrics | undefined, now: number, initial
     nextExpiry: next.value,
   }
 }
-
 // Remove pontos cujo timestamp + 120s já passou. Ausência de timestamp é
 // tratada como válida: fixtures e provedores sem proveniência não são punidos.
 function expirePods(pods: PodMetric[] | undefined, now: number, next: { value: number }): PodMetric[] {
