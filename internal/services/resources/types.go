@@ -172,6 +172,14 @@ type ContainerPortDTO struct {
 	Protocol      string  `json:"protocol"`
 }
 
+// ContainerProbeDTO reports only the presence of each probe kind for a container.
+// Probe commands, HTTP paths/headers, ports and payloads never cross here (W4).
+type ContainerProbeDTO struct {
+	Liveness  bool `json:"liveness"`
+	Readiness bool `json:"readiness"`
+	Startup   bool `json:"startup"`
+}
+
 type ContainerSpecDTO struct {
 	Resources   ResourceBudgetDTO        `json:"resources"`
 	Environment []EnvironmentVariableDTO `json:"environment"`

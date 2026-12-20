@@ -1124,3 +1124,26 @@ func TestHTTPRouteResolvedRefsIsPotential(t *testing.T) {
 		t.Fatal("accepted/resolved HTTPRoute must not produce a finding")
 	}
 }
+
+func TestProbeRestartCorrelationIsPotential(t *testing.T) {
+	t.Parallel()
+	index := resources.LocalIndexSnapshot{
+		Generation: "gen",
+		Pods: []resources.PodDTO{
+			{Namespace: "portal", Name: "restarting", UID: "u1", Restarts: 3, Containers: []resources.PodContainerSummaryDTO{{Name: "api", Type: "regular"}}, ContainerResources: map[string]resources.ResourceBudgetDTO{"api": {CPURequest: int64Ptr(100)}}, ContainerProbes: map[string]resources.ContainerProbeDTO{"api": {Liveness: true}}},
+			{Namespace: "portal", Name: "norestarts", UID: "u2", Restarts: 0, Containers: []resources.PodContainerSummaryDTO{{Name: "api", Type: "regular"}}, ContainerResources: map[string]resources.ResourceBudgetDTO{"api": {CPURequest: int64Ptr(100)}}, ContainerProbes: map[string]resources.ContainerProbeDTO{"api": {Liveness: true}}},
+			{Namespace: "portal", Name: "noprobe", UID: "u3", Restarts: 3, Containers: []resources.PodContainerSummaryDTO{{Name: "api", Type: "regular"}}, ContainerResources: map[string]resources.ResourceBudgetDTO{"api": {CPURequest: int64Ptr(100)}}, ContainerProbes: map[string]resources.ContainerProbeDTO{"api": {Readiness: true}}},
+		},
+	}
+	got := Evaluate(Input{Index: index})
+	restarting := find(got, "W4", "restarting")
+	if restarting == nil || restarting.Certainty != Potential || restarting.Impact != Warning || restarting.Code != "ProbeRestartCorrelation" || restarting.Domain != DomainWorkload {
+		t.Fatalf("restarts with a liveness probe must be Potential/Warning/Workload (correlation not causation): %#v", restarting)
+	}
+	if find(got, "W4", "norestarts") != nil {
+		t.Fatal("pod without restarts must not be flagged")
+	}
+	if find(got, "W4", "noprobe") != nil {
+		t.Fatal("readiness-only probe must not be flagged (liveness correlation)")
+	}
+}

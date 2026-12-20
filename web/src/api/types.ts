@@ -647,6 +647,12 @@ export interface ConfigRef {
   kind: 'Env' | 'EnvFrom' | 'Volume' | 'Projected' | 'ImagePullSecret'
 }
 
+export interface ContainerProbe {
+  liveness: boolean
+  readiness: boolean
+  startup: boolean
+}
+
 export interface Pod {
   uid?: string
   containerCount?: number
@@ -658,6 +664,7 @@ export interface Pod {
   configMapRefs?: ConfigRef[]
   secretRefs?: ConfigRef[]
   portNames?: string[]
+  containerProbes?: Record<string, ContainerProbe>
   namespace: string
   name: string
   status: 'Running' | 'Pending' | 'Succeeded' | 'Failed' | 'Unknown'

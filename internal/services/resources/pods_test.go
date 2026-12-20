@@ -10,6 +10,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
 )
 
 func TestPodInventoryContainerStatesAndStartup(t *testing.T) {
@@ -218,5 +219,35 @@ func TestConvertPodProjectsNamedContainerPortsOnly(t *testing.T) {
 	encoded, _ := json.Marshal(dto.PortNames)
 	if strings.Contains(string(encoded), "8080") || strings.Contains(string(encoded), "9090") {
 		t.Fatalf("PortNames must carry names only, never port numbers: %s", encoded)
+	}
+}
+
+func TestConvertPodProjectsProbePresenceOnly(t *testing.T) {
+	t.Parallel()
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "portal", Name: "api", UID: "uid"},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{
+				{Name: "api", LivenessProbe: &corev1.Probe{ProbeHandler: corev1.ProbeHandler{Exec: &corev1.ExecAction{Command: []string{"secret-command"}}}}, ReadinessProbe: &corev1.Probe{ProbeHandler: corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{Path: "/private-path"}}}},
+				{Name: "sidecar", StartupProbe: &corev1.Probe{ProbeHandler: corev1.ProbeHandler{TCPSocket: &corev1.TCPSocketAction{Port: intstr.FromInt(9999)}}}},
+				{Name: "plain"},
+			},
+		},
+	}
+	dto := ConvertPod(pod, time.Unix(1000, 0))
+	if !reflect.DeepEqual(dto.ContainerProbes["api"], ContainerProbeDTO{Liveness: true, Readiness: true}) {
+		t.Fatalf("api probes = %#v", dto.ContainerProbes["api"])
+	}
+	if !reflect.DeepEqual(dto.ContainerProbes["sidecar"], ContainerProbeDTO{Startup: true}) {
+		t.Fatalf("sidecar probes = %#v", dto.ContainerProbes["sidecar"])
+	}
+	if _, ok := dto.ContainerProbes["plain"]; ok {
+		t.Fatal("container without probes must be omitted")
+	}
+	encoded, _ := json.Marshal(dto.ContainerProbes)
+	for _, prohibited := range []string{"secret-command", "private-path", "9999", "command", "path"} {
+		if strings.Contains(string(encoded), prohibited) {
+			t.Fatalf("ContainerProbes must carry presence only, leaked %q: %s", prohibited, encoded)
+		}
 	}
 }

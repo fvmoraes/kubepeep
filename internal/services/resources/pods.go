@@ -42,6 +42,9 @@ type PodDTO struct {
 	// regular/init containers, used to resolve named Service targetPorts (W4).
 	// Names only — never port numbers, addresses or probe payloads.
 	PortNames []string `json:"portNames,omitempty"`
+	// ContainerProbes reports probe presence per regular container (W4 probe/
+	// restart correlation). Presence flags only — never probe commands/paths.
+	ContainerProbes map[string]ContainerProbeDTO `json:"containerProbes,omitempty"`
 }
 
 // Inventory status only: never include container environment or Secret values.
@@ -112,7 +115,26 @@ func ConvertPod(value *corev1.Pod, now time.Time) PodDTO {
 		ConfigMapRefs:      podConfigMapRefsDetailed(value.Spec),
 		SecretRefs:         podSecretRefsDetailed(value.Spec),
 		PortNames:          podPortNames(value.Spec),
+		ContainerProbes:    podContainerProbes(value.Spec),
 	}
+}
+
+// podContainerProbes reports probe presence per regular container. Only the
+// presence of each probe kind is projected; probe commands, HTTP paths/headers,
+// ports and payloads never cross here (W4).
+func podContainerProbes(spec corev1.PodSpec) map[string]ContainerProbeDTO {
+	result := make(map[string]ContainerProbeDTO, len(spec.Containers))
+	for _, container := range spec.Containers {
+		flags := ContainerProbeDTO{
+			Liveness:  container.LivenessProbe != nil,
+			Readiness: container.ReadinessProbe != nil,
+			Startup:   container.StartupProbe != nil,
+		}
+		if flags.Liveness || flags.Readiness || flags.Startup {
+			result[container.Name] = flags
+		}
+	}
+	return result
 }
 
 // podPortNames collects the sorted, deduplicated named container ports across

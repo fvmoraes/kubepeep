@@ -172,6 +172,7 @@ func Evaluate(input Input) []Finding {
 	findings = append(findings, engine.quotaNearLimit()...)
 	findings = append(findings, engine.namedPorts()...)
 	findings = append(findings, engine.namespaceLifecycle()...)
+	findings = append(findings, engine.probeRestarts()...)
 	for i := range findings {
 		findings[i].Domain = ruleDomain(findings[i].Rule)
 	}
@@ -1119,6 +1120,34 @@ func (e engine) namespaceLifecycle() []Finding {
 			evidence = append(evidence, "ProlongedTermination")
 		}
 		findings = append(findings, Finding{Rule: "E2", Subject: Subject{Kind: "Namespace", Name: namespace.Name, UID: namespace.UID}, Code: "NamespaceTerminating", Certainty: Potential, Impact: Warning, Evidence: evidence, Gaps: []string{"FinalizerStateUnverified"}, NextCheck: "GetNamespace"})
+	}
+	return findings
+}
+
+// probeRestarts projects W4 from the cached Pod inventory: a Pod with restarts
+// whose regular container declares a liveness probe is a Potential probe/restart
+// correlation (the probe may be restarting the container). Correlation is not
+// causation, so it is never Confirmed; probe commands/paths/headers are never
+// read. Pods without restarts or without a liveness probe are not flagged.
+func (e engine) probeRestarts() []Finding {
+	var findings []Finding
+	for _, pod := range e.input.Index.Pods {
+		if pod.Restarts <= 0 {
+			continue
+		}
+		liveness := false
+		for _, container := range pod.Containers {
+			if container.Type != "regular" {
+				continue
+			}
+			if pod.ContainerProbes[container.Name].Liveness {
+				liveness = true
+				break
+			}
+		}
+		if liveness {
+			findings = append(findings, Finding{Rule: "W4", Subject: Subject{Kind: "Pod", Namespace: pod.Namespace, Name: pod.Name, UID: pod.UID}, Code: "ProbeRestartCorrelation", Certainty: Potential, Impact: Warning, Evidence: []string{"LivenessProbeWithRestarts"}, Gaps: []string{"ProbeCausationUnverified"}, NextCheck: "GetPod"})
+		}
 	}
 	return findings
 }
