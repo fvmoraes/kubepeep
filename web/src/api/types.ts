@@ -337,6 +337,14 @@ export interface DiagnosticFinding {
 
 export type DiagnosticRunState = 'queued' | 'collecting' | 'evaluating' | 'complete' | 'partial' | 'cancelled' | 'failed'
 
+export interface DiagnosticProgress {
+	collected: number
+	pending: number
+	denied: number
+	operations: number
+	domain: 'Workload' | 'Storage' | 'Network' | 'Config' | 'Event' | ''
+}
+
 export interface DiagnosticRun {
 	id: string
 	mode: 'Resource' | 'Environment'
@@ -351,6 +359,7 @@ export interface DiagnosticRun {
 	deadline: string
 	findings?: DiagnosticFinding[]
 	partial: boolean
+	progress: DiagnosticProgress
 }
 
 export interface LocalInvestigationResult {

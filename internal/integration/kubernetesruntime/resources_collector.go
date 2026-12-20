@@ -1,0 +1,136 @@
+package kubernetesruntime
+
+import (
+	"context"
+	"time"
+
+	"github.com/fvmoraes/kubepeep/internal/services/diagnostic"
+	"github.com/fvmoraes/kubepeep/internal/services/namespaces"
+	"github.com/fvmoraes/kubepeep/internal/services/resources"
+	"golang.org/x/time/rate"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+)
+
+// environmentCollector verifies pending config references with bounded,
+// authorized, metadata-only GETs. It never reads ConfigMap/Secret data, never
+// falls back to a typed read, and never mutates Kubernetes. A served 404 is the
+// only conclusive absence; a real 403 prevails over the cache; a 401 aborts the
+// collection (the session/cache is invalidated by recoverReadAuthentication); a
+// 429 stops collection respecting Retry-After without looping.
+type environmentCollector struct {
+	backend    *ResourceBackend
+	binding    namespaces.SelectionBinding
+	resolution namespaces.ScopeResolution
+	limiter    *rate.Limiter
+	// get performs one authorized metadata-only GET for a reference. It is a
+	// field so tests can inject a fake; production wires the backend readers.
+	get func(ctx context.Context, ref diagnostic.PendingRef) error
+}
+
+// EnvironmentCollector returns the async Environment collector bound to a fixed
+// selection. It rate-limits to 4 req/s with burst 2 and bounds each call to 3s;
+// the operation ceiling comes from the caller's CollectRequest. Navigation keeps
+// priority because collection only runs within these independent ceilings.
+func (backend *ResourceBackend) EnvironmentCollector(binding namespaces.SelectionBinding, resolution namespaces.ScopeResolution) diagnostic.Collector {
+	collector := &environmentCollector{backend: backend, binding: binding, resolution: resolution, limiter: rate.NewLimiter(rate.Limit(4), 2)}
+	collector.get = collector.backendGet
+	return collector
+}
+
+// backendGet dispatches to the metadata-only authorized readers. Secrets reuse
+// GetSecret (never data); ConfigMaps use a metadata-only GET (never the typed
+// client that would return data).
+func (c *environmentCollector) backendGet(ctx context.Context, ref diagnostic.PendingRef) error {
+	if ref.Kind == "Secret" {
+		_, err := c.backend.GetSecret(ctx, c.binding, c.resolution, ref.Namespace, ref.Name)
+		return err
+	}
+	return c.configMapMetadataGet(ctx, ref.Namespace, ref.Name)
+}
+
+func (c *environmentCollector) Collect(ctx context.Context, request diagnostic.CollectRequest, progress func(diagnostic.CollectProgress)) (diagnostic.CollectResult, error) {
+	result := diagnostic.CollectResult{}
+	total := len(request.PendingRefs)
+	denied := 0
+	for index, ref := range request.PendingRefs {
+		if ctx.Err() != nil {
+			return result, ctx.Err()
+		}
+		if result.Operations >= request.MaxOperations {
+			result.Partial = true
+			break
+		}
+		if err := c.limiter.Wait(ctx); err != nil {
+			return result, err
+		}
+		result.Operations++
+		callCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		outcome, stop, err := c.verify(callCtx, ref)
+		cancel()
+		if err != nil {
+			// 401: abort the whole collection; upstream already invalidated the
+			// affected session/cache. Never continue with rejected credentials.
+			return result, err
+		}
+		if stop {
+			// Server rate limit: respect Retry-After by stopping, not looping.
+			result.Partial = true
+			break
+		}
+		if outcome == diagnostic.VerifyDenied {
+			denied++
+		}
+		result.Verifications = append(result.Verifications, diagnostic.RefVerification{Ref: ref, Outcome: outcome})
+		progress(diagnostic.CollectProgress{
+			Collected: index + 1, Pending: total - (index + 1), Denied: denied,
+			Operations: result.Operations, Domain: diagnostic.DomainConfig,
+		})
+	}
+	return result, nil
+}
+
+// verify performs one authorized metadata-only GET and maps the outcome. The
+// boolean stop reports a server rate limit (collection must stop). The error is
+// non-nil only for a 401, which aborts the collection.
+func (c *environmentCollector) verify(ctx context.Context, ref diagnostic.PendingRef) (diagnostic.VerifyOutcome, bool, error) {
+	err := c.get(ctx, ref)
+	if err == nil {
+		return diagnostic.VerifyPresent, false, nil
+	}
+	switch resources.ErrorCodeOf(err) {
+	case resources.CodeNotFound:
+		return diagnostic.VerifyAbsent, false, nil
+	case resources.CodeForbidden:
+		return diagnostic.VerifyDenied, false, nil
+	case resources.CodeAuthenticationUnavailable:
+		return "", false, err
+	case resources.CodeRateLimited:
+		return "", true, nil
+	default:
+		return diagnostic.VerifyUnknown, false, nil
+	}
+}
+
+// configMapMetadataGet reads only ConfigMap metadata through the metadata client
+// (PartialObjectMetadata negotiation), never the typed client that would return
+// data. Authorization uses the same get boundary as the rest of the runtime; the
+// real GET remains the boundary when SSAR is unavailable.
+func (c *environmentCollector) configMapMetadataGet(ctx context.Context, namespace, name string) error {
+	origin := resources.Origin{Namespace: namespace, Version: "v1", Resource: "configmaps"}
+	if err := c.backend.authorizeGet(ctx, c.binding, origin, name); err != nil {
+		return err
+	}
+	requestContext, cancel, clients, err := c.backend.unary(ctx, c.binding)
+	if err != nil {
+		return err
+	}
+	defer cancel()
+	_, err = clients.metadata.Resource(schema.GroupVersionResource{Version: "v1", Resource: "configmaps"}).Namespace(namespace).Get(requestContext, name, metav1.GetOptions{})
+	if err != nil {
+		mapped := mapMetadataError(err, "ConfigMap metadata is unavailable.")
+		c.backend.recoverReadAuthentication(c.binding, mapped)
+		return mapped
+	}
+	return nil
+}

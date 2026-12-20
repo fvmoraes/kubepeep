@@ -1,0 +1,251 @@
+package diagnostic
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/fvmoraes/kubepeep/internal/services/resources"
+)
+
+type fakeCollector struct {
+	result   CollectResult
+	err      error
+	block    chan struct{}
+	progress []CollectProgress
+	started  chan struct{}
+}
+
+func (f *fakeCollector) Collect(ctx context.Context, _ CollectRequest, progress func(CollectProgress)) (CollectResult, error) {
+	if f.started != nil {
+		close(f.started)
+	}
+	for _, p := range f.progress {
+		progress(p)
+	}
+	if f.block != nil {
+		select {
+		case <-f.block:
+		case <-ctx.Done():
+			return CollectResult{}, ctx.Err()
+		}
+	}
+	return f.result, f.err
+}
+
+// waitForDone waits for a terminal run AND full release of the session/process
+// collection slots so sequential async tests do not contend.
+func waitForDone(t *testing.T, c *Coordinator, id string) Run {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		run, ok := c.Get(id)
+		c.mu.Lock()
+		active := c.activeCollection
+		c.mu.Unlock()
+		if ok && run.State.Terminal() && active == "" && len(processCollectionSlots) == 0 {
+			return run
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	run, _ := c.Get(id)
+	t.Fatalf("run did not finish and release slots: %#v", run)
+	return Run{}
+}
+
+func asyncIndex() resources.LocalIndexSnapshot {
+	return resources.LocalIndexSnapshot{
+		Generation: "gen",
+		Pods: []resources.PodDTO{{Namespace: "portal", Name: "api", UID: "uid-pod",
+			ConfigMapRefs: []resources.ConfigRefDTO{{Name: "missing", Kind: "Env"}, {Name: "opt", Kind: "Env", Optional: true}},
+			SecretRefs:    []resources.ConfigRefDTO{{Name: "creds", Kind: "Volume"}},
+		}},
+		Coverage: []resources.IndexCoverage{completeCoverage(resources.TopicConfigMaps)},
+	}
+}
+
+func TestAsyncCollectionAppliesAuthorizedVerifications(t *testing.T) {
+	collector := &fakeCollector{result: CollectResult{
+		Operations: 2,
+		Verifications: []RefVerification{
+			{Ref: PendingRef{Kind: "ConfigMap", Namespace: "portal", Name: "missing"}, Outcome: VerifyAbsent},
+			{Ref: PendingRef{Kind: "Secret", Namespace: "portal", Name: "creds"}, Outcome: VerifyDenied},
+		},
+	}}
+	c := NewCoordinator("gen", time.Now, nil)
+	run, err := c.StartEnvironmentAsync(context.Background(), "dev", 1, asyncIndex(), collector, Budget{MaxOperations: 120})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run.State != RunQueued {
+		t.Fatalf("async start must return queued run immediately: %#v", run)
+	}
+	done := waitForDone(t, c, run.ID)
+	if done.State != RunComplete {
+		t.Fatalf("expected complete: %#v", done)
+	}
+	config := find(done.Findings, "C2", "missing")
+	if config == nil || config.Certainty != Confirmed {
+		t.Fatalf("served 404 must confirm absence: %#v", config)
+	}
+	secret := find(done.Findings, "C2", "creds")
+	if secret == nil || secret.Certainty != PermissionDenied {
+		t.Fatalf("real 403 must be permission denied: %#v", secret)
+	}
+	if find(done.Findings, "C2", "opt") != nil {
+		t.Fatal("optional reference must never be pending")
+	}
+	if done.Progress.Operations != 2 {
+		t.Fatalf("progress must report operations: %#v", done.Progress)
+	}
+}
+
+func TestAsyncCollectionPresentResolvesAndUnknownKeepsCached(t *testing.T) {
+	collector := &fakeCollector{result: CollectResult{
+		Operations: 2,
+		Verifications: []RefVerification{
+			{Ref: PendingRef{Kind: "ConfigMap", Namespace: "portal", Name: "missing"}, Outcome: VerifyPresent},
+			{Ref: PendingRef{Kind: "Secret", Namespace: "portal", Name: "creds"}, Outcome: VerifyUnknown},
+		},
+	}}
+	c := NewCoordinator("gen", time.Now, nil)
+	run, err := c.StartEnvironmentAsync(context.Background(), "dev", 1, asyncIndex(), collector, Budget{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := waitForDone(t, c, run.ID)
+	if find(done.Findings, "C2", "missing") != nil {
+		t.Fatal("present target must resolve the pending finding")
+	}
+	secret := find(done.Findings, "C2", "creds")
+	if secret == nil || secret.Certainty != Unknown {
+		t.Fatalf("unknown verification keeps cached Unknown: %#v", secret)
+	}
+}
+
+func TestAsyncCollectionOperationCeilingIsPartial(t *testing.T) {
+	collector := &fakeCollector{result: CollectResult{Operations: 5}}
+	c := NewCoordinator("gen", time.Now, nil)
+	run, err := c.StartEnvironmentAsync(context.Background(), "dev", 1, asyncIndex(), collector, Budget{MaxOperations: 5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := waitForDone(t, c, run.ID)
+	if done.State != RunPartial || !done.Partial {
+		t.Fatalf("reaching the operation ceiling must be partial: %#v", done)
+	}
+}
+
+func TestAsyncCollectionCancelRetainsLocalPartial(t *testing.T) {
+	collector := &fakeCollector{block: make(chan struct{}), started: make(chan struct{})}
+	c := NewCoordinator("gen", time.Now, nil)
+	run, err := c.StartEnvironmentAsync(context.Background(), "dev", 1, asyncIndex(), collector, Budget{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-collector.started
+	if !c.Cancel(run.ID) {
+		t.Fatal("cancel must succeed on a non-terminal run")
+	}
+	done := waitForDone(t, c, run.ID)
+	if done.State != RunCancelled || !done.Partial {
+		t.Fatalf("cancel must retain a local partial: %#v", done)
+	}
+	if len(done.Findings) == 0 {
+		t.Fatal("cancelled run must retain the local cached summary")
+	}
+	if c.Cancel(run.ID) {
+		t.Fatal("cancel must be idempotent on a terminal run")
+	}
+}
+
+func TestAsyncCollectionGenerationDiscardStopsCollection(t *testing.T) {
+	collector := &fakeCollector{block: make(chan struct{}), started: make(chan struct{})}
+	c := NewCoordinator("gen", time.Now, nil)
+	run, err := c.StartEnvironmentAsync(context.Background(), "dev", 1, asyncIndex(), collector, Budget{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-collector.started
+	c.DiscardGeneration("gen2")
+	// The run is discarded (no replay into another generation); the collection
+	// goroutine must stop and release the session/process slots.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		c.mu.Lock()
+		active := c.activeCollection
+		c.mu.Unlock()
+		if active == "" && len(processCollectionSlots) == 0 {
+			if _, ok := c.Get(run.ID); ok {
+				t.Fatal("discarded run must not remain retrievable")
+			}
+			return
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	t.Fatal("generation discard did not stop the collection and release slots")
+}
+
+func TestAsyncCollectionBusyPerSession(t *testing.T) {
+	collector := &fakeCollector{block: make(chan struct{}), started: make(chan struct{})}
+	c := NewCoordinator("gen", time.Now, nil)
+	run, err := c.StartEnvironmentAsync(context.Background(), "dev", 1, asyncIndex(), collector, Budget{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-collector.started
+	if _, err := c.StartEnvironmentAsync(context.Background(), "dev", 1, asyncIndex(), &fakeCollector{}, Budget{}); err != ErrCollectionBusy {
+		t.Fatalf("second collection in the same session must be busy: %v", err)
+	}
+	close(collector.block)
+	waitForDone(t, c, run.ID)
+}
+
+func TestAsyncCollectionFailureMarksFailed(t *testing.T) {
+	collector := &fakeCollector{err: context.DeadlineExceeded}
+	c := NewCoordinator("gen", time.Now, nil)
+	run, err := c.StartEnvironmentAsync(context.Background(), "dev", 1, asyncIndex(), collector, Budget{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := waitForDone(t, c, run.ID)
+	if done.State != RunFailed {
+		t.Fatalf("collector error must mark the run failed: %#v", done)
+	}
+}
+
+func TestPendingConfigRefsSkipsOptionalAndVisible(t *testing.T) {
+	t.Parallel()
+	index := resources.LocalIndexSnapshot{
+		ConfigMaps: []resources.ConfigMapListDTO{{Namespace: "portal", Name: "visible"}},
+		Pods: []resources.PodDTO{{Namespace: "portal", Name: "api",
+			ConfigMapRefs: []resources.ConfigRefDTO{{Name: "visible", Kind: "Env"}, {Name: "missing", Kind: "Env"}, {Name: "opt", Kind: "Env", Optional: true}},
+			SecretRefs:    []resources.ConfigRefDTO{{Name: "creds", Kind: "Volume"}, {Name: "opt-secret", Kind: "Env", Optional: true}},
+		}},
+	}
+	refs := pendingConfigRefs(index)
+	want := []PendingRef{{Kind: "ConfigMap", Namespace: "portal", Name: "missing"}, {Kind: "Secret", Namespace: "portal", Name: "creds"}}
+	if len(refs) != 2 {
+		t.Fatalf("refs = %#v want %#v", refs, want)
+	}
+	for _, ref := range refs {
+		if ref.Name == "visible" || ref.Name == "opt" || ref.Name == "opt-secret" {
+			t.Fatalf("visible/optional refs must not be pending: %#v", ref)
+		}
+	}
+}
+
+func TestApplyVerificationsOnlyAffectsC2(t *testing.T) {
+	t.Parallel()
+	findings := []Finding{
+		{Rule: "W2", Subject: Subject{Kind: "Deployment", Namespace: "portal", Name: "api"}, Certainty: Confirmed},
+		{Rule: "C2", Subject: Subject{Kind: "ConfigMap", Namespace: "portal", Name: "missing"}, Certainty: Potential},
+	}
+	got := applyVerifications(findings, []RefVerification{{Ref: PendingRef{Kind: "ConfigMap", Namespace: "portal", Name: "missing"}, Outcome: VerifyAbsent}})
+	if got[0].Certainty != Confirmed || got[0].Rule != "W2" {
+		t.Fatalf("non-C2 finding must be untouched: %#v", got[0])
+	}
+	if got[1].Certainty != Confirmed {
+		t.Fatalf("C2 absent must be confirmed: %#v", got[1])
+	}
+}

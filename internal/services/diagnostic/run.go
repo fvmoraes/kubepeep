@@ -1,6 +1,7 @@
 package diagnostic
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"fmt"
@@ -55,10 +56,14 @@ type RunTarget struct {
 }
 
 // Budget bounds one run. The local Resource run reads only the cached index,
-// so MaxOperations counts index projections, never extra Kubernetes reads.
+// so MaxOperations counts index projections, never extra Kubernetes reads. An
+// async Environment collection spends MaxOperations on authorized Kubernetes
+// operations (pages, discovery, revisions, reconfirmations) and stops at the
+// first ceiling, reporting partial.
 type Budget struct {
-	MaxFindings int
-	Timeout     time.Duration
+	MaxFindings   int
+	MaxOperations int
+	Timeout       time.Duration
 }
 
 // Run is one investigation. Its ID is opaque high entropy and never authorizes
@@ -78,6 +83,11 @@ type Run struct {
 	Deadline         time.Time `json:"deadline"`
 	Findings         []Finding `json:"findings,omitempty"`
 	Partial          bool      `json:"partial"`
+	// Progress reports bounded async collection progress (collected/pending/
+	// denied/operations/domain). It is zero for synchronous local runs.
+	Progress CollectProgress `json:"progress"`
+	// cancel stops the async collection goroutine; never serialized.
+	cancel context.CancelFunc
 }
 
 // Coordinator owns local runs in memory. It performs no Kubernetes I/O: a
@@ -90,6 +100,8 @@ type Coordinator struct {
 	now          func() time.Time
 	random       io.Reader
 	rulesVersion string
+	// activeCollection is the ID of the one async collection allowed per session.
+	activeCollection string
 }
 
 // NewCoordinator creates a coordinator bound to a selection generation.
@@ -246,6 +258,9 @@ func (c *Coordinator) Cancel(id string) bool {
 	}
 	run.State = RunCancelled
 	run.Revision++
+	if run.cancel != nil {
+		run.cancel()
+	}
 	return true
 }
 
@@ -261,6 +276,12 @@ func (c *Coordinator) DiscardGeneration(generation string) {
 		return
 	}
 	c.generation = generation
+	for _, run := range c.runs {
+		if run.cancel != nil {
+			run.cancel()
+		}
+	}
+	c.activeCollection = ""
 	c.runs = make(map[string]*Run)
 }
 

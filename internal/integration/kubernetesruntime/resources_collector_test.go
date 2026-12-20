@@ -1,0 +1,230 @@
+package kubernetesruntime
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/fvmoraes/kubepeep/internal/services/diagnostic"
+	"github.com/fvmoraes/kubepeep/internal/services/namespaces"
+	"github.com/fvmoraes/kubepeep/internal/services/resources"
+	"golang.org/x/time/rate"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	kubefake "k8s.io/client-go/kubernetes/fake"
+	metadatafake "k8s.io/client-go/metadata/fake"
+	k8stesting "k8s.io/client-go/testing"
+)
+
+func fastCollector(get func(context.Context, diagnostic.PendingRef) error) *environmentCollector {
+	return &environmentCollector{limiter: rate.NewLimiter(rate.Limit(10000), 10000), get: get}
+}
+
+func ref(kind, name string) diagnostic.PendingRef {
+	return diagnostic.PendingRef{Kind: kind, Namespace: "portal", Name: name}
+}
+
+func notFoundErr() error {
+	return mapResourceError(apierrors.NewNotFound(schema.GroupResource{Resource: "configmaps"}, "missing"))
+}
+func forbiddenErr() error {
+	return mapResourceError(apierrors.NewForbidden(schema.GroupResource{Resource: "configmaps"}, "secret", errors.New("denied")))
+}
+func unauthorizedErr() error {
+	return mapResourceError(apierrors.NewUnauthorized("rejected"))
+}
+
+func TestCollectorMapsAuthorizedGetOutcomes(t *testing.T) {
+	t.Parallel()
+	get := func(_ context.Context, r diagnostic.PendingRef) error {
+		switch r.Name {
+		case "present":
+			return nil
+		case "absent":
+			return notFoundErr()
+		case "denied":
+			return forbiddenErr()
+		default:
+			return errors.New("transient")
+		}
+	}
+	c := fastCollector(get)
+	var progress []diagnostic.CollectProgress
+	result, err := c.Collect(context.Background(), diagnostic.CollectRequest{
+		MaxOperations: 120,
+		PendingRefs:   []diagnostic.PendingRef{ref("ConfigMap", "present"), ref("ConfigMap", "absent"), ref("Secret", "denied"), ref("ConfigMap", "other")},
+	}, func(p diagnostic.CollectProgress) { progress = append(progress, p) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []diagnostic.VerifyOutcome{diagnostic.VerifyPresent, diagnostic.VerifyAbsent, diagnostic.VerifyDenied, diagnostic.VerifyUnknown}
+	if len(result.Verifications) != 4 {
+		t.Fatalf("verifications = %#v", result.Verifications)
+	}
+	for i, verification := range result.Verifications {
+		if verification.Outcome != want[i] {
+			t.Fatalf("verification %d = %s want %s", i, verification.Outcome, want[i])
+		}
+	}
+	if result.Operations != 4 || result.Partial {
+		t.Fatalf("operations/partial wrong: %#v", result)
+	}
+	if len(progress) != 4 || progress[3].Collected != 4 || progress[3].Pending != 0 || progress[3].Denied != 1 || progress[3].Operations != 4 {
+		t.Fatalf("progress wrong: %#v", progress)
+	}
+}
+
+func TestCollectorUnauthorizedAbortsCollection(t *testing.T) {
+	t.Parallel()
+	calls := 0
+	get := func(_ context.Context, r diagnostic.PendingRef) error {
+		calls++
+		if r.Name == "bad" {
+			return unauthorizedErr()
+		}
+		return nil
+	}
+	c := fastCollector(get)
+	result, err := c.Collect(context.Background(), diagnostic.CollectRequest{
+		MaxOperations: 120,
+		PendingRefs:   []diagnostic.PendingRef{ref("ConfigMap", "ok"), ref("Secret", "bad"), ref("ConfigMap", "never")},
+	}, func(diagnostic.CollectProgress) {})
+	if err == nil {
+		t.Fatal("401 must abort the collection with an error")
+	}
+	if calls != 2 {
+		t.Fatalf("collection must stop at the 401, calls=%d", calls)
+	}
+	if len(result.Verifications) != 1 {
+		t.Fatalf("only the pre-401 verification is kept: %#v", result.Verifications)
+	}
+}
+
+func TestCollectorRateLimitStopsWithoutLooping(t *testing.T) {
+	t.Parallel()
+	calls := 0
+	get := func(_ context.Context, r diagnostic.PendingRef) error {
+		calls++
+		if r.Name == "limited" {
+			return resources.NewRateLimitedError(5*time.Second, nil)
+		}
+		return nil
+	}
+	c := fastCollector(get)
+	result, err := c.Collect(context.Background(), diagnostic.CollectRequest{
+		MaxOperations: 120,
+		PendingRefs:   []diagnostic.PendingRef{ref("ConfigMap", "ok"), ref("ConfigMap", "limited"), ref("ConfigMap", "never")},
+	}, func(diagnostic.CollectProgress) {})
+	if err != nil {
+		t.Fatalf("429 must stop gracefully, not error: %v", err)
+	}
+	if !result.Partial {
+		t.Fatal("429 stop must mark the result partial")
+	}
+	if calls != 2 {
+		t.Fatalf("must not loop past the 429, calls=%d", calls)
+	}
+}
+
+func TestCollectorOperationCeilingIsPartial(t *testing.T) {
+	t.Parallel()
+	calls := 0
+	get := func(_ context.Context, _ diagnostic.PendingRef) error { calls++; return nil }
+	c := fastCollector(get)
+	refs := []diagnostic.PendingRef{ref("ConfigMap", "a"), ref("ConfigMap", "b"), ref("ConfigMap", "c"), ref("ConfigMap", "d")}
+	result, err := c.Collect(context.Background(), diagnostic.CollectRequest{MaxOperations: 2, PendingRefs: refs}, func(diagnostic.CollectProgress) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Operations != 2 || calls != 2 || !result.Partial {
+		t.Fatalf("ceiling must stop at 2 operations and be partial: %#v calls=%d", result, calls)
+	}
+}
+
+func TestCollectorCancelledContextStops(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	c := fastCollector(func(_ context.Context, _ diagnostic.PendingRef) error { return nil })
+	_, err := c.Collect(ctx, diagnostic.CollectRequest{MaxOperations: 120, PendingRefs: []diagnostic.PendingRef{ref("ConfigMap", "a")}}, func(diagnostic.CollectProgress) {})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled context must stop collection: %v", err)
+	}
+}
+
+func collectorTestBackend(metadataClient *metadatafake.FakeMetadataClient, typedClient *kubefake.Clientset) (*ResourceBackend, namespaces.SelectionBinding, namespaces.ScopeResolution) {
+	binding := namespaces.SelectionBinding{ClusterProfileID: 1, Context: "ctx", Generation: "gen"}
+	resolution := namespaces.ScopeResolution{ScopeName: "scope", Namespaces: []string{"portal"}}
+	backend := &ResourceBackend{
+		clients:    fixedResourceClientProvider{set: resourceClientSet{kubernetes: typedClient, metadata: metadataClient}},
+		authorizer: &allowResourceAuthorization{},
+		now:        time.Now,
+	}
+	return backend, binding, resolution
+}
+
+func TestCollectorConfigMapVerificationIsMetadataOnly(t *testing.T) {
+	t.Parallel()
+	scheme := metadatafake.NewTestScheme()
+	metav1.AddMetaToScheme(scheme)
+	metadataObject := &metav1.PartialObjectMetadata{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMap"}, ObjectMeta: metav1.ObjectMeta{Namespace: "portal", Name: "settings", UID: "cm-uid"}}
+	metadataClient := metadatafake.NewSimpleMetadataClient(scheme, metadataObject)
+	typedClient := kubefake.NewSimpleClientset(&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "portal", Name: "settings"}, Data: map[string]string{"key": "must-never-be-read"}})
+	backend, binding, resolution := collectorTestBackend(metadataClient, typedClient)
+	collector := backend.EnvironmentCollector(binding, resolution).(*environmentCollector)
+	if err := collector.backendGet(context.Background(), ref("ConfigMap", "settings")); err != nil {
+		t.Fatal(err)
+	}
+	if actions := typedClient.Actions(); len(actions) != 0 {
+		t.Fatalf("typed ConfigMap client (data) was accessed: %#v", actions)
+	}
+	actions := metadataClient.Actions()
+	if len(actions) != 1 || actions[0].GetVerb() != "get" || actions[0].GetResource().Resource != "configmaps" {
+		t.Fatalf("expected a single metadata get on configmaps: %#v", actions)
+	}
+}
+
+func TestCollectorConfigMapNeverFallsBackToTypedOnUnsupportedMetadata(t *testing.T) {
+	t.Parallel()
+	scheme := metadatafake.NewTestScheme()
+	metav1.AddMetaToScheme(scheme)
+	metadataClient := metadatafake.NewSimpleMetadataClient(scheme)
+	metadataClient.PrependReactor("get", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewGenericServerResponse(406, "", schema.GroupResource{Resource: "configmaps"}, "", "", 0, false)
+	})
+	typedClient := kubefake.NewSimpleClientset(&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "portal", Name: "settings"}, Data: map[string]string{"key": "must-never-be-returned"}})
+	backend, binding, resolution := collectorTestBackend(metadataClient, typedClient)
+	collector := backend.EnvironmentCollector(binding, resolution).(*environmentCollector)
+	err := collector.backendGet(context.Background(), ref("ConfigMap", "settings"))
+	if resources.ErrorCodeOf(err) != resources.CodeFeatureUnavailable {
+		t.Fatalf("metadata negotiation must fail closed, got %v", err)
+	}
+	if actions := typedClient.Actions(); len(actions) != 0 {
+		t.Fatalf("typed ConfigMap client was used as fallback: %#v", actions)
+	}
+}
+
+func TestCollectorSecretVerificationIsMetadataOnly(t *testing.T) {
+	t.Parallel()
+	scheme := metadatafake.NewTestScheme()
+	metav1.AddMetaToScheme(scheme)
+	metadataObject := &metav1.PartialObjectMetadata{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Secret"}, ObjectMeta: metav1.ObjectMeta{Namespace: "portal", Name: "creds", UID: "secret-uid"}}
+	metadataClient := metadatafake.NewSimpleMetadataClient(scheme, metadataObject)
+	typedClient := kubefake.NewSimpleClientset(&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: "portal", Name: "creds"}, Data: map[string][]byte{"token": []byte("must-never-be-read")}})
+	backend, binding, resolution := collectorTestBackend(metadataClient, typedClient)
+	collector := backend.EnvironmentCollector(binding, resolution).(*environmentCollector)
+	if err := collector.backendGet(context.Background(), ref("Secret", "creds")); err != nil {
+		t.Fatal(err)
+	}
+	if actions := typedClient.Actions(); len(actions) != 0 {
+		t.Fatalf("typed Secret client (data) was accessed: %#v", actions)
+	}
+	actions := metadataClient.Actions()
+	if len(actions) != 1 || actions[0].GetVerb() != "get" || actions[0].GetResource().Resource != "secrets" {
+		t.Fatalf("expected a single metadata get on secrets: %#v", actions)
+	}
+}
