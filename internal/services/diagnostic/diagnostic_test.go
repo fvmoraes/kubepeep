@@ -934,3 +934,39 @@ func TestPodResourcesUnsetIsPotentialNeverWaste(t *testing.T) {
 		t.Fatal("container with a limit must not be flagged (only fully unset)")
 	}
 }
+
+func TestIngressBackendUnresolvedIsPotential(t *testing.T) {
+	t.Parallel()
+	index := resources.LocalIndexSnapshot{
+		Generation: "gen",
+		Coverage:   []resources.IndexCoverage{completeCoverage(resources.TopicServices)},
+		Services:   []resources.ServiceDTO{{Namespace: "portal", Name: "api"}},
+		Ingresses: []resources.IngressDTO{
+			{Namespace: "portal", Name: "resolved", Paths: []resources.IngressPathDTO{{Backend: resources.IngressBackendDTO{ServiceName: "api"}}}},
+			{Namespace: "portal", Name: "unresolved", Paths: []resources.IngressPathDTO{{Backend: resources.IngressBackendDTO{ServiceName: "missing"}}}},
+		},
+	}
+	got := Evaluate(Input{Index: index})
+	unresolved := find(got, "N3", "unresolved")
+	if unresolved == nil || unresolved.Certainty != Potential || unresolved.Impact != Warning || unresolved.Code != "BackendServiceUnresolved" || unresolved.Domain != DomainNetwork {
+		t.Fatalf("unresolved backend must be Potential/Warning/Network (Service may be out of scope, never Confirmed): %#v", unresolved)
+	}
+	if find(got, "N3", "resolved") != nil {
+		t.Fatal("resolved backend must not produce a finding")
+	}
+}
+
+func TestIngressBackendSkipsDeniedOrUnknownServiceCoverage(t *testing.T) {
+	t.Parallel()
+	ingresses := []resources.IngressDTO{{Namespace: "portal", Name: "unresolved", Paths: []resources.IngressPathDTO{{Backend: resources.IngressBackendDTO{ServiceName: "missing"}}}}}
+	// Unknown coverage (no Services coverage entry) must skip the rule.
+	unknown := Evaluate(Input{Index: resources.LocalIndexSnapshot{Generation: "gen", Ingresses: ingresses, Services: []resources.ServiceDTO{{Namespace: "portal", Name: "api"}}}})
+	if find(unknown, "N3", "unresolved") != nil {
+		t.Fatal("unknown Service coverage must skip N3 (never cross scope to prove absence)")
+	}
+	// Denied coverage must skip the rule.
+	denied := Evaluate(Input{Index: resources.LocalIndexSnapshot{Generation: "gen", Ingresses: ingresses, Coverage: []resources.IndexCoverage{completeCoverage(resources.TopicServices)}}, Denied: []SourceRef{{Topic: resources.TopicServices, Namespace: "portal"}}})
+	if find(denied, "N3", "unresolved") != nil {
+		t.Fatal("denied Service coverage must skip N3")
+	}
+}

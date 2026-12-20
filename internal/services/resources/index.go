@@ -55,6 +55,8 @@ type LocalIndexSnapshot struct {
 	// HPAs holds supplemental HorizontalPodAutoscalers collected for W5. Empty for
 	// synchronous local runs.
 	HPAs []HorizontalPodAutoscalerDTO `json:"-"`
+	// Ingresses retains cached Ingresses for the N3 backend-resolution rule.
+	Ingresses []IngressDTO `json:"-"`
 }
 
 type Investigation struct {
@@ -218,6 +220,7 @@ func (index *LocalIndexSnapshot) addObject(object TopicObject) {
 		index.Events = append(index.Events, value)
 		index.Resources = append(index.Resources, IndexedResource{Kind: "Event", Namespace: value.Namespace, Name: value.Name, UID: value.UID, Status: value.Type})
 	case IngressDTO:
+		index.Ingresses = append(index.Ingresses, value)
 		index.Resources = append(index.Resources, IndexedResource{APIGroup: "networking.k8s.io", Kind: "Ingress", Namespace: value.Namespace, Name: value.Name})
 	}
 }

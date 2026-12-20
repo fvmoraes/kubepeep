@@ -165,6 +165,7 @@ func Evaluate(input Input) []Finding {
 	findings = append(findings, engine.resilience()...)
 	findings = append(findings, engine.hpaScaling()...)
 	findings = append(findings, engine.podResources()...)
+	findings = append(findings, engine.ingressBackends()...)
 	for i := range findings {
 		findings[i].Domain = ruleDomain(findings[i].Rule)
 	}
@@ -893,6 +894,41 @@ func (e engine) podResources() []Finding {
 		}
 		if unset {
 			findings = append(findings, Finding{Rule: "W4", Subject: Subject{Kind: "Pod", Namespace: pod.Namespace, Name: pod.Name, UID: pod.UID}, Code: "ResourcesUnset", Certainty: Potential, Impact: Info, Evidence: []string{"NoRequestsNoLimits"}, Gaps: []string{"LimitRangeDefaultUnverified"}, NextCheck: "GetPod"})
+		}
+	}
+	return findings
+}
+
+// ingressBackends projects N3 from the cached Ingress/Service inventory: an
+// Ingress path whose Service backend is not visible in the same namespace is a
+// Potential unresolved reference. The Service may be outside the loaded scope, so
+// it is never Confirmed; static objects never prove connectivity, and scope is
+// never crossed to prove absence. Denied/unknown Service coverage skips the rule.
+func (e engine) ingressBackends() []Finding {
+	var findings []Finding
+	for _, ingress := range e.input.Index.Ingresses {
+		state := e.sourceState(resources.TopicServices, ingress.Namespace)
+		if state == SourceDenied || state == SourceUnknown {
+			continue
+		}
+		visible := make(map[string]struct{})
+		for _, service := range e.input.Index.Services {
+			if service.Namespace == ingress.Namespace {
+				visible[service.Name] = struct{}{}
+			}
+		}
+		unresolved := false
+		for _, path := range ingress.Paths {
+			if path.Backend.ServiceName == "" {
+				continue
+			}
+			if _, ok := visible[path.Backend.ServiceName]; !ok {
+				unresolved = true
+				break
+			}
+		}
+		if unresolved {
+			findings = append(findings, Finding{Rule: "N3", Subject: Subject{Kind: "Ingress", Namespace: ingress.Namespace, Name: ingress.Name}, Code: "BackendServiceUnresolved", Certainty: Potential, Impact: Warning, Evidence: []string{"BackendServiceNotVisible"}, Gaps: []string{"ServicesCoveragePartial"}, NextCheck: "GetService"})
 		}
 	}
 	return findings
