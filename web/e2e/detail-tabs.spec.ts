@@ -97,6 +97,24 @@ for (const kind of ['Pod', 'Deployment']) {
   })
 }
 
+test('Resource investigation runs the local six-state analysis from the Investigation tab', async ({ page }) => {
+  // A specific route intercepts the local analysis POST before the read-only
+  // catch-all, so it is not recorded as a resource mutation.
+  await page.route('**/api/v1/investigations', route => route.fulfill({ json: { data: {
+    investigation: { generation, target: { kind: 'Deployment', namespace: 'payments', name: 'api', uid: metadata.uid }, ownerChain: [], pods: [], services: [], endpointSlices: [], configMaps: [], pvcs: [], events: [], coverage: [] },
+    run: { id: 'run_e2e', mode: 'Resource', target: { kind: 'Deployment', namespace: 'payments', name: 'api' }, generation, context: 'development', clusterProfileId: 1, rulesVersion: 'v1', state: 'complete', revision: 4, createdAt: '2026-10-01T00:00:00Z', deadline: '2026-10-01T00:00:10Z', partial: false, progress: { collected: 0, pending: 0, denied: 0, operations: 0, domain: '' }, findings: [{ rule: 'W2', domain: 'Workload', subject: { kind: 'Deployment', namespace: 'payments', name: 'api', uid: metadata.uid }, code: 'ReplicasUnavailable', certainty: 'Confirmed', impact: 'Critical', evidence: ['AvailableBelowDesired'] }] },
+  } } }))
+  await page.goto('/workloads/deployments/payments/api')
+  const panel = page.locator('.workspace-panel')
+  await panel.getByRole('tab', { name: 'Investigation', exact: true }).click()
+  const investigation = panel.getByRole('region', { name: 'Resource investigation' })
+  await investigation.getByRole('button', { name: 'Investigate', exact: true }).click()
+  await expect(investigation).toContainText('Deployment · payments/api')
+  await expect(investigation).toContainText('ReplicasUnavailable')
+  await expect(investigation).toContainText('Confirmed')
+  await expect(panel.getByRole('alert')).toHaveCount(0)
+})
+
 test('StatefulSet PVCs preserve scoped related names and CronJob Jobs use explicit references', async ({ page }) => {
   await page.goto('/workloads/statefulsets/payments/api')
   const panel = page.locator('.workspace-panel')

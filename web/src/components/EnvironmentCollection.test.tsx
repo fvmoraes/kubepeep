@@ -106,3 +106,25 @@ it('surfaces a busy collection as an error banner', async () => {
 	expect(screen.getByRole('alert')).toHaveTextContent(/already active/)
 	client.clear()
 })
+
+it('cancels the collection with Escape when focus is within the panel', async () => {
+	vi.useFakeTimers()
+	let cancelled = false
+	vi.stubGlobal('fetch', vi.fn(async (input: string) => {
+		if (input.endsWith('/environment/start')) return json(runFixture({ state: 'queued' }))
+		if (input.endsWith('/cancel')) { cancelled = true; return json(runFixture({ state: 'cancelled', partial: true, revision: 5, findings: [] })) }
+		if (input.endsWith('/investigations/run_1')) return cancelled
+			? json(runFixture({ state: 'cancelled', partial: true, revision: 5, findings: [] }))
+			: json(runFixture({ state: 'collecting', revision: 2, progress: { collected: 1, pending: 3, denied: 0, operations: 1, domain: 'Workload' } }))
+		throw new Error(`unexpected ${input}`)
+	}))
+	const { client } = renderCollection()
+	fireEvent.click(screen.getByRole('button', { name: 'Start investigation' }))
+	await flush()
+	const cancelButton = screen.getByRole('button', { name: 'Cancel investigation' })
+	cancelButton.focus()
+	fireEvent.keyDown(cancelButton, { key: 'Escape' })
+	await flush()
+	expect(screen.getByText('Partial local summary')).toBeInTheDocument()
+	client.clear()
+})

@@ -73,7 +73,7 @@ export function EnvironmentCollection({ generation, csrfToken }: EnvironmentColl
 	const error = start.error ?? (run.error as Error | null)
 
 	return (
-		<section aria-label="Environment investigation" className="flex flex-col gap-3">
+		<section aria-label="Environment investigation" className="flex flex-col gap-3" onKeyDown={event => { if (event.key === 'Escape' && collecting) cancel.mutate() }}>
 			<div className="flex flex-wrap items-center justify-between gap-2">
 				<div className="flex flex-col gap-0.5">
 					<h2 className="text-heading text-kp-text">Environment investigation</h2>
