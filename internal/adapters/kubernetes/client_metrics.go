@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/fvmoraes/kubepeep/internal/observability"
+	"github.com/fvmoraes/kubepeep/internal/throttle"
 	utilnet "k8s.io/apimachinery/pkg/util/net"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/util/flowcontrol"
@@ -99,6 +100,13 @@ func observeRateLimit(config *rest.Config, registry *observability.Registry, tra
 		limiter = flowcontrol.NewTokenBucketRateLimiter(copy.QPS, copy.Burst)
 	}
 	if limiter != nil {
+		// The unary family carries both the interactive collection path and
+		// the background watch snapshot fan-out on one token bucket. The gate
+		// serves interactive waiters first without changing the budget, so
+		// the first page no longer queues behind the snapshot (PH3-1500).
+		if traffic == "unary" {
+			limiter = throttle.NewGate(limiter)
+		}
 		copy.RateLimiter = measuredRateLimiter{RateLimiter: limiter, registry: registry, traffic: traffic}
 	}
 	return copy

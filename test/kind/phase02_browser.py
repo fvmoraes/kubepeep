@@ -129,7 +129,6 @@ def main() -> None:
 
                 browser_environment = os.environ.copy()
                 browser_environment["KUBEPEEP_PHASE02_ORIGIN"] = origin
-                browser_environment["KUBEPEEP_PHASE02_LIVE_RESET"] = "1"
                 completed = subprocess.run(
                     ["npm", "run", "test:e2e", "--", "phase02-real.spec.ts", "--workers=1", "--retries=0",
                      "--reporter=list", "--output", str(temporary_path / "results")],

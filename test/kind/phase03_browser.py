@@ -102,7 +102,6 @@ def main() -> None:
                     raise RuntimeError("the Phase 3 medium scope did not resolve all 50 namespaces")
                 browser_environment = os.environ.copy()
                 browser_environment["KUBEPEEP_PHASE03_ORIGIN"] = origin
-                browser_environment["KUBEPEEP_PHASE03_PERF_INCIDENT_1500"] = "1"
                 subprocess.run(
                     ["npm", "run", "test:e2e", "--", "phase03-real.spec.ts", "--workers=1", "--retries=0",
                      "--reporter=list", "--output", str(temporary_path / "results")],

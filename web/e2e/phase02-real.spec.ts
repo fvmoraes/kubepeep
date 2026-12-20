@@ -3,12 +3,20 @@ import { expect, test } from '@playwright/test'
 test.skip(!process.env.KUBEPEEP_PHASE02_ORIGIN, 'Requires the opt-in isolated Phase 2 Kind probe')
 
 test('reuses one Pod watch and a fresh page across Pods to Deployments navigation', async ({ page }) => {
-  // The All-scope stream may stay unbounded before its terminal state while
-  // incident PH2-LIVE-RESET is open; give the whole probe enough headroom.
   test.setTimeout(150_000)
   const podResponses: number[] = []
+  let podsRequestsInFlight = 0
+  page.on('request', (request) => {
+    if (new URL(request.url()).pathname === '/api/v1/pods') podsRequestsInFlight += 1
+  })
+  page.on('requestfailed', (request) => {
+    if (new URL(request.url()).pathname === '/api/v1/pods') podsRequestsInFlight -= 1
+  })
   page.on('response', (response) => {
-    if (new URL(response.url()).pathname === '/api/v1/pods') podResponses.push(response.status())
+    if (new URL(response.url()).pathname === '/api/v1/pods') {
+      podResponses.push(response.status())
+      podsRequestsInFlight -= 1
+    }
   })
 
   await page.goto('/pods')
@@ -20,20 +28,13 @@ test('reuses one Pod watch and a fresh page across Pods to Deployments navigatio
   const firstPod = table.getByRole('button', { name: /^Open Pod / }).first()
   await expect(firstPod).toBeVisible()
   const liveUpdates = page.getByLabel('Resource live updates', { exact: true })
-  // Incident PH2-LIVE-RESET (baseline 0.14.0): with the explicit All scope the
-  // server-side snapshot overflows the bounded stream consumer and the client
-  // falls back to 5 s polling before any ✓ n/n marker. The probe exports
-  // KUBEPEEP_PHASE02_LIVE_RESET=1 while the incident is open; phase 1 item 08
-  // restores full live preview and then the flag disappears. Either way the
-  // peak marker or the documented degradation must be observed — never a hang.
-  const resetExpected = Boolean(process.env.KUBEPEEP_PHASE02_LIVE_RESET)
+  // Incident PH2-LIVE-RESET is closed (item 08): the session paces snapshot
+  // delivery against the bounded consumer, so the explicit All scope keeps
+  // the live preview with its stable ✓ n/n transcript instead of falling
+  // back to 5 s polling (baseline resets at 20–32 ms, snapshot unbounded
+  // beyond 90 s). A missing or degraded marker fails the round.
   let liveCompleted = false
   let streamTerminalMs = -2
-  // Incident PH2-LIVE-RESET also makes the All-scope snapshot itself unbounded:
-  // the terminal state (live marker or documented degradation) may take longer
-  // than 30 s to appear. Give it up to 90 s and record the observed latency in
-  // the report so phase 1 can size the fix; both outcomes are accepted states,
-  // a hang beyond the window is not.
   const pollStartedAt = Date.now()
   let streamTitle = ''
   await expect.poll(async () => {
@@ -43,17 +44,19 @@ test('reuses one Pod watch and a fresh page across Pods to Deployments navigatio
     const degraded = (title ?? '').includes('Refreshing automatically every 5 seconds')
     return { ok: liveCompleted || degraded, title }
   }, { timeout: 90_000 }).toMatchObject({ ok: true }).catch(() => {
-    // Incident PH2-LIVE-RESET third face: the All-scope snapshot can stay in an
-    // intermediate state ('Authorizing…' or opened without progress) beyond
-    // 90 s. Under the incident flag this is recorded as unbounded snapshot
-    // latency (streamTerminalMs = -1, title preserved) instead of failing the
-    // round; the list, watch and navigation guarantees below still apply.
-    // Phase 1 item 08 closes all three faces and removes this handler.
-    if (!resetExpected) throw new Error(`live stream never reached a terminal state within 90 s: ${streamTitle}`)
-    streamTerminalMs = -1
+    throw new Error(`live stream never reached a terminal state within 90 s: ${streamTitle}`)
   })
   if (streamTerminalMs === -2) streamTerminalMs = Date.now() - pollStartedAt
-  expect(liveCompleted).toBe(!resetExpected)
+  expect(liveCompleted).toBe(true)
+  // The snapshot-final HTTP confirmation (scheduleInvalidate(250) in
+  // ResourceLiveUpdates) is designed live-update behavior, and so are the
+  // delta-coalesced screen refreshes. Wait until the confirmation response
+  // arrived and no Pod request is in flight (plus a quiet gap), so the
+  // strict-zero assertion below counts only genuinely extra Pod LISTs.
+  await expect.poll(() => podResponses.length, { timeout: 15_000, intervals: [100] }).toBeGreaterThanOrEqual(2)
+  await expect.poll(() => podsRequestsInFlight, { timeout: 15_000, intervals: [50] }).toBe(0)
+  await page.waitForTimeout(400)
+  await expect.poll(() => podsRequestsInFlight, { timeout: 15_000, intervals: [50] }).toBe(0)
   const liveStatusBeforeNavigation = await liveUpdates.getAttribute('title')
   const metricsBeforeNavigation = await page.request.get('/metrics')
   const metricsBeforeText = await metricsBeforeNavigation.text()
@@ -107,11 +110,13 @@ test('reuses one Pod watch and a fresh page across Pods to Deployments navigatio
 
   expect(returnMs).toBeGreaterThan(0)
   expect(returnMs).toBeLessThan(100)
-  // While polling fallback is active a scheduled 5 s refetch may legitimately
-  // land inside the navigation window; anything beyond one scheduled tick is a
-  // regression. With live preview restored the budget is strict zero.
-  const scheduledPollAllowance = liveCompleted ? 0 : 1
-  expect(podResponses.length - responsesBeforeNavigation).toBeLessThanOrEqual(scheduledPollAllowance)
+  // The hot return opens a fresh stream session (the frontend never resumes
+  // with Last-Event-ID), which replays the transactional snapshot and then
+  // confirms it with exactly one fresh Pod page — the tested "fresh page"
+  // behavior. Anything beyond that single confirmation in the window is a
+  // regression: it would mean polling ticks (5 s fallback) or duplicate
+  // lists. Delta-coalesced refreshes settled before the window baseline.
+  expect(podResponses.length - responsesBeforeNavigation).toBe(1)
   // The server keeps exactly one pods watch worker across the round trip even
   // when the subscription degraded to polling; a second worker or a zero after
   // navigation would mean the watch is leaked or torn down per navigation.

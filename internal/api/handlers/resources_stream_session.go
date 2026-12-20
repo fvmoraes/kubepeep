@@ -20,6 +20,26 @@ import (
 const defaultResourceReplayRetention = 30 * time.Second
 const defaultStreamReauthorizationInterval = 60 * time.Second
 
+const (
+	// Snapshot delivery yields to the bounded consumers instead of bursting
+	// into their queues: pending bytes above the watermark pause the
+	// deliverer until the reader drains, so a slow reader keeps receiving
+	// steady progress and the whole transactional snapshot instead of a
+	// slow_consumer reset (incident PH2-LIVE-RESET, face one). The client
+	// queue limits themselves stay unchanged. The deliverer runs off the
+	// session loop on purpose: the loop must keep draining the watch
+	// subscriptions, otherwise the manager-side queues overflow and reset
+	// the stream from upstream.
+	snapshotDrainWatermarkBytes = 256 << 10
+	snapshotPaceStep            = 5 * time.Millisecond
+	// Per-wait budget that only expires when a consumer makes no progress at
+	// all; any drained byte extends it. A consumer that never drains still
+	// reaches its documented slow_consumer terminal in bounded time (face
+	// two); a real reader never waits the full budget.
+	defaultSnapshotPaceBudget = 500 * time.Millisecond
+	maxSnapshotDeliveryWait   = 60 * time.Second
+)
+
 type resourceStreamSource struct {
 	topic        resourcecore.Topic
 	key          string
@@ -58,6 +78,10 @@ type resourceStreamSession struct {
 	idleTimer   *time.Timer
 	expired     bool
 	createdAt   time.Time
+	// deliveryDone receives the topic once its async snapshot delivery
+	// finished; the session loop then flushes the deltas buffered while the
+	// paced delivery was in flight.
+	deliveryDone chan resourcecore.Topic
 }
 
 type resourceReplayClient struct {
@@ -85,6 +109,7 @@ func (handler *ResourceStreams) createStreamSession(binding namespaces.Selection
 		requestedNamespaceCount: len(requested.Namespaces),
 		topics:                  append([]resourcecore.Topic(nil), topics...), streamID: randomOpaque("str_"), ring: ring,
 		ctx: ctx, cancel: cancel, clients: map[*resourceReplayClient]struct{}{}, snapshotIDs: map[resourcecore.Topic]string{}, createdAt: handler.now().UTC(),
+		deliveryDone: make(chan resourcecore.Topic, len(topics)),
 	}
 	if resolution.PreferGlobal && !requested.PreferGlobal {
 		session.allowedNamespaces = make(map[string]struct{}, len(requested.Namespaces))
@@ -361,6 +386,10 @@ func (session *resourceStreamSession) publishTerminal(event resourcecore.StreamE
 
 func (session *resourceStreamSession) run() {
 	incoming := make(chan resourceStreamIncoming, min(resourcecore.MaximumStreamQueueEvents, max(1, len(session.sources)*8)))
+	// Snapshot deliveries finish off the session loop; this channel carries
+	// the completion signal so the loop can flush the deltas buffered while
+	// the paced delivery was in flight.
+	deliveryDone := make(chan resourcecore.Topic, len(session.topics))
 	for _, source := range session.sources {
 		source := source
 		go func() {
@@ -395,6 +424,22 @@ func (session *resourceStreamSession) run() {
 		select {
 		case <-session.ctx.Done():
 			return
+		case topic := <-deliveryDone:
+			state := states[topic]
+			if state == nil {
+				continue
+			}
+			session.mu.Lock()
+			state.delivering = false
+			buffered := state.buffered
+			state.buffered = nil
+			state.bufferedBytes = 0
+			session.mu.Unlock()
+			for _, event := range buffered {
+				if !session.publish(event) {
+					return
+				}
+			}
 		case <-reauthorize.C:
 			if err := session.service.ReauthorizeTopics(session.ctx, session.binding, session.resolution, session.topics); err != nil {
 				session.publishTerminal(resourcecore.StreamEvent{Event: "error", Topic: session.topics[0], Generation: session.binding.Generation, Reason: string(resourcecore.ErrorCodeOf(err)), RefetchRequired: true})
@@ -479,25 +524,28 @@ func (session *resourceStreamSession) run() {
 							return
 						}
 						state.complete = true
-						for _, chunk := range chunks {
-							if !session.publish(chunk) {
-								return
-							}
-						}
-						for _, buffered := range state.buffered {
-							if !session.publish(buffered) {
-								return
-							}
-						}
-						state.buffered = nil
+						state.delivering = true
+						// Paced delivery runs off the session loop: the loop
+						// must keep draining the watch subscriptions while the
+						// bounded consumers catch up, and this topic's deltas
+						// keep buffering until the flush signal arrives.
+						session.deliverSnapshot(item.source.topic, state, chunks)
 					}
 					continue
 				}
-				if !state.buffer(event) {
-					session.publishTerminal(resourcecore.StreamEvent{Event: "reset", Topic: item.source.topic, Generation: session.binding.Generation, Reason: "slow_consumer", RefetchRequired: true})
+				session.mu.Lock()
+				buffering := !state.complete || state.delivering
+				session.mu.Unlock()
+				if buffering {
+					if !state.buffer(event) {
+						session.publishTerminal(resourcecore.StreamEvent{Event: "reset", Topic: item.source.topic, Generation: session.binding.Generation, Reason: "slow_consumer", RefetchRequired: true})
+						return
+					}
+					continue
+				}
+				if !session.publish(event) {
 					return
 				}
-				continue
 			}
 			if !session.publish(event) {
 				return
@@ -514,9 +562,14 @@ type resourceTopicSnapshot struct {
 	items           []resourcecore.TopicObject
 	resourceVersion string
 	complete        bool
-	buffered        []resourcecore.StreamEvent
-	bufferedBytes   int
-	itemBytes       int
+	// delivering marks the async paced delivery of the transactional
+	// snapshot chunks. While it holds, this topic's live deltas keep
+	// buffering in the same bounded buffer used before completion so the
+	// chunk order on the wire stays transactional.
+	delivering    bool
+	buffered      []resourcecore.StreamEvent
+	bufferedBytes int
+	itemBytes     int
 }
 
 func (state *resourceTopicSnapshot) addItems(items []resourcecore.TopicObject) bool {
@@ -547,6 +600,97 @@ func (state *resourceTopicSnapshot) buffer(event resourcecore.StreamEvent) bool 
 
 func newResourceReplayClient() *resourceReplayClient {
 	return &resourceReplayClient{signal: make(chan struct{}, 1), queue: []resourceReplayDelivery{}}
+}
+
+// pendingBytes reports the undelivered wire bytes queued for this client so
+// the snapshot publisher can yield before overflowing the bounded queue.
+func (client *resourceReplayClient) pendingBytes() int {
+	client.mu.Lock()
+	defer client.mu.Unlock()
+	return client.bytes
+}
+
+// paceSnapshotDelivery waits until every attached client drained below the
+// snapshot watermark before the next chunk. A consumer showing progress
+// extends its own budget, so a slow-but-alive reader is never punished; a
+// consumer that never drains publishes anyway once the budget expires, which
+// then surfaces as that client's documented slow_consumer terminal in
+// bounded time instead of an unbounded intermediate phase (face two).
+func (session *resourceStreamSession) paceSnapshotDelivery(ctx context.Context) bool {
+	budget := session.handler.snapshotPaceBudget
+	if budget <= 0 {
+		budget = defaultSnapshotPaceBudget
+	}
+	totalDeadline := session.handler.now().Add(maxSnapshotDeliveryWait)
+	pending := session.maxClientPending()
+	for pending > snapshotDrainWatermarkBytes {
+		if pending < 0 || session.ctx.Err() != nil {
+			return false
+		}
+		if !session.handler.now().Before(totalDeadline) {
+			return true
+		}
+		deadline := session.handler.now().Add(budget)
+		for session.handler.now().Before(deadline) {
+			select {
+			case <-ctx.Done():
+				return false
+			case <-time.After(snapshotPaceStep):
+			}
+			next := session.maxClientPending()
+			if next < 0 || session.ctx.Err() != nil {
+				return false
+			}
+			if next != pending {
+				// Any movement counts as progress: the reader is alive.
+				pending = next
+				deadline = session.handler.now().Add(budget)
+			}
+			if next <= snapshotDrainWatermarkBytes {
+				return true
+			}
+		}
+		return true
+	}
+	return true
+}
+
+// maxClientPending returns the largest undelivered wire bytes across the
+// attached clients, or -1 when the session already reached a terminal state.
+func (session *resourceStreamSession) maxClientPending() int {
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	if session.expired || session.terminal != nil {
+		return -1
+	}
+	pending := 0
+	for client := range session.clients {
+		if value := client.pendingBytes(); value > pending {
+			pending = value
+		}
+	}
+	return pending
+}
+
+// deliverSnapshot publishes the transactional snapshot chunks from a separate
+// goroutine so pacing never stalls the session loop: the loop keeps draining
+// the watch subscriptions and buffering this topic's live deltas, and the
+// chunk order on the wire stays transactional.
+func (session *resourceStreamSession) deliverSnapshot(topic resourcecore.Topic, state *resourceTopicSnapshot, chunks []resourcecore.StreamEvent) {
+	go func() {
+		for _, chunk := range chunks {
+			if !session.paceSnapshotDelivery(session.ctx) {
+				return
+			}
+			if !session.publish(chunk) {
+				return
+			}
+		}
+		select {
+		case session.deliveryDone <- topic:
+		case <-session.ctx.Done():
+		}
+	}()
 }
 
 func (client *resourceReplayClient) push(entry resourcecore.ReplayEntry) bool {

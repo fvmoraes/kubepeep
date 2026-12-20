@@ -800,6 +800,12 @@ func (worker *watchWorker) markInitialUnsupported(key string, err error) {
 
 // relist creates a new consistent LIST checkpoint after a cold start or a
 // resourceVersion expiration. It never publishes a partial list.
+// Bounded preview fan-out: subscriber queues reject any single event larger
+// than MaximumStreamEventBytes, so a whole list page (up to 100 items of a
+// global Pod list, ~87 KB) must travel as several small preview events. The
+// densest DTO family stays far below the per-event budget at this size.
+const maximumPreviewItemsPerEvent = 32
+
 func (worker *watchWorker) relist() (string, error) {
 	token, err := worker.cacheSubscription.BeginRefresh(worker.ctx)
 	if err != nil {
@@ -819,7 +825,13 @@ func (worker *watchWorker) relist() (string, error) {
 			if len(items) == 0 {
 				return true
 			}
-			return worker.broadcast(StreamEvent{Event: "progress", Topic: worker.key.Topic, Generation: worker.key.Generation, Items: append([]TopicObject(nil), items...)})
+			for start := 0; start < len(items); start += maximumPreviewItemsPerEvent {
+				end := min(start+maximumPreviewItemsPerEvent, len(items))
+				if !worker.broadcast(StreamEvent{Event: "progress", Topic: worker.key.Topic, Generation: worker.key.Generation, Items: append([]TopicObject(nil), items[start:end]...)}) {
+					return false
+				}
+			}
+			return true
 		})
 	} else {
 		snapshot, err = worker.manager.port.List(worker.ctx, worker.key)

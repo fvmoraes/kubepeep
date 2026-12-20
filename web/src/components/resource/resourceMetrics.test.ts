@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { render } from '@testing-library/react'
 import { createElement } from 'react'
-import { podHPA, podResourceUsage, resourceUsage, useRowMetrics } from './resourceMetrics'
+import { podHPA, podResourceUsage, resourceUsage, rowMetricBatches, useRowMetrics } from './resourceMetrics'
 import type { HorizontalPodAutoscaler, Pod, PodMetric, Workload } from '../../api/types'
 
 function block(pods: unknown[], errors: unknown[] = []) {
@@ -140,6 +140,71 @@ describe('row metrics', () => {
 })
 
 const budget = { cpuRequestMillicores: 100, cpuLimitMillicores: 200, memoryRequestBytes: 1024, memoryLimitBytes: 2048 }
+
+describe('row metric batches', () => {
+  const dispersed = (count: number) => Array.from({ length: count }, (_, index) => `ns-${String(index).padStart(2, '0')}`)
+
+  it('keeps per-namespace collections for small row sets', () => {
+    expect(rowMetricBatches([])).toBeNull()
+    expect(rowMetricBatches(['payments'])).toBeNull()
+    expect(rowMetricBatches(dispersed(8))).toBeNull()
+  })
+
+  it('batches dispersed rows into explicit small blocks', () => {
+    const fifty = dispersed(50)
+    expect(rowMetricBatches(fifty)).toEqual([fifty.slice(0, 25), fifty.slice(25)])
+    expect(rowMetricBatches(dispersed(9))).toEqual([dispersed(9)])
+  })
+
+  it('covers the 99/100/101 request-ceiling boundaries', () => {
+    expect(rowMetricBatches(dispersed(99))?.map((batch) => batch.length)).toEqual([25, 25, 25, 24])
+    expect(rowMetricBatches(dispersed(100))?.map((batch) => batch.length)).toEqual([25, 25, 25, 25])
+    expect(rowMetricBatches(dispersed(101))).toBeNull()
+  })
+
+  it('deduplicates and sorts namespaces before batching', () => {
+    const batches = rowMetricBatches(['ns-b', 'ns-a', 'ns-b', 'ns-c', 'ns-d', 'ns-e', 'ns-f', 'ns-g', 'ns-h', 'ns-i'])
+    expect(batches).toEqual([['ns-a', 'ns-b', 'ns-c', 'ns-d', 'ns-e', 'ns-f', 'ns-g', 'ns-h', 'ns-i']])
+  })
+
+  it('collects dispersed rows with one explicit batch per block instead of one call per namespace', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {
+      const url = new URL(String(input), 'http://127.0.0.1:2748')
+      const pods = url.searchParams.getAll('namespace').map((namespace) => ({ namespace, pod: `pod-${namespace}`, uid: `uid-${namespace}`, cpuMillicores: 10, memoryBytes: 1024, containers: [] }))
+      return jsonResponse(payload(pods))
+    }))
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    const element = createElement(QueryClientProvider, { client }, createElement(RowProbe, { generation: 'gen_rows', namespaces: dispersed(20) }))
+    const view = render(element)
+    await vi.waitFor(() => expect(metricCalls()).toHaveLength(1))
+    const sizes = metricCalls().map((path) => new URL(path, 'http://127.0.0.1:2748').searchParams.getAll('namespace').length)
+    expect(sizes).toEqual([20])
+    view.rerender(element)
+    // O lote respondeu pelo bloco inteiro: nenhum namespace pendente e as 20
+    // amostras presentes no mapa mesclado.
+    expect(view.container.textContent).toBe('pending=0 samples=20 values=20 unavailable=false')
+    vi.unstubAllGlobals()
+  })
+
+  it('marks a failed batch unavailable without pinning its namespaces as collecting', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {
+      const url = new URL(String(input), 'http://127.0.0.1:2748')
+      const first = url.searchParams.getAll('namespace')[0]
+      if (first === 'ns-00') return new Response(JSON.stringify({ code: 'FEATURE_UNAVAILABLE', message: 'Metrics Server is unavailable.' }), { status: 503, headers: { 'Content-Type': 'application/json' } })
+      const pods = url.searchParams.getAll('namespace').map((namespace) => ({ namespace, pod: `pod-${namespace}`, uid: `uid-${namespace}`, cpuMillicores: 10, memoryBytes: 1024, containers: [] }))
+      return jsonResponse(payload(pods))
+    }))
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    const element = createElement(QueryClientProvider, { client }, createElement(RowProbe, { generation: 'gen_rows', namespaces: dispersed(30) }))
+    const view = render(element)
+    await vi.waitFor(() => expect(metricCalls()).toHaveLength(2))
+    view.rerender(element)
+    // O lote que falhou é uma resposta final (defeito 01): os seus namespaces
+    // não ficam presos em 'Collecting…'; o lote saudável mantém as amostras.
+    expect(view.container.textContent).toBe('pending=0 samples=5 values=5 unavailable=true')
+    vi.unstubAllGlobals()
+  })
+})
 
 describe('resource bars', () => {
   it.each([[79, 'healthy'], [80, 'warning'], [90, 'warning'], [91, 'danger'], [120, 'danger']] as const)('classifies %d%% without losing over-capacity usage', (percent, tone) => {

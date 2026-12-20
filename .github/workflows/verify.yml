@@ -319,11 +319,11 @@ jobs:
           kubectl --kubeconfig "$PROBE_DIR/kubeconfig" --context kind-kubepeep-browser create -f test/kind/benchmark/browser-viewer.yaml
 
       - name: Run the restored real browser probes
-        # Advisory while incident PH3-1500 and runner calibration stay open
-        # (plan sections 04A and T2): collection of evidence on every SHA
-        # without blocking PRs on uncalibrated runners. Flip to required once
-        # item 08 closes the incident and three green rounds exist on this
-        # runner class; preparation and cleanup failures above still block.
+        # Incident PH3-1500 is closed by item 08 (paced snapshot delivery and
+        # interactive-first rate limiter admission; budgets restored in the
+        # probe). The step stays advisory only until three green rounds exist
+        # on this runner class (plan T2 calibration); preparation and cleanup
+        # failures above still block.
         continue-on-error: true
         env:
           KUBEPEEP_KIND_KUBECONFIG: ${{ runner.temp }}/kind-browser/kubeconfig

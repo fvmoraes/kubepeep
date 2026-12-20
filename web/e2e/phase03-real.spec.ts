@@ -98,19 +98,12 @@ test('loads the 50-namespace Kind Pod scope with real authorization and paints a
   if (dwellMs >= 1_000 && !process.env.KUBEPEEP_PHASE03_DELAY_HTTP) {
     expect(markers.firstPodRowMs).toBeLessThan(500)
     expect(firstVisibleRow!.value).toBeLessThan(500)
-    // Incident PH3-1500 (baseline 0.14.0): the HTTP confirmation of the first
-    // page is issued only after the live snapshot finishes, so the committed
-    // first page lands at ~1.7–2.3 s and the stream resets as slow_consumer.
-    // Measured 2058.4 / 1673.7 / 2247.5 ms across three isolated rounds. The
-    // probe exports KUBEPEEP_PHASE03_PERF_INCIDENT_1500=1 until phase 1 item
-    // 08 closes the incident; then this flag disappears and the original
-    // budget applies again on every round.
-    if (process.env.KUBEPEEP_PHASE03_PERF_INCIDENT_1500) {
-      console.log(`Phase 03 incident PH3-1500: first-page commit ${fullPageAfterClickMs}ms (budget 1500ms)`)
-      expect(fullPageAfterClickMs).toBeLessThan(5_000)
-    } else {
-      expect(fullPageAfterClickMs).toBeLessThan(1_500)
-    }
+    // Incident PH3-1500 is closed (item 08): the shared unary rate limiter
+    // serves the interactive first-page collection before the background
+    // watch snapshot fan-out, so the HTTP confirmation runs in parallel with
+    // the live snapshot. Baseline commits were 859.7–2444.9 ms because the
+    // list queued behind the whole snapshot; the original budget applies.
+    expect(fullPageAfterClickMs).toBeLessThan(1_500)
   }
 })
 
