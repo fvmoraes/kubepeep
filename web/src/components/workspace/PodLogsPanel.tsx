@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { APIError, getPod, getPodLogs, getSession } from '../../api/client'
+import { PermissionHint, type PermissionHintProps } from '../PermissionHint'
 import type { SelectionSummary } from '../../api/types'
 import { appendLogBatch } from '../resource/boundedLogLines'
 import { consumeAggregateStream, type AggregatedLogLine, type LogTarget } from '../resource/podLogStream'
@@ -46,6 +47,7 @@ function PodLogSession({ targetKey, generation, previous, setPrevious, container
   const [captureState, setCaptureState] = useState({ lines: 0, truncated: false })
   const [status, setStatus] = useState('Connecting…')
   const [error, setError] = useState('')
+  const [denied, setDenied] = useState<PermissionHintProps | null>(null)
   const [downloadScope, setDownloadScope] = useState('session')
   const [downloading, setDownloading] = useState(false)
   const [downloadNote, setDownloadNote] = useState('')
@@ -96,6 +98,12 @@ function PodLogSession({ targetKey, generation, previous, setPrevious, container
       flush()
       if (logAccessLost(cause)) {
         clearCapture()
+      }
+      if (cause instanceof APIError && (cause.status === 403 || cause.code === 'FORBIDDEN')) {
+        // Item 06: name the exact capability at the point of denial instead of
+        // a generic message. Structured fields only; no raw server text.
+        const target = targets[0]
+        setDenied({ verb: 'get', resource: 'pods', subresource: 'log', namespace: target?.namespace ?? null, resourceName: targets.length === 1 ? target?.pod ?? null : null })
       }
       setError(cause instanceof Error ? cause.message : 'Logs unavailable.')
       setStatus('Disconnected')
@@ -171,6 +179,7 @@ function PodLogSession({ targetKey, generation, previous, setPrevious, container
     {limited ? <p role="note" className="m-0 text-content text-kp-yellow">Showing the first 5 Pod/container streams. Downloads use these same targets.</p> : null}
     {captureState.truncated ? <p role="note" className="m-0 text-content text-kp-yellow">Session capture is partial (64 MiB or line limit). Live viewing continues.</p> : null}
     {downloadNote ? <p role="status" className="m-0 text-content text-kp-yellow">{downloadNote}</p> : null}
+    {denied ? <PermissionHint {...denied} /> : null}
     {detailError || error ? <p role="alert" className="m-0 text-content text-kp-red">{error || detailError}</p> : null}
     <pre ref={output} tabIndex={0} onScroll={(event) => { const element = event.currentTarget; setFollowTail(element.scrollHeight - element.scrollTop - element.clientHeight < 24) }} className={`log-output mono m-0 overflow-auto rounded-md border border-kp-overlay-0 bg-kp-crust p-3 text-content ${wrap ? 'whitespace-pre-wrap break-words' : 'whitespace-pre'}`} aria-label={aggregate ? 'Aggregated log output' : 'Log output'}>{visible.map((line, index) => <span key={index}><time className="text-kp-overlay-text">{line.timestamp ?? ''} </time>{aggregate ? <span className="text-kp-mauve">{line.pod} </span> : null}<span className="text-kp-sky">{line.container} </span>{line.text}{line.truncated ? ' [truncated]' : ''}{'\n'}</span>)}</pre>
   </section>
