@@ -28,6 +28,9 @@ type PodDTO struct {
 	Owner              *OwnerDTO                    `json:"owner"`
 	AgeSeconds         int64                        `json:"ageSeconds"`
 	Problematic        bool                         `json:"problematic"`
+	// Inventory-only reason for attention (for example CrashLoopBackOff or
+	// Pending). Never container environment or Secret content.
+	Reason             string                       `json:"reason,omitempty"`
 	Starting           bool                         `json:"starting"`
 	Terminating        bool                         `json:"terminating,omitempty"`
 	ConfigMaps         []string                     `json:"configMaps,omitempty"`
@@ -94,6 +97,7 @@ func ConvertPod(value *corev1.Pod, now time.Time) PodDTO {
 		Owner:              owner,
 		AgeSeconds:         ageSeconds(value.CreationTimestamp.Time, now),
 		Problematic:        health.ProblemReason != "",
+		Reason:             health.ProblemReason,
 		Starting:           health.Starting,
 		Terminating:        health.Terminating,
 		ConfigMaps:         podConfigMapRefs(value.Spec),

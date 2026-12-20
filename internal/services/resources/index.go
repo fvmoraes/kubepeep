@@ -21,6 +21,8 @@ type IndexedResource struct {
 	Namespace string `json:"namespace"`
 	Name      string `json:"name"`
 	Status    string `json:"status,omitempty"`
+	// Inventory-only attention reason for Pods (for example CrashLoopBackOff).
+	Reason string `json:"reason,omitempty"`
 }
 
 type NamespaceIndexCounts struct {
@@ -298,7 +300,7 @@ func (index LocalIndexSnapshot) Investigate(kind, namespace, name string) Invest
 		}
 	}
 	for _, pod := range pods {
-		result.Pods = append(result.Pods, IndexedResource{Kind: "Pod", Namespace: pod.Namespace, Name: pod.Name, Status: pod.Status})
+		result.Pods = append(result.Pods, IndexedResource{Kind: "Pod", Namespace: pod.Namespace, Name: pod.Name, Status: pod.Status, Reason: pod.Reason})
 	}
 	for _, service := range index.Services {
 		if service.Namespace == namespace && anyPodMatches(service.Selector, pods) {

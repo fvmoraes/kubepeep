@@ -141,6 +141,31 @@ func TestIndexCoverageRequiresEveryWorkloadGVRForEveryExpectedNamespace(t *testi
 	}
 }
 
+func TestInvestigationCarriesThePodAttentionReason(t *testing.T) {
+	t.Parallel()
+	// Item 07: the investigation payload must expose the inventory-only reason
+	// (for example CrashLoopBackOff) so the UI can suggest the next permitted
+	// read. The reason never carries container environment or Secret content.
+	index := LocalIndexSnapshot{
+		Generation: "gen",
+		Coverage:   []IndexCoverage{{Topic: TopicPods, State: CacheStateFresh, Complete: true}},
+		Pods: []PodDTO{
+			{Namespace: "portal", Name: "portal-api-abc", Status: "Running", Reason: "CrashLoopBackOff"},
+			{Namespace: "portal", Name: "portal-api-def", Status: "Running"},
+		},
+	}
+	index.Resources = []IndexedResource{{Kind: "Pod", Namespace: "portal", Name: "portal-api-abc", Status: "Running"}}
+
+	got := index.Investigate("Pod", "portal", "portal-api-abc")
+	if len(got.Pods) != 1 || got.Pods[0].Reason != "CrashLoopBackOff" {
+		t.Fatalf("investigation pods = %#v", got.Pods)
+	}
+	sibling := index.Investigate("Pod", "portal", "portal-api-def")
+	if len(sibling.Pods) != 1 || sibling.Pods[0].Reason != "" {
+		t.Fatalf("healthy pod must not carry a reason: %#v", sibling.Pods)
+	}
+}
+
 func TestInvestigationResolvesOwnerServiceStorageConfigAndEventsLocally(t *testing.T) {
 	t.Parallel()
 	index := LocalIndexSnapshot{

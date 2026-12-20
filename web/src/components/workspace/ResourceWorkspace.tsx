@@ -10,6 +10,7 @@ import { DataEntries, SecretData, WorkloadEnvironment } from './WorkloadData'
 import { relatedResources } from './relatedResources'
 import { PodMetrics, WorkloadMetrics } from './WorkloadMetrics'
 import { PodHistory } from './PodHistory'
+import { nextChecks } from '../resource/nextChecks'
 import { lazy, Suspense, useState } from 'react'
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ChevronLeft, ChevronRight, X } from 'lucide-react'
@@ -155,12 +156,23 @@ function availableTabsFor(entry: WorkspaceEntry): ResourceTab[] {
 }
 
 function InvestigationView({ value, onOpen }: { value: Investigation; onOpen: (ref: ResourceRef) => void }) {
+	const checks = nextChecks(value)
 	const groups: Array<[string, Investigation[keyof Pick<Investigation, 'ownerChain' | 'pods' | 'services' | 'endpointSlices' | 'configMaps' | 'pvcs' | 'events'>]]> = [
 		['Owner chain', value.ownerChain], ['Pods', value.pods], ['Services', value.services], ['EndpointSlices', value.endpointSlices], ['ConfigMaps', value.configMaps], ['PersistentVolumeClaims', value.pvcs], ['Events', value.events],
 	]
 	const incomplete = value.coverage.filter((item) => !item.complete)
 	return <div className="grid gap-3">
 		{incomplete.length > 0 ? <p className="rounded-md border border-kp-yellow-border bg-kp-yellow-bg px-3 py-2 text-content text-kp-yellow" role="status">Partial local coverage: {incomplete.map((item) => item.topic).join(', ')}. Absence below does not prove absence in the cluster.</p> : null}
+		{checks.length > 0 ? <section className="rounded-lg border border-kp-overlay-0 bg-kp-surface-1 p-3" aria-label="Next checks">
+			<h3 className="m-0 text-heading text-kp-text">Next checks</h3>
+			<p className="m-0 mt-1 text-content text-kp-overlay-text">Deterministic observations from the local index. Suggested reads only — no action is taken and correlation is not causation.</p>
+			<ul className="m-0 mt-2 grid list-none gap-2 p-0">
+				{checks.map((check) => <li key={check.id} className="grid gap-1 rounded-md border border-kp-overlay-0 bg-kp-surface-2 px-2.5 py-2">
+					<span className="text-content text-kp-text">{check.text}</span>
+					<span className="text-content text-kp-overlay-text">{check.basis}</span>
+				</li>)}
+			</ul>
+		</section> : null}
 		<div className="grid gap-3 sm:grid-cols-2">
 			{groups.map(([label, resources]) => <section key={label} className="rounded-lg border border-kp-overlay-0 bg-kp-surface-1 p-3"><h3 className="text-heading text-kp-text">{label}</h3>{resources.length === 0 ? <p className="mt-1 text-content text-kp-overlay-text">No item in the loaded local index.</p> : <ul className="mt-2 grid list-none gap-1 p-0">{resources.map((resource) => {
 				const navigable = resource.kind !== 'Event'

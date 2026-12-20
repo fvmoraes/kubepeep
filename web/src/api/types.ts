@@ -285,6 +285,8 @@ export interface IndexedResource {
 	namespace?: string
 	name: string
 	status?: string
+	/** Inventory-only attention reason for Pods (for example CrashLoopBackOff). */
+	reason?: string
 }
 
 export interface LocalResourceIndex {
