@@ -907,3 +907,30 @@ func TestHPAScalingInactiveAndLimitedArePotential(t *testing.T) {
 		t.Fatalf("inactive must take priority over limited (one finding per HPA): %#v", both)
 	}
 }
+
+func TestPodResourcesUnsetIsPotentialNeverWaste(t *testing.T) {
+	t.Parallel()
+	index := resources.LocalIndexSnapshot{
+		Generation: "gen",
+		Pods: []resources.PodDTO{
+			{Namespace: "portal", Name: "unset", UID: "u1", Containers: []resources.PodContainerSummaryDTO{{Name: "api", Type: "regular"}}, ContainerResources: map[string]resources.ResourceBudgetDTO{"api": {}}},
+			{Namespace: "portal", Name: "set", UID: "u2", Containers: []resources.PodContainerSummaryDTO{{Name: "api", Type: "regular"}}, ContainerResources: map[string]resources.ResourceBudgetDTO{"api": {CPURequest: int64Ptr(100)}}},
+			{Namespace: "portal", Name: "initonly", UID: "u3", Containers: []resources.PodContainerSummaryDTO{{Name: "init", Type: "init"}}, ContainerResources: map[string]resources.ResourceBudgetDTO{"init": {}}},
+			{Namespace: "portal", Name: "partial", UID: "u4", Containers: []resources.PodContainerSummaryDTO{{Name: "api", Type: "regular"}}, ContainerResources: map[string]resources.ResourceBudgetDTO{"api": {CPULimit: int64Ptr(500)}}},
+		},
+	}
+	got := Evaluate(Input{Index: index})
+	unset := find(got, "W4", "unset")
+	if unset == nil || unset.Certainty != Potential || unset.Impact != Info || unset.Code != "ResourcesUnset" || unset.Domain != DomainWorkload {
+		t.Fatalf("fully unset regular container must be Potential/Info/Workload (LimitRange may default, never waste): %#v", unset)
+	}
+	if find(got, "W4", "set") != nil {
+		t.Fatal("container with a request must not be flagged")
+	}
+	if find(got, "W4", "initonly") != nil {
+		t.Fatal("init containers must be excluded")
+	}
+	if find(got, "W4", "partial") != nil {
+		t.Fatal("container with a limit must not be flagged (only fully unset)")
+	}
+}

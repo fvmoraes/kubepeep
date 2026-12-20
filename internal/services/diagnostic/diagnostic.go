@@ -164,6 +164,7 @@ func Evaluate(input Input) []Finding {
 	findings = append(findings, engine.storageInventory()...)
 	findings = append(findings, engine.resilience()...)
 	findings = append(findings, engine.hpaScaling()...)
+	findings = append(findings, engine.podResources()...)
 	for i := range findings {
 		findings[i].Domain = ruleDomain(findings[i].Rule)
 	}
@@ -866,6 +867,32 @@ func (e engine) hpaScaling() []Finding {
 			findings = append(findings, Finding{Rule: "W5", Subject: subject, Code: "ScalingInactive", Certainty: Potential, Impact: Warning, Evidence: []string{"ScalingActiveFalse"}, Gaps: []string{"MetricsSourceUnverified"}, NextCheck: "GetHPA"})
 		case limited:
 			findings = append(findings, Finding{Rule: "W5", Subject: subject, Code: "ScalingLimited", Certainty: Potential, Impact: Warning, Evidence: []string{"ScalingLimitedTrue"}, NextCheck: "GetHPA"})
+		}
+	}
+	return findings
+}
+
+// podResources projects W4 from the cached Pod inventory: a regular container
+// with neither requests nor limits is a Potential configuration observation. A
+// LimitRange default may apply and unset resources may be intentional, so it is
+// never Confirmed; without a valid utilization series no waste is estimated.
+// Init/ephemeral containers are excluded. No commands, paths or headers are read.
+func (e engine) podResources() []Finding {
+	var findings []Finding
+	for _, pod := range e.input.Index.Pods {
+		unset := false
+		for _, container := range pod.Containers {
+			if container.Type != "regular" {
+				continue
+			}
+			budget := pod.ContainerResources[container.Name]
+			if budget.CPURequest == nil && budget.CPULimit == nil && budget.MemoryRequest == nil && budget.MemoryLimit == nil {
+				unset = true
+				break
+			}
+		}
+		if unset {
+			findings = append(findings, Finding{Rule: "W4", Subject: Subject{Kind: "Pod", Namespace: pod.Namespace, Name: pod.Name, UID: pod.UID}, Code: "ResourcesUnset", Certainty: Potential, Impact: Info, Evidence: []string{"NoRequestsNoLimits"}, Gaps: []string{"LimitRangeDefaultUnverified"}, NextCheck: "GetPod"})
 		}
 	}
 	return findings
