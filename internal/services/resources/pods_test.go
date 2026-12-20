@@ -200,3 +200,23 @@ func TestConfigRefDetailedProjectionCarriesOptionalAndKind(t *testing.T) {
 		t.Fatalf("refs must never carry keys/values/data: %s", encoded)
 	}
 }
+
+func TestConvertPodProjectsNamedContainerPortsOnly(t *testing.T) {
+	t.Parallel()
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "portal", Name: "api", UID: "uid"},
+		Spec: corev1.PodSpec{
+			Containers:     []corev1.Container{{Name: "api", Ports: []corev1.ContainerPort{{Name: "http", ContainerPort: 8080}, {Name: "grpc", ContainerPort: 9090}, {ContainerPort: 9999}}}},
+			InitContainers: []corev1.Container{{Name: "init", Ports: []corev1.ContainerPort{{Name: "http", ContainerPort: 8081}, {Name: "metrics", ContainerPort: 9100}}}},
+		},
+	}
+	dto := ConvertPod(pod, time.Unix(1000, 0))
+	want := []string{"grpc", "http", "metrics"}
+	if !reflect.DeepEqual(dto.PortNames, want) {
+		t.Fatalf("PortNames = %#v want %#v (sorted, deduped, names only)", dto.PortNames, want)
+	}
+	encoded, _ := json.Marshal(dto.PortNames)
+	if strings.Contains(string(encoded), "8080") || strings.Contains(string(encoded), "9090") {
+		t.Fatalf("PortNames must carry names only, never port numbers: %s", encoded)
+	}
+}

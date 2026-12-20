@@ -38,6 +38,10 @@ type PodDTO struct {
 	PVCs          []string       `json:"pvcs,omitempty"`
 	ConfigMapRefs []ConfigRefDTO `json:"configMapRefs,omitempty"`
 	SecretRefs    []ConfigRefDTO `json:"secretRefs,omitempty"`
+	// PortNames is the sorted, deduplicated set of named container ports across
+	// regular/init containers, used to resolve named Service targetPorts (W4).
+	// Names only — never port numbers, addresses or probe payloads.
+	PortNames []string `json:"portNames,omitempty"`
 }
 
 // Inventory status only: never include container environment or Secret values.
@@ -107,7 +111,30 @@ func ConvertPod(value *corev1.Pod, now time.Time) PodDTO {
 		PVCs:               podPVCRefs(value.Spec),
 		ConfigMapRefs:      podConfigMapRefsDetailed(value.Spec),
 		SecretRefs:         podSecretRefsDetailed(value.Spec),
+		PortNames:          podPortNames(value.Spec),
 	}
+}
+
+// podPortNames collects the sorted, deduplicated named container ports across
+// regular and init containers. Only names are projected (W4 named-targetPort
+// resolution); port numbers, addresses and probe payloads never cross here.
+func podPortNames(spec corev1.PodSpec) []string {
+	seen := make(map[string]struct{})
+	var names []string
+	for _, container := range append(append([]corev1.Container{}, spec.Containers...), spec.InitContainers...) {
+		for _, port := range container.Ports {
+			if port.Name == "" {
+				continue
+			}
+			if _, ok := seen[port.Name]; ok {
+				continue
+			}
+			seen[port.Name] = struct{}{}
+			names = append(names, port.Name)
+		}
+	}
+	sort.Strings(names)
+	return names
 }
 
 func podContainerSummaries(value *corev1.Pod, health podhealth.Assessment) []PodContainerSummaryDTO {

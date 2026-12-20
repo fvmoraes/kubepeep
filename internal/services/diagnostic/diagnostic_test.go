@@ -1048,3 +1048,33 @@ func TestQuotaNearLimitIsPotentialNeverConfirmed(t *testing.T) {
 		t.Fatal("zero-hard quota must be skipped")
 	}
 }
+
+func TestNamedPortUnresolvedIsPotential(t *testing.T) {
+	t.Parallel()
+	index := resources.LocalIndexSnapshot{
+		Generation: "gen",
+		Services: []resources.ServiceDTO{
+			{Namespace: "portal", Name: "resolved", Selector: map[string]string{"app": "api"}, Ports: []resources.ServicePortDTO{{TargetPort: resources.TypedValueDTO{Type: "name", Value: "http"}}}},
+			{Namespace: "portal", Name: "unresolved", Selector: map[string]string{"app": "api"}, Ports: []resources.ServicePortDTO{{TargetPort: resources.TypedValueDTO{Type: "name", Value: "missing"}}}},
+			{Namespace: "portal", Name: "numeric", Selector: map[string]string{"app": "api"}, Ports: []resources.ServicePortDTO{{TargetPort: resources.TypedValueDTO{Type: "int", Value: 8080}}}},
+			{Namespace: "portal", Name: "nobacking", Selector: map[string]string{"app": "ghost"}, Ports: []resources.ServicePortDTO{{TargetPort: resources.TypedValueDTO{Type: "name", Value: "http"}}}},
+		},
+		Pods: []resources.PodDTO{
+			{Namespace: "portal", Name: "api-a", Labels: map[string]string{"app": "api"}, PortNames: []string{"http"}},
+		},
+	}
+	got := Evaluate(Input{Index: index})
+	unresolved := find(got, "W4", "unresolved")
+	if unresolved == nil || unresolved.Certainty != Potential || unresolved.Impact != Warning || unresolved.Code != "NamedPortUnresolved" || unresolved.Domain != DomainWorkload {
+		t.Fatalf("unresolved named targetPort must be Potential/Warning/Workload (resolving pod may be out of scope): %#v", unresolved)
+	}
+	if find(got, "W4", "resolved") != nil {
+		t.Fatal("resolved named targetPort must not be flagged")
+	}
+	if find(got, "W4", "numeric") != nil {
+		t.Fatal("numeric targetPort must not be flagged")
+	}
+	if find(got, "W4", "nobacking") != nil {
+		t.Fatal("service without backing pods is N1 territory, not W4")
+	}
+}

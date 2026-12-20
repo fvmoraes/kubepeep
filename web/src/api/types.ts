@@ -657,6 +657,7 @@ export interface Pod {
   secrets?: string[]
   configMapRefs?: ConfigRef[]
   secretRefs?: ConfigRef[]
+  portNames?: string[]
   namespace: string
   name: string
   status: 'Running' | 'Pending' | 'Succeeded' | 'Failed' | 'Unknown'

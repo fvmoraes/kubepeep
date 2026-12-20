@@ -170,6 +170,7 @@ func Evaluate(input Input) []Finding {
 	findings = append(findings, engine.replicaDistribution()...)
 	findings = append(findings, engine.gatewayConditions()...)
 	findings = append(findings, engine.quotaNearLimit()...)
+	findings = append(findings, engine.namedPorts()...)
 	for i := range findings {
 		findings[i].Domain = ruleDomain(findings[i].Rule)
 	}
@@ -1043,6 +1044,58 @@ func (e engine) quotaNearLimit() []Finding {
 		}
 		if near {
 			findings = append(findings, Finding{Rule: "E2", Subject: Subject{Kind: "ResourceQuota", Namespace: quota.Namespace, Name: quota.Name}, Code: "QuotaNearLimit", Certainty: Potential, Impact: Warning, Evidence: []string{"UsedNearHard"}, NextCheck: "GetResourceQuota"})
+		}
+	}
+	return findings
+}
+
+// namedPorts projects W4 from the cached Service/Pod inventory: a Service with a
+// named targetPort that no backing Pod (matched by selector in the same
+// namespace) resolves through a named container port is a Potential unresolved
+// reference. The resolving Pod may be outside the loaded scope, so it is never
+// Confirmed; a Service with no backing Pods is left to N1 (zero matches), not
+// flagged here. Only port names are compared — never numbers or addresses.
+func (e engine) namedPorts() []Finding {
+	var findings []Finding
+	for _, service := range e.input.Index.Services {
+		if len(service.Selector) == 0 {
+			continue
+		}
+		var named []string
+		for _, port := range service.Ports {
+			if port.TargetPort.Type != "name" {
+				continue
+			}
+			if name, ok := port.TargetPort.Value.(string); ok && name != "" {
+				named = append(named, name)
+			}
+		}
+		if len(named) == 0 {
+			continue
+		}
+		resolved := make(map[string]struct{})
+		backing := 0
+		for _, pod := range e.input.Index.Pods {
+			if pod.Namespace != service.Namespace || !selectorMatches(service.Selector, pod.Labels) {
+				continue
+			}
+			backing++
+			for _, name := range pod.PortNames {
+				resolved[name] = struct{}{}
+			}
+		}
+		if backing == 0 {
+			continue
+		}
+		unresolved := false
+		for _, name := range named {
+			if _, ok := resolved[name]; !ok {
+				unresolved = true
+				break
+			}
+		}
+		if unresolved {
+			findings = append(findings, Finding{Rule: "W4", Subject: Subject{Kind: "Service", Namespace: service.Namespace, Name: service.Name, UID: service.UID}, Code: "NamedPortUnresolved", Certainty: Potential, Impact: Warning, Evidence: []string{"NamedTargetPortUnmatched"}, Gaps: []string{"PodPortCoveragePartial"}, NextCheck: "GetPod"})
 		}
 	}
 	return findings
