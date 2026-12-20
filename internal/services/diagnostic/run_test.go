@@ -192,3 +192,58 @@ func TestNilCoordinatorIsSafe(t *testing.T) {
 	}
 	coordinator.DiscardGeneration("gen")
 }
+
+func TestStartEnvironmentAggregatesByDomainWithoutNeighborhoodScoping(t *testing.T) {
+	t.Parallel()
+	desired, available := int64(3), int64(0)
+	index := resources.LocalIndexSnapshot{
+		Generation: "gen",
+		Coverage: []resources.IndexCoverage{
+			{Topic: resources.TopicWorkloads, State: resources.CacheStateFresh, Complete: true},
+			{Topic: resources.TopicPods, State: resources.CacheStateFresh, Complete: true},
+		},
+		Workloads: []resources.WorkloadDTO{
+			{Namespace: "portal", Kind: "Deployment", Name: "api", UID: "uid-api", Desired: &desired, Available: &available},
+			{Namespace: "other", Kind: "Deployment", Name: "beta", UID: "uid-beta", Desired: &desired, Available: &available},
+		},
+		ConfigMaps: []resources.ConfigMapListDTO{{Namespace: "portal", Name: "unused", UID: "uid-cm"}},
+	}
+	coordinator := NewCoordinator("gen", fixedClock, bytes.NewReader(make([]byte, 64)))
+	run, err := coordinator.StartEnvironment("dev", 1, index, Budget{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run.Mode != ModeEnvironment || run.State != RunComplete {
+		t.Fatalf("environment run must complete: %#v", run)
+	}
+	// Both namespaces' workloads are kept (no target-neighborhood scoping), plus
+	// the ConfigMap orphan: W2 api, W2 beta, C3 unused.
+	if len(run.Findings) != 3 {
+		t.Fatalf("environment must aggregate across the index: %#v", run.Findings)
+	}
+	grouped := GroupByDomain(run.Findings)
+	if len(grouped[DomainWorkload]) != 2 || len(grouped[DomainConfig]) != 1 {
+		t.Fatalf("domains must bucket findings: %#v", grouped)
+	}
+}
+
+func TestStartEnvironmentBudgetYieldsPartial(t *testing.T) {
+	t.Parallel()
+	desired, available := int64(3), int64(0)
+	index := resources.LocalIndexSnapshot{
+		Generation: "gen",
+		Coverage:   []resources.IndexCoverage{{Topic: resources.TopicWorkloads, State: resources.CacheStateFresh, Complete: true}},
+		Workloads: []resources.WorkloadDTO{
+			{Namespace: "portal", Kind: "Deployment", Name: "api", Desired: &desired, Available: &available},
+			{Namespace: "portal", Kind: "Deployment", Name: "beta", Desired: &desired, Available: &available},
+		},
+	}
+	coordinator := NewCoordinator("gen", fixedClock, bytes.NewReader(make([]byte, 64)))
+	run, err := coordinator.StartEnvironment("dev", 1, index, Budget{MaxFindings: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run.State != RunPartial || !run.Partial || len(run.Findings) != 1 {
+		t.Fatalf("environment budget must yield partial: %#v", run)
+	}
+}

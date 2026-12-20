@@ -256,3 +256,108 @@ func TestEvaluateIsDeterministic(t *testing.T) {
 		t.Fatalf("W2 findings must be ordered by subject name: %#v", first)
 	}
 }
+
+func TestServiceSelectorExercisesCertaintyStates(t *testing.T) {
+	t.Parallel()
+	selector := map[string]string{"app": "portal"}
+	cases := []struct {
+		name     string
+		service  resources.ServiceDTO
+		pods     []resources.PodDTO
+		coverage []resources.IndexCoverage
+		denied   []SourceRef
+		want     Certainty
+		wantFind bool
+	}{
+		{
+			name:     "no matching pod with complete source is potential",
+			service:  resources.ServiceDTO{Namespace: "portal", Name: "portal", UID: "uid-svc", Type: "ClusterIP", Selector: selector},
+			coverage: []resources.IndexCoverage{completeCoverage(resources.TopicPods)},
+			want:     Potential, wantFind: true,
+		},
+		{
+			name:     "a matching pod is a legitimate negative",
+			service:  resources.ServiceDTO{Namespace: "portal", Name: "portal", UID: "uid-svc", Type: "ClusterIP", Selector: selector},
+			pods:     []resources.PodDTO{{Namespace: "portal", Name: "api-abc", Labels: map[string]string{"app": "portal"}}},
+			coverage: []resources.IndexCoverage{completeCoverage(resources.TopicPods)},
+			wantFind: false,
+		},
+		{
+			name:     "external name is not applicable",
+			service:  resources.ServiceDTO{Namespace: "portal", Name: "portal", UID: "uid-svc", Type: "ExternalName", Selector: selector},
+			coverage: []resources.IndexCoverage{completeCoverage(resources.TopicPods)},
+			want:     NotApplicable, wantFind: true,
+		},
+		{
+			name:     "selector-less service is not applicable",
+			service:  resources.ServiceDTO{Namespace: "portal", Name: "portal", UID: "uid-svc", Type: "ClusterIP"},
+			coverage: []resources.IndexCoverage{completeCoverage(resources.TopicPods)},
+			want:     NotApplicable, wantFind: true,
+		},
+		{
+			name:     "denied pod source is permission denied",
+			service:  resources.ServiceDTO{Namespace: "portal", Name: "portal", UID: "uid-svc", Type: "ClusterIP", Selector: selector},
+			coverage: []resources.IndexCoverage{completeCoverage(resources.TopicPods)},
+			denied:   []SourceRef{{Topic: resources.TopicPods, Namespace: "portal"}},
+			want:     PermissionDenied, wantFind: true,
+		},
+		{
+			name:     "incomplete pod source is incomplete",
+			service:  resources.ServiceDTO{Namespace: "portal", Name: "portal", UID: "uid-svc", Type: "ClusterIP", Selector: selector},
+			coverage: []resources.IndexCoverage{{Topic: resources.TopicPods, State: resources.CacheStatePartial, Complete: false}},
+			want:     Incomplete, wantFind: true,
+		},
+		{
+			name:     "unknown pod source is unknown",
+			service:  resources.ServiceDTO{Namespace: "portal", Name: "portal", UID: "uid-svc", Type: "ClusterIP", Selector: selector},
+			coverage: nil,
+			want:     Unknown, wantFind: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			index := resources.LocalIndexSnapshot{Generation: "gen", Coverage: tc.coverage, Services: []resources.ServiceDTO{tc.service}, Pods: tc.pods}
+			got := Evaluate(Input{Index: index, Denied: tc.denied})
+			finding := find(got, "N1", "portal")
+			if !tc.wantFind {
+				if finding != nil {
+					t.Fatalf("expected no N1 finding, got %#v", finding)
+				}
+				return
+			}
+			if finding == nil {
+				t.Fatalf("expected an N1 finding, got %#v", got)
+			}
+			if finding.Certainty != tc.want {
+				t.Fatalf("certainty = %s, want %s", finding.Certainty, tc.want)
+			}
+			if finding.Domain != DomainNetwork {
+				t.Fatalf("N1 must belong to the Network domain: %#v", finding)
+			}
+			if finding.Certainty == Confirmed {
+				t.Fatal("zero matching pods must never be Confirmed (scale-to-zero/rollout)")
+			}
+		})
+	}
+}
+
+func TestFindingsCarryDomainFromRuleFamily(t *testing.T) {
+	t.Parallel()
+	desired, available := int64(3), int64(0)
+	index := resources.LocalIndexSnapshot{
+		Generation: "gen",
+		Coverage:   []resources.IndexCoverage{completeCoverage(resources.TopicWorkloads), completeCoverage(resources.TopicPods)},
+		Workloads:  []resources.WorkloadDTO{{Namespace: "portal", Kind: "Deployment", Name: "api", Desired: &desired, Available: &available}},
+		ConfigMaps: []resources.ConfigMapListDTO{{Namespace: "portal", Name: "unused", UID: "uid-cm"}},
+		Services:   []resources.ServiceDTO{{Namespace: "portal", Name: "portal", Type: "ClusterIP", Selector: map[string]string{"app": "portal"}}},
+	}
+	got := Evaluate(Input{Index: index})
+	domains := map[string]Domain{}
+	for _, finding := range got {
+		domains[finding.Rule] = finding.Domain
+	}
+	if domains["W2"] != DomainWorkload || domains["C3"] != DomainConfig || domains["N1"] != DomainNetwork {
+		t.Fatalf("rule families must map to domains: %#v", domains)
+	}
+}

@@ -157,6 +157,66 @@ func (c *Coordinator) Start(target RunTarget, context string, clusterProfileID i
 	return run, nil
 }
 
+// StartEnvironment creates an Environment run that aggregates findings across
+// the whole cached index by domain, without target-neighborhood scoping. This
+// local increment reads only the cache; async collection of domains beyond the
+// cache (with progress and a Kubernetes operation budget) is a later 5C step.
+func (c *Coordinator) StartEnvironment(context string, clusterProfileID int64, index resources.LocalIndexSnapshot, budget Budget) (*Run, error) {
+	if c == nil {
+		return nil, fmt.Errorf("diagnostic: coordinator is unavailable")
+	}
+	id, err := c.newID()
+	if err != nil {
+		return nil, err
+	}
+	if budget.MaxFindings <= 0 {
+		budget.MaxFindings = 20
+	}
+	if budget.Timeout <= 0 {
+		budget.Timeout = 45 * time.Second
+	}
+	created := c.now().UTC()
+	run := &Run{
+		ID: id, Mode: ModeEnvironment,
+		Generation: c.generation, Context: context, ClusterProfileID: clusterProfileID,
+		RulesVersion: c.rulesVersion, State: RunQueued, Revision: 1,
+		CreatedAt: created, Deadline: created.Add(budget.Timeout),
+	}
+	c.mu.Lock()
+	c.runs[id] = run
+	c.mu.Unlock()
+
+	c.transition(run, RunCollecting)
+	c.transition(run, RunEvaluating)
+	findings := Evaluate(Input{Index: index, Now: created})
+	partial := false
+	if len(findings) > budget.MaxFindings {
+		findings = findings[:budget.MaxFindings]
+		partial = true
+	}
+	if c.now().UTC().After(run.Deadline) {
+		partial = true
+	}
+	run.Findings = findings
+	run.Partial = partial
+	if partial {
+		c.transition(run, RunPartial)
+	} else {
+		c.transition(run, RunComplete)
+	}
+	return run, nil
+}
+
+// GroupByDomain buckets findings for the Environment view. The order of domains
+// is stable; within a domain the engine's ordering is preserved.
+func GroupByDomain(findings []Finding) map[Domain][]Finding {
+	grouped := make(map[Domain][]Finding)
+	for _, finding := range findings {
+		grouped[finding.Domain] = append(grouped[finding.Domain], finding)
+	}
+	return grouped
+}
+
 // Get returns a snapshot of a run by ID. The ID alone never authorizes; the
 // caller must already hold the session and matching generation.
 func (c *Coordinator) Get(id string) (Run, bool) {

@@ -263,3 +263,43 @@ func TestNilCancelReturnsUnavailable(t *testing.T) {
 		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
 	}
 }
+
+func TestEnvironmentAggregatesFromCachedIndexWithoutExtraReads(t *testing.T) {
+	t.Parallel()
+	desired, available := int64(3), int64(0)
+	service := &countingInvestigationService{index: resourcecore.LocalIndexSnapshot{
+		Coverage: []resourcecore.IndexCoverage{
+			{Topic: resourcecore.TopicWorkloads, State: resourcecore.CacheStateFresh, Complete: true},
+			{Topic: resourcecore.TopicPods, State: resourcecore.CacheStateFresh, Complete: true},
+		},
+		Workloads: []resourcecore.WorkloadDTO{
+			{Namespace: "portal", Kind: "Deployment", Name: "api", UID: "uid-api", Desired: &desired, Available: &available},
+			{Namespace: "other", Kind: "Deployment", Name: "beta", UID: "uid-beta", Desired: &desired, Available: &available},
+		},
+	}}
+	handler := NewInvestigation(service, phaseFiveSelection())
+	response := httptest.NewRecorder()
+	handler.Environment(response, httptest.NewRequest(http.MethodPost, "/api/v1/investigations/environment", nil))
+	if response.Code != http.StatusOK || response.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("status=%d headers=%v body=%s", response.Code, response.Header(), response.Body.String())
+	}
+	var run map[string]any
+	if err := json.Unmarshal(response.Body.Bytes(), &run); err != nil {
+		t.Fatalf("decode: %v body=%s", err, response.Body.String())
+	}
+	if run["mode"] != "Environment" || run["state"] != "complete" {
+		t.Fatalf("environment run wrong: %#v", run)
+	}
+	if service.localIndexCalls != 1 || service.investigationCalls != 0 {
+		t.Fatalf("localIndex=%d investigation=%d, want 1 and 0", service.localIndexCalls, service.investigationCalls)
+	}
+}
+
+func TestNilEnvironmentReturnsUnavailable(t *testing.T) {
+	t.Parallel()
+	response := httptest.NewRecorder()
+	(*InvestigationHandler)(nil).Environment(response, httptest.NewRequest(http.MethodPost, "/api/v1/investigations/environment", nil))
+	if response.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+}

@@ -16,6 +16,7 @@ DashboardResponse,
 DashboardRestart,
 DashboardSummary,
 Diagnostics,
+DiagnosticRun,
 Investigation,
 LocalInvestigationResult,
 LocalResourceIndex,
@@ -545,6 +546,13 @@ export function getInvestigation(kind: string, namespace: string, name: string, 
 // mutates Kubernetes and performs no extra cluster read.
 export function runLocalInvestigation(target: { kind: string; namespace: string; name: string }, csrfToken: string, signal?: AbortSignal): Promise<LocalInvestigationResult> {
 	return mutation<LocalInvestigationResult>('/api/v1/investigations', 'POST', target, csrfToken, signal)
+}
+
+// runEnvironmentInvestigation starts the domain-aggregated local investigation
+// over the cached index. Like the Resource run it is a CSRF-protected local
+// control that performs no extra cluster read in this increment.
+export function runEnvironmentInvestigation(csrfToken: string, signal?: AbortSignal): Promise<DiagnosticRun> {
+	return mutation<DiagnosticRun>('/api/v1/investigations/environment', 'POST', {}, csrfToken, signal)
 }
 
 export function getYAMLDiff(collection: string, namespace: string, name: string, signal?: AbortSignal, expectedGeneration?: string): Promise<YAMLDiff> {

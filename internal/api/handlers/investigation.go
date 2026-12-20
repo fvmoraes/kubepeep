@@ -148,6 +148,29 @@ func (handler *InvestigationHandler) Cancel(w http.ResponseWriter, r *http.Reque
 	handler.writeCurrent(w, r, binding, run)
 }
 
+// Environment starts a domain-aggregated local investigation over the cached
+// index. It is a local control (POST) protected by the shared browser security
+// chain; this increment reads only the cache, never extra Kubernetes objects.
+func (handler *InvestigationHandler) Environment(w http.ResponseWriter, r *http.Request) {
+	if handler == nil || handler.service == nil || handler.selection == nil {
+		api.WriteError(w, r, api.NewHTTPError(http.StatusServiceUnavailable, api.CodeFeatureUnavailable, "The local investigation index is unavailable.", nil, nil))
+		return
+	}
+	binding, resolution := handler.selection.Snapshot()
+	if binding.Generation == "" {
+		api.WriteError(w, r, api.NewHTTPError(http.StatusServiceUnavailable, api.CodeFeatureUnavailable, "The local investigation index is unavailable.", nil, nil))
+		return
+	}
+	index := handler.service.LocalIndex(binding.Generation, resolution.Namespaces)
+	handler.coordinator.DiscardGeneration(binding.Generation)
+	run, err := handler.coordinator.StartEnvironment(binding.Context, binding.ClusterProfileID, index, diagnostic.Budget{})
+	if err != nil {
+		api.WriteError(w, r, api.NewHTTPError(http.StatusInternalServerError, api.CodeInternal, "The environment investigation could not be started.", nil, nil))
+		return
+	}
+	handler.writeCurrent(w, r, binding, *run)
+}
+
 func (handler *InvestigationHandler) writeCurrent(w http.ResponseWriter, r *http.Request, binding namespaces.SelectionBinding, value any) {
 	payload, err := json.Marshal(value)
 	if err != nil {

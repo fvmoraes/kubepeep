@@ -66,6 +66,7 @@ type Subject struct {
 // Gaps and NextCheck carry bounded local codes, never free text.
 type Finding struct {
 	Rule      string    `json:"rule"`
+	Domain    Domain    `json:"domain"`
 	Subject   Subject   `json:"subject"`
 	Code      string    `json:"code"`
 	Certainty Certainty `json:"certainty"`
@@ -73,6 +74,39 @@ type Finding struct {
 	Evidence  []string  `json:"evidence,omitempty"`
 	Gaps      []string  `json:"gaps,omitempty"`
 	NextCheck string    `json:"nextCheck,omitempty"`
+}
+
+// Domain groups findings for the Environment view. It is derived from the rule
+// family, never from free text.
+type Domain string
+
+const (
+	DomainWorkload Domain = "Workload"
+	DomainStorage  Domain = "Storage"
+	DomainNetwork  Domain = "Network"
+	DomainConfig   Domain = "Config"
+	DomainEvent    Domain = "Event"
+)
+
+// ruleDomain maps a rule family prefix to its Environment domain.
+func ruleDomain(rule string) Domain {
+	if rule == "" {
+		return ""
+	}
+	switch rule[0] {
+	case 'W':
+		return DomainWorkload
+	case 'S':
+		return DomainStorage
+	case 'N':
+		return DomainNetwork
+	case 'C':
+		return DomainConfig
+	case 'E':
+		return DomainEvent
+	default:
+		return ""
+	}
 }
 
 // SourceState is the coverage of one source cell the engine relies on.
@@ -110,6 +144,10 @@ func Evaluate(input Input) []Finding {
 	var findings []Finding
 	findings = append(findings, engine.workloadAvailability()...)
 	findings = append(findings, engine.configMapOrphans()...)
+	findings = append(findings, engine.serviceSelectors()...)
+	for i := range findings {
+		findings[i].Domain = ruleDomain(findings[i].Rule)
+	}
 	sort.SliceStable(findings, func(i, j int) bool {
 		left, right := findings[i], findings[j]
 		if left.Rule != right.Rule {
@@ -232,6 +270,59 @@ func (e engine) configMapOrphans() []Finding {
 		findings = append(findings, Finding{Rule: "C3", Subject: subject, Code: "ConfigMapOrphan", Certainty: certainty, Impact: Info, Gaps: gaps, NextCheck: "ListConsumers"})
 	}
 	return findings
+}
+
+// serviceSelectors projects N1: a Service with a selector but no matching Pod
+// is only Potential, because scale-to-zero and rollout are legitimate
+// alternatives. ExternalName and selector-less Services are NotApplicable;
+// degraded pod coverage caps certainty. Zero matches is never Confirmed.
+func (e engine) serviceSelectors() []Finding {
+	var findings []Finding
+	for _, service := range e.input.Index.Services {
+		subject := Subject{Kind: "Service", Namespace: service.Namespace, Name: service.Name, UID: service.UID}
+		if strings.EqualFold(service.Type, "ExternalName") || len(service.Selector) == 0 {
+			findings = append(findings, Finding{Rule: "N1", Subject: subject, Code: "SelectorNotApplicable", Certainty: NotApplicable, Impact: Info})
+			continue
+		}
+		state := e.sourceState(resources.TopicPods, service.Namespace)
+		switch state {
+		case SourceDenied:
+			findings = append(findings, Finding{Rule: "N1", Subject: subject, Code: "NoMatchingPods", Certainty: PermissionDenied, Impact: Warning, Gaps: []string{"PodsDenied"}, NextCheck: "ListPods"})
+			continue
+		case SourceUnknown:
+			findings = append(findings, Finding{Rule: "N1", Subject: subject, Code: "NoMatchingPods", Certainty: Unknown, Impact: Warning, Gaps: []string{"PodsUnknown"}, NextCheck: "ListPods"})
+			continue
+		}
+		matched := 0
+		for _, pod := range e.input.Index.Pods {
+			if pod.Namespace == service.Namespace && selectorMatches(service.Selector, pod.Labels) {
+				matched++
+			}
+		}
+		if matched > 0 {
+			continue
+		}
+		certainty := Potential
+		var gaps []string
+		if state == SourceIncomplete {
+			certainty = Incomplete
+			gaps = []string{"PodsIncomplete"}
+		}
+		findings = append(findings, Finding{Rule: "N1", Subject: subject, Code: "NoMatchingPods", Certainty: certainty, Impact: Warning, Gaps: gaps, NextCheck: "ListPods"})
+	}
+	return findings
+}
+
+func selectorMatches(selector, labels map[string]string) bool {
+	if len(selector) == 0 {
+		return false
+	}
+	for key, value := range selector {
+		if actual, ok := labels[key]; !ok || actual != value {
+			return false
+		}
+	}
+	return true
 }
 
 // absenceCertainty combines consumer-source coverage into the certainty of an
