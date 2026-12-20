@@ -274,6 +274,15 @@ describe('workload action catalog RBAC matrix', () => {
 })
 
 describe('denied capabilities name the exact check at the point of failure', () => {
+  it.each([{ namespace: 'other' }, { resourceName: 'another-pod' }, { verb: '' }, { resource: '' }])('omits a mismatched or incomplete denial hint: %j', async (overrides) => {
+    vi.stubGlobal('fetch', vi.fn(async () => json({ generation: 'gen_42', complete: true, truncated: false, errors: [], decisions: [
+      { capabilityId: 'pods.exec.create', decision: 'denied', namespace: 'payments', apiGroup: '', resource: 'pods', subresource: 'exec', verb: 'create', resourceName: 'api-abc', ...overrides },
+    ] })))
+    const client = new QueryClient()
+    render(wrapper(client, <PodActions detail={pod} selection={selection} />))
+    await screen.findAllByText(/could not be verified/)
+    expect(screen.queryByRole('alert', { name: 'Permission required' })).toBeNull()
+  })
   it('a denied exec decision renders the exact SelfSubjectAccessReview hint', async () => {
     vi.stubGlobal('fetch', vi.fn((input: string | URL | Request) => {
       const path = String(input)

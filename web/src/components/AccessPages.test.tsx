@@ -87,16 +87,27 @@ describe('Access and administration list controls', () => {
   })
 })
 
-it('a denied cluster-scoped list names the exact cluster check', async () => {
+it.each([
+  [403, 'FORBIDDEN', true],
+  [403, 'CSRF_INVALID', false],
+  [401, 'AUTHENTICATION_UNAVAILABLE', false],
+  [503, 'AUTHORIZATION_UNAVAILABLE', false],
+  [409, 'GENERATION_CHANGED', false],
+] as const)('only identifies an explicit RBAC denial on cluster lists: %i %s', async (status, code, denied) => {
   vi.stubGlobal('fetch', vi.fn((input: string | URL | Request) => {
     const requested = String(input)
     if (requested === '/api/v1/preferences') return Promise.resolve(json({ columns: { hidden: {} } }))
     if (requested === '/api/v1/status') return Promise.resolve(json(selectedStatus()))
     if (requested === '/api/v1/namespace-scopes/7') return Promise.resolve(json({ namespaces: ['payments'] }))
-    if (requested.startsWith('/api/v1/cluster-roles?')) return new Response(JSON.stringify({ code: 'FORBIDDEN', message: 'ClusterRoles is forbidden.' }), { status: 403, headers: { 'Content-Type': 'application/json' } })
+    if (requested.startsWith('/api/v1/cluster-roles?')) return new Response(JSON.stringify({ code, message: 'ClusterRoles request failed.' }), { status, headers: { 'Content-Type': 'application/json' } })
     throw new Error(`Unexpected request: ${requested}`)
   }))
   renderPage(<AccessControlPage />, '/access/cluster-roles', '/access/:tab')
+  if (!denied) {
+    await screen.findAllByText(/ClusterRoles request failed/)
+    expect(screen.queryByRole('alert', { name: 'Permission required' })).toBeNull()
+    return
+  }
   const alert = await screen.findByRole('alert', { name: 'Permission required' })
   expect(alert).toHaveTextContent(/cannot list rbac\.authorization\.k8s\.io\/clusterroles for this cluster-scoped resource/)
   expect(within(alert).getByText(/SelfSubjectAccessReview verb="list" resource="rbac\.authorization\.k8s\.io\/clusterroles" cluster-scoped/)).toBeInTheDocument()

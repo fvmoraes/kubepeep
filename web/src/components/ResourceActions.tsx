@@ -75,6 +75,16 @@ function kindPath(kind: WorkloadDetail['kind']): string {
   return paths[kind]
 }
 
+function forActionTarget(matrix: CapabilityMatrix, target: { namespace: string; name: string }): CapabilityMatrix {
+  const decisions = Array.isArray(matrix.decisions) ? matrix.decisions.filter((check) => {
+    if (!check || typeof check.capabilityId !== 'string') return false
+    const name = check.capabilityId === 'cronjobs.runnow' ? '' : target.name
+    return (check.namespace === undefined || check.namespace === target.namespace) &&
+      (check.resourceName === undefined || check.resourceName === name)
+  }) : []
+  return { ...matrix, decisions }
+}
+
 function decision(matrix: CapabilityMatrix | undefined, capabilityID: string): CapabilityDecision | 'loading' {
   if (!matrix) return 'loading'
   return matrix.decisions.find((value) => value.capabilityId === capabilityID)?.decision ?? 'unknown'
@@ -83,7 +93,8 @@ function decision(matrix: CapabilityMatrix | undefined, capabilityID: string): C
 /** The exact SSAR sentence for a denied capability; inconclusive stays a notice, never a denial claim. */
 function hintFor(matrix: CapabilityMatrix | undefined, capabilityID: string): PermissionHintProps | null {
   const found = matrix?.decisions.find((value) => value.capabilityId === capabilityID)
-  if (!found || found.decision !== 'denied') return null
+  if (!found || found.decision !== 'denied' || !found.namespace || !found.verb || !found.resource ||
+    (!found.resourceName && capabilityID !== 'cronjobs.runnow')) return null
   return {
     verb: found.verb,
     resource: found.resource,
@@ -206,6 +217,7 @@ export function WorkloadActions({ detail, selection }: { detail: WorkloadDetail;
   const capabilityFor = (id: WorkloadActionID) => actionCatalog.find((action) => action.id === id)?.capabilityID
   const permissions = useQuery({
     queryKey: ['action-permissions', selection.generation, detail.metadata.namespace, detail.metadata.name, ...capabilityIDs],
+    select: (matrix: CapabilityMatrix) => forActionTarget(matrix, detail.metadata),
     queryFn: ({ signal }) => getPermissions({
       namespaces: [detail.metadata.namespace],
       capabilityIds: capabilityIDs,
@@ -555,6 +567,7 @@ export function PodActions({ detail, selection }: { detail: PodDetail; selection
   const actionTarget = target(selection, detail.metadata.namespace, 'Pod', detail.metadata.name)
   const permissions = useQuery({
     queryKey: ['action-permissions', selection.generation, detail.metadata.namespace, detail.metadata.name, 'pod-actions'],
+    select: (matrix: CapabilityMatrix) => forActionTarget(matrix, detail.metadata),
     queryFn: ({ signal }) => getPermissions({
       namespaces: [detail.metadata.namespace],
       capabilityIds: ['pods.delete', 'pods.exec.create', 'pods.portforward.create'],

@@ -5,6 +5,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { useParams } from 'react-router'
 
 import {
+  APIError,
   getClusterRoleBindings,
   getClusterRoles,
   getCustomResourceDefinitions,
@@ -71,12 +72,14 @@ interface TabbedFamilyProps {
 function TabbedFamilyPage(props: TabbedFamilyProps) {
   const columnVisibility = usePreferenceColumnVisibility(props.tab)
   const { status, selection } = useActiveSelection()
+  const error = props.collection.query.error
+  const denied = error instanceof APIError && error.status === 403 && error.code === 'FORBIDDEN'
 
   return (
     <ResourcePage title={props.title} description={props.description}>
       <ResourceListControls search={props.draft.search} appliedSearch={props.applied.search} onSearchChange={(value) => props.onDraft({ ...props.draft, search: value })} onApply={props.onApply} />
       <SelectionGate pending={status.isPending} error={status.error} selected={Boolean(selection)}>
-        {props.clusterScopeHint && props.collection.authorizationFailed ? <PermissionHint {...props.clusterScopeHint} /> : null}
+        {props.clusterScopeHint && denied ? <PermissionHint {...props.clusterScopeHint} /> : null}
         <ResourceCollectionTable key={props.tab} collection={props.collection} columnVisibility={columnVisibility} caption={`Authorized ${props.tab} page`} columns={props.columns} getRowKey={props.rowKey} />
       </SelectionGate>
     </ResourcePage>
