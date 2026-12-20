@@ -368,7 +368,14 @@ export function WorkloadsPage() {
       return outcome
     }),
     onSuccess: (outcome) => {
-      toast.success(`Restarted ${outcome.succeeded} workload${outcome.succeeded === 1 ? '' : 's'}`, outcome.failed.length ? `${outcome.failed.length} failed: ${outcome.failed.map((item) => item.name).join(', ')}` : 'Every selected controller accepted a rollout restart.')
+      const failureDetail = outcome.failed.length ? `${outcome.failed.length} failed: ${outcome.failed.map((item) => item.name).join(', ')}` : undefined
+      // Honest bulk outcome (defect 02): zero accepted actions is a failure,
+      // never a success notification. The selection is preserved for retry.
+      if (outcome.succeeded === 0) {
+        toast.error('No selected workload was restarted', failureDetail ?? 'The selection changed before the restart.')
+        return
+      }
+      toast.success(`Restarted ${outcome.succeeded} workload${outcome.succeeded === 1 ? '' : 's'}`, failureDetail ?? 'Every selected controller accepted a rollout restart.')
       setBulkAction(null)
       setSelectedKeys(new Set())
       void queryClient.invalidateQueries({ queryKey: ['resources', 'workloads'] })
@@ -568,7 +575,15 @@ export function PodsPage() {
     }),
     onSuccess: (outcome) => {
       const restarted = bulkAction === 'restart'
-      toast.success(`${restarted ? 'Restarted' : 'Deleted'} ${outcome.succeeded} Pod${outcome.succeeded === 1 ? '' : 's'}`, outcome.failed.length ? `${outcome.failed.length} failed: ${outcome.failed.map((item) => item.name).join(', ')}` : restarted ? 'Every selected Pod will be recreated by its controller.' : 'The selected Pods were removed.')
+      const verb = restarted ? 'restarted' : 'deleted'
+      const failureDetail = outcome.failed.length ? `${outcome.failed.length} failed: ${outcome.failed.map((item) => item.name).join(', ')}` : undefined
+      // Honest bulk outcome (defect 02): zero accepted actions is a failure,
+      // never a success notification. The selection is preserved for retry.
+      if (outcome.succeeded === 0) {
+        toast.error(`No selected Pod was ${verb}`, failureDetail ?? 'The selection changed before the action.')
+        return
+      }
+      toast.success(`${restarted ? 'Restarted' : 'Deleted'} ${outcome.succeeded} Pod${outcome.succeeded === 1 ? '' : 's'}`, failureDetail ?? (restarted ? 'Every selected Pod will be recreated by its controller.' : 'The selected Pods were removed.'))
       setBulkAction(null)
       setSelectedKeys(new Set())
       void queryClient.invalidateQueries({ queryKey: ['resources', 'pods'] })
