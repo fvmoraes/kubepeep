@@ -73,7 +73,7 @@ func newAliasMapper() *aliasMapper {
 }
 
 func (mapper *aliasMapper) alias(subject diagnostic.Subject) (string, error) {
-	key := subject.Kind + "\x00" + subject.Namespace + "\x00" + subject.Name + "\x00" + subject.UID
+	key := subjectKey(subject)
 	if alias, ok := mapper.aliases[key]; ok {
 		return alias, nil
 	}
