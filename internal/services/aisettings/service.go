@@ -9,12 +9,19 @@ package aisettings
 import (
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/base64"
 	"errors"
 	"fmt"
 	"sync"
 	"time"
 )
+
+// IdleTimeout is the proposed in-memory inactivity window. Volatile session
+// keys are eliminated after this much idle time. Expiry is lazy (checked on
+// access and via SweepIdle) so a disabled AI runs no timers, workers or
+// recurring cost.
+const IdleTimeout = 15 * time.Minute
 
 // CredentialState is the visible credential state. It never reveals the key or
 // any suffix of it.
@@ -47,6 +54,10 @@ var (
 	ErrNoCredential = errors.New("aisettings: no credential for provider")
 	// ErrNotFound is returned by a vault when the handle has no item.
 	ErrNotFound = errors.New("aisettings: vault item not found")
+	// ErrRemovalPending reports that a rotation or removal succeeded locally
+	// but an old vault item could not be deleted yet. It never carries secret
+	// material; reconciliation retries the deletion without transmitting.
+	ErrRemovalPending = errors.New("aisettings: old credential removal pending")
 )
 
 // Vault is the minimal credential vault contract. Implementations are the
@@ -85,6 +96,8 @@ type Service struct {
 	memory        *MemoryVault
 	handles       map[string]string          // provider -> random handle
 	states        map[string]CredentialState // provider -> visible state
+	lastActivity  time.Time                  // last volatile-credential activity
+	pending       []string                   // old handles awaiting removal
 }
 
 // NewService creates the settings core. A nil vault means the native vault is
@@ -170,6 +183,34 @@ func (service *Service) ConsentMemoryOnly(accepted bool) {
 	}
 }
 
+// sweepIdleLocked eliminates volatile session keys after the inactivity window.
+// Vault items are not volatile and survive; only the in-memory fallback is
+// discarded. Caller must hold the mutex.
+func (service *Service) sweepIdleLocked(now time.Time) {
+	if service.memory == nil || service.lastActivity.IsZero() {
+		return
+	}
+	if now.Sub(service.lastActivity) <= IdleTimeout {
+		return
+	}
+	service.memory = nil
+	service.lastActivity = time.Time{}
+	for provider := range service.states {
+		if service.states[provider] == SessionOnly {
+			service.states[provider] = Unavailable
+		}
+	}
+}
+
+// SweepIdle eliminates volatile session keys if the inactivity window has
+// elapsed. It is lazy: no timers run while AI is off. The application may call
+// it on focus/heartbeat; access paths also sweep before use.
+func (service *Service) SweepIdle() {
+	service.mu.Lock()
+	defer service.mu.Unlock()
+	service.sweepIdleLocked(service.now())
+}
+
 // StoreCredential stores a credential for the consented provider. With a vault
 // it becomes Configured; with a consented memory fallback it becomes
 // SessionOnly; otherwise nothing is stored and AI stays off. The secret is
@@ -207,6 +248,7 @@ func (service *Service) StoreCredential(ctx context.Context, provider string, se
 			return Unavailable, err
 		}
 		service.states[provider] = SessionOnly
+		service.lastActivity = service.now()
 		return SessionOnly, nil
 	}
 	return Unavailable, ErrVaultUnavailable
@@ -233,6 +275,7 @@ func (service *Service) UseCredential(ctx context.Context, provider string, cons
 	if !service.enabled || service.consent.Provider != provider {
 		return ErrNotEnabled
 	}
+	service.sweepIdleLocked(service.now())
 	state := service.states[provider]
 	handle := service.handles[provider]
 	if state == Unavailable || handle == "" {
@@ -242,12 +285,20 @@ func (service *Service) UseCredential(ctx context.Context, provider string, cons
 		if service.vault == nil {
 			return ErrVaultUnavailable
 		}
-		return service.vault.Use(ctx, handle, consume)
+		if err := service.vault.Use(ctx, handle, consume); err != nil {
+			return err
+		}
+		service.lastActivity = service.now()
+		return nil
 	}
 	if service.memory == nil {
 		return ErrNoCredential
 	}
-	return service.memory.Use(ctx, handle, consume)
+	if err := service.memory.Use(ctx, handle, consume); err != nil {
+		return err
+	}
+	service.lastActivity = service.now()
+	return nil
 }
 
 // RemoveCredentials revokes local use immediately and then deletes the vault
@@ -272,6 +323,104 @@ func (service *Service) RemoveCredentials(ctx context.Context, provider string) 
 	}
 	delete(service.handles, provider)
 	return nil
+}
+
+// RotateCredential replaces a credential transactionally: write the new
+// protected item, validate the local read-back (constant-time compare, never
+// transmitted), swap the reference atomically, then remove the old item. A
+// failure before the swap leaves the old credential intact and cleans up the
+// new item best-effort. A failure removing the old item keeps the new
+// credential active and reports a pending removal for local reconciliation.
+func (service *Service) RotateCredential(ctx context.Context, provider string, newSecret []byte) error {
+	service.mu.Lock()
+	defer service.mu.Unlock()
+	if !service.enabled || service.consent.Provider != provider {
+		return ErrNotEnabled
+	}
+	service.sweepIdleLocked(service.now())
+	state := service.states[provider]
+	oldHandle := service.handles[provider]
+	if state == Unavailable || oldHandle == "" {
+		return ErrNoCredential
+	}
+	if len(newSecret) == 0 {
+		return fmt.Errorf("aisettings: empty credential")
+	}
+	var target Vault
+	if state == Configured {
+		if service.vault == nil {
+			return ErrVaultUnavailable
+		}
+		target = service.vault
+	} else {
+		if service.memory == nil {
+			return ErrNoCredential
+		}
+		target = service.memory
+	}
+	newHandle, err := newHandle()
+	if err != nil {
+		return err
+	}
+	// 1. Write the new protected item.
+	if err := target.Put(ctx, newHandle, newSecret); err != nil {
+		return fmt.Errorf("aisettings: rotation put: %w", err)
+	}
+	// 2. Validate the local read-back without transmitting anything.
+	if err := target.Use(ctx, newHandle, func(stored []byte) error {
+		if subtle.ConstantTimeCompare(stored, newSecret) != 1 {
+			return errors.New("aisettings: rotation read-back mismatch")
+		}
+		return nil
+	}); err != nil {
+		_ = target.Delete(ctx, newHandle) // best-effort cleanup; old credential intact
+		return fmt.Errorf("aisettings: rotation validation failed: %w", err)
+	}
+	// 3. Swap the reference atomically (under the mutex).
+	service.handles[provider] = newHandle
+	if state == SessionOnly {
+		service.lastActivity = service.now()
+	}
+	// 4. Remove the old item; a failure becomes a pending removal.
+	if err := target.Delete(ctx, oldHandle); err != nil {
+		service.pending = append(service.pending, oldHandle)
+		return fmt.Errorf("%w: %v", ErrRemovalPending, err)
+	}
+	return nil
+}
+
+// ReconcilePendingRemovals retries deleting old vault items whose removal
+// failed, locally and without transmitting. It reports any removal still
+// pending. It works even while AI is disabled.
+func (service *Service) ReconcilePendingRemovals(ctx context.Context) error {
+	service.mu.Lock()
+	defer service.mu.Unlock()
+	if service.vault == nil {
+		service.pending = nil
+		return nil
+	}
+	var remaining []string
+	var firstErr error
+	for _, handle := range service.pending {
+		if err := service.vault.Delete(ctx, handle); err != nil {
+			remaining = append(remaining, handle)
+			if firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	service.pending = remaining
+	if firstErr != nil {
+		return fmt.Errorf("%w: %v", ErrRemovalPending, firstErr)
+	}
+	return nil
+}
+
+// PendingRemovals reports how many old vault items still await removal.
+func (service *Service) PendingRemovals() int {
+	service.mu.Lock()
+	defer service.mu.Unlock()
+	return len(service.pending)
 }
 
 // newHandle generates a random opaque handle per installation/user/provider.

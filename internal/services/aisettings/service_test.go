@@ -13,11 +13,12 @@ import (
 // fakeVault records vault operations and can fail Delete to prove local
 // revocation stands even when the vault removal fails.
 type fakeVault struct {
-	mu       sync.Mutex
-	items    map[string][]byte
-	putCalls int
-	delCalls int
-	delErr   error
+	mu        sync.Mutex
+	items     map[string][]byte
+	putCalls  int
+	delCalls  int
+	delErr    error
+	tamperUse bool // deliver wrong bytes to fail rotation read-back validation
 }
 
 func newFakeVault() *fakeVault {
@@ -35,9 +36,13 @@ func (vault *fakeVault) Put(_ context.Context, handle string, secret []byte) err
 func (vault *fakeVault) Use(_ context.Context, handle string, consume func([]byte) error) error {
 	vault.mu.Lock()
 	secret, ok := vault.items[handle]
+	tamper := vault.tamperUse
 	vault.mu.Unlock()
 	if !ok {
 		return ErrNotFound
+	}
+	if tamper {
+		return consume([]byte("tampered-read-back"))
 	}
 	return consume(secret)
 }
