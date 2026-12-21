@@ -22,3 +22,12 @@ func (backend *MutationBackend) UpdateResourceYAML(ctx context.Context, command 
 	defer cancel()
 	return client.UpdateResourceYAML(requestContext, command)
 }
+
+func (backend *MutationBackend) DeleteResource(ctx context.Context, command actions.ResourceDeleteCommand) (actions.MutationResult, error) {
+	requestContext, cancel, client, err := backend.unary(ctx, command.Target)
+	if err != nil {
+		return actions.MutationResult{}, err
+	}
+	defer cancel()
+	return client.DeleteResource(requestContext, command)
+}

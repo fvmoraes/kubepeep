@@ -141,6 +141,31 @@ func TestIndexCoverageRequiresEveryWorkloadGVRForEveryExpectedNamespace(t *testi
 	}
 }
 
+func TestInvestigationCarriesThePodAttentionReason(t *testing.T) {
+	t.Parallel()
+	// Item 07: the investigation payload must expose the inventory-only reason
+	// (for example CrashLoopBackOff) so the UI can suggest the next permitted
+	// read. The reason never carries container environment or Secret content.
+	index := LocalIndexSnapshot{
+		Generation: "gen",
+		Coverage:   []IndexCoverage{{Topic: TopicPods, State: CacheStateFresh, Complete: true}},
+		Pods: []PodDTO{
+			{Namespace: "portal", Name: "portal-api-abc", Status: "Running", Reason: "CrashLoopBackOff"},
+			{Namespace: "portal", Name: "portal-api-def", Status: "Running"},
+		},
+	}
+	index.Resources = []IndexedResource{{Kind: "Pod", Namespace: "portal", Name: "portal-api-abc", Status: "Running"}}
+
+	got := index.Investigate("Pod", "portal", "portal-api-abc")
+	if len(got.Pods) != 1 || got.Pods[0].Reason != "CrashLoopBackOff" {
+		t.Fatalf("investigation pods = %#v", got.Pods)
+	}
+	sibling := index.Investigate("Pod", "portal", "portal-api-def")
+	if len(sibling.Pods) != 1 || sibling.Pods[0].Reason != "" {
+		t.Fatalf("healthy pod must not carry a reason: %#v", sibling.Pods)
+	}
+}
+
 func TestInvestigationResolvesOwnerServiceStorageConfigAndEventsLocally(t *testing.T) {
 	t.Parallel()
 	index := LocalIndexSnapshot{
@@ -214,5 +239,103 @@ func TestLocalIndexAcceptsPVCWatchTopic(t *testing.T) {
 	index := cache.LocalIndex("gen")
 	if len(index.PVCs) != 1 || index.PVCs[0].Name != "data" {
 		t.Fatalf("PVC index = %#v", index.PVCs)
+	}
+}
+
+// G2 (5B): the local index and investigation must carry object UID so a
+// recreated object (same namespace/name, new UID) is never confused with the
+// one a reference points at. UID is additive to the existing JSON contract.
+func TestInvestigationCarriesObjectUIDAcrossGroups(t *testing.T) {
+	t.Parallel()
+	index := LocalIndexSnapshot{
+		Generation: "gen",
+		Coverage:   []IndexCoverage{{Topic: TopicPods, State: CacheStateFresh, Complete: true}},
+		Pods: []PodDTO{{
+			Namespace: "portal", Name: "portal-api-abc", UID: "uid-pod", Status: "Running",
+			Labels:     map[string]string{"app": "portal"},
+			Owner:      &OwnerDTO{Kind: "ReplicaSet", Name: "portal-api-rs", UID: "uid-rs"},
+			ConfigMaps: []string{"portal-config"}, PVCs: []string{"portal-data"},
+		}},
+		Workloads: []WorkloadDTO{
+			{Namespace: "portal", Kind: "ReplicaSet", Name: "portal-api-rs", UID: "uid-rs", Owner: &OwnerDTO{Kind: "Deployment", Name: "portal-api", UID: "uid-deploy"}},
+			{Namespace: "portal", Kind: "Deployment", Name: "portal-api", UID: "uid-deploy"},
+		},
+		Services:       []ServiceDTO{{Namespace: "portal", Name: "portal", UID: "uid-svc", Selector: map[string]string{"app": "portal"}}},
+		EndpointSlices: []EndpointSliceDTO{{Namespace: "portal", Name: "portal-xyz", UID: "uid-slice", ServiceName: "portal"}},
+		ConfigMaps:     []ConfigMapListDTO{{Namespace: "portal", Name: "portal-config", UID: "uid-cm"}},
+		PVCs:           []PersistentVolumeClaimDTO{{Namespace: "portal", Name: "portal-data", UID: "uid-pvc", Status: "Bound"}},
+		Events:         []EventDTO{{Namespace: "portal", Name: "portal-warning", UID: "uid-event", ObjectKind: "Pod", ObjectName: "portal-api-abc", ObjectUID: "uid-pod", Reason: "Unhealthy", Type: "Warning"}},
+	}
+	index.Resources = []IndexedResource{{Kind: "Pod", Namespace: "portal", Name: "portal-api-abc", UID: "uid-pod", Status: "Running"}}
+
+	got := index.Investigate("Pod", "portal", "portal-api-abc")
+	if got.Target.UID != "uid-pod" {
+		t.Fatalf("target UID = %q", got.Target.UID)
+	}
+	for _, group := range []struct {
+		name  string
+		items []IndexedResource
+		want  string
+	}{
+		{"ownerChain[0]", got.OwnerChain[:1], "uid-rs"},
+		{"ownerChain[1]", got.OwnerChain[1:2], "uid-deploy"},
+		{"pods", got.Pods, "uid-pod"},
+		{"services", got.Services, "uid-svc"},
+		{"endpointSlices", got.EndpointSlices, "uid-slice"},
+		{"configMaps", got.ConfigMaps, "uid-cm"},
+		{"pvcs", got.PVCs, "uid-pvc"},
+		{"events", got.Events, "uid-event"},
+	} {
+		if len(group.items) != 1 || group.items[0].UID != group.want {
+			t.Fatalf("%s UID = %#v, want %q", group.name, group.items, group.want)
+		}
+	}
+}
+
+// A Pod whose owner reference points at UID "uid-rs-old" must not follow a
+// ReplicaSet recreated under the same name with UID "uid-rs-new". Name-only
+// matching would wrongly attach the stale Pod to the new owner.
+func TestInvestigationOwnerChainRejectsRecycledUID(t *testing.T) {
+	t.Parallel()
+	index := LocalIndexSnapshot{
+		Generation: "gen",
+		Coverage:   []IndexCoverage{{Topic: TopicPods, State: CacheStateFresh, Complete: true}},
+		Pods: []PodDTO{{
+			Namespace: "portal", Name: "stale-pod", UID: "uid-pod", Status: "Running",
+			Owner: &OwnerDTO{Kind: "ReplicaSet", Name: "portal-api-rs", UID: "uid-rs-old"},
+		}},
+		Workloads: []WorkloadDTO{
+			{Namespace: "portal", Kind: "ReplicaSet", Name: "portal-api-rs", UID: "uid-rs-new", Owner: &OwnerDTO{Kind: "Deployment", Name: "portal-api", UID: "uid-deploy"}},
+			{Namespace: "portal", Kind: "Deployment", Name: "portal-api", UID: "uid-deploy"},
+		},
+	}
+	index.Resources = []IndexedResource{{Kind: "Pod", Namespace: "portal", Name: "stale-pod", UID: "uid-pod", Status: "Running"}}
+
+	got := index.Investigate("Pod", "portal", "stale-pod")
+	// The referenced owner is still shown with its own (old) UID, but the chain
+	// must stop there: the recreated ReplicaSet is a different object.
+	if len(got.OwnerChain) != 1 || got.OwnerChain[0].UID != "uid-rs-old" {
+		t.Fatalf("owner chain must stop at the stale reference: %#v", got.OwnerChain)
+	}
+}
+
+// Events must associate by involved-object UID when present, so a recycled
+// Pod name does not pull events belonging to a different UID.
+func TestInvestigationEventsMatchByObjectUIDNotRecycledName(t *testing.T) {
+	t.Parallel()
+	index := LocalIndexSnapshot{
+		Generation: "gen",
+		Coverage:   []IndexCoverage{{Topic: TopicPods, State: CacheStateFresh, Complete: true}},
+		Pods:       []PodDTO{{Namespace: "portal", Name: "portal-api-abc", UID: "uid-pod-new", Status: "Running"}},
+		Events: []EventDTO{
+			{Namespace: "portal", Name: "old-event", UID: "uid-e1", ObjectKind: "Pod", ObjectName: "portal-api-abc", ObjectUID: "uid-pod-old", Reason: "Unhealthy", Type: "Warning"},
+			{Namespace: "portal", Name: "new-event", UID: "uid-e2", ObjectKind: "Pod", ObjectName: "portal-api-abc", ObjectUID: "uid-pod-new", Reason: "Unhealthy", Type: "Warning"},
+		},
+	}
+	index.Resources = []IndexedResource{{Kind: "Pod", Namespace: "portal", Name: "portal-api-abc", UID: "uid-pod-new", Status: "Running"}}
+
+	got := index.Investigate("Pod", "portal", "portal-api-abc")
+	if len(got.Events) != 1 || got.Events[0].UID != "uid-e2" {
+		t.Fatalf("events must match the current UID only: %#v", got.Events)
 	}
 }

@@ -2,6 +2,7 @@ import { useAutoRefreshQueryOptions } from './AutoRefreshProvider'
 import { useEffect, useMemo, useState } from 'react'
 import { useQueries, useQuery } from '@tanstack/react-query'
 import { getDashboardMetrics, getHPAs, getWorkloads } from '../../api/client'
+import { recordTraffic } from '../../observability/uxMetrics'
 import type { CollectionResult, ContainerMetric, DashboardMetrics, HorizontalPodAutoscaler, HPAResourceTarget, Pod, PodMetric, ResourceBudget, Workload } from '../../api/types'
 
 const retentionMs = 120_000
@@ -10,11 +11,34 @@ const retentionMs = 120_000
 // consulta por namespace.
 export const maximumRowMetricNamespaces = 100
 
+// Coleta dispersa em lotes explícitos: cada lote cobre até 25 namespaces em
+// uma única HTTP, preservando o teto de 100 valores por bloco do backend.
+// Cenário 50 namespaces: 2 requisições em vez de 50 (item 08).
+export const rowMetricBatchSize = 25
+// Até esse número de namespaces a coleta segue por namespace: paginar dentro
+// de poucos namespaces não pode revalidar lotes já respondidos (o cache
+// incremental por namespace vale mais do que a economia de HTTP nesse porte).
+export const rowMetricBatchThreshold = 8
+
+// Divide namespaces distintos e ordenados em lotes explícitos para a coleta
+// de métricas das linhas. `null` significa "não agrupar": conjunto vazio,
+// conjunto pequeno (consulta por namespace) ou acima do teto do backend
+// (consulta única do escopo).
+export function rowMetricBatches(namespaces: string[]): string[][] | null {
+  const needed = [...new Set(namespaces)].sort()
+  if (needed.length <= rowMetricBatchThreshold || needed.length > maximumRowMetricNamespaces) return null
+  const batches: string[][] = []
+  for (let index = 0; index < needed.length; index += rowMetricBatchSize) {
+    batches.push(needed.slice(index, index + rowMetricBatchSize))
+  }
+  return batches
+}
+
 export function useResourceMetrics(generation?: string, namespace?: string) {
   const autoRefresh = useAutoRefreshQueryOptions()
   const query = useQuery({
     queryKey: ['dashboard', 'metrics', generation, namespace],
-    queryFn: ({ signal }) => getDashboardMetrics(signal, generation, namespace),
+    queryFn: ({ signal }) => { recordTraffic('measurement'); return getDashboardMetrics(signal, generation, namespace) },
     enabled: Boolean(generation),
     staleTime: 10_000,
     retry: false,
@@ -42,7 +66,9 @@ export function useResourceMetrics(generation?: string, namespace?: string) {
     return () => window.clearTimeout(timer)
   }, [view.nextExpiry, clock.now])
   const data = query.data && view.value ? { ...query.data, block: { ...query.data.block, value: view.value } } : undefined
-  return { ...query, data, waitingForFirstSample: view.waiting }
+  // A failed collection is final (defect 01): never report 'Collecting…' while
+  // the provider already answered with an error.
+  return { ...query, data, waitingForFirstSample: view.waiting && !query.isError }
 }
 
 export interface RowMetrics {
@@ -62,14 +88,16 @@ export interface RowMetrics {
 export function useRowMetrics(generation: string | undefined, namespaces: string[]): RowMetrics {
   const autoRefresh = useAutoRefreshQueryOptions()
   const needed = useMemo(() => [...new Set(namespaces)].sort(), [namespaces])
-  const perNamespace = needed.length > 0 && needed.length <= maximumRowMetricNamespaces
-  const targets = useMemo(() => (perNamespace ? needed : ['']), [perNamespace, needed])
+  const batches = useMemo(() => rowMetricBatches(needed), [needed])
+  const scopeQuery = !batches && needed.length > maximumRowMetricNamespaces
+  const perNamespace = !batches && !scopeQuery
+  const targets = useMemo(() => (batches ? batches : scopeQuery ? [''] : needed), [batches, scopeQuery, needed])
   const queries = useQueries({
-    queries: targets.map((namespace) => {
-      const requested = perNamespace ? namespace : undefined
+    queries: targets.map((target) => {
+      const requested = batches ? (target as string[]) : perNamespace ? (target as string) : undefined
       return {
         queryKey: ['dashboard', 'metrics', generation, requested],
-        queryFn: ({ signal }: { signal: AbortSignal }) => getDashboardMetrics(signal, generation, requested),
+        queryFn: ({ signal }: { signal: AbortSignal }) => { recordTraffic('measurement'); return getDashboardMetrics(signal, generation, requested) },
         enabled: Boolean(generation),
         staleTime: 10_000,
         retry: false,
@@ -100,11 +128,21 @@ export function useRowMetrics(generation: string | undefined, namespaces: string
     queries.forEach((query, index) => {
       const response = query.data
       if (!response) {
-        if (perNamespace) pendingNamespaces.add(targets[index])
-        else needed.forEach((namespace) => pendingNamespaces.add(namespace))
+        // A failed collection is a final answer, not a pending one (defect 01):
+        // waiting forever would pin every affected row on 'Collecting…'. The
+        // table keeps the samples it already has and flags unavailability.
+        if (!query.isError) {
+          if (batches) for (const namespace of batches[index]) pendingNamespaces.add(namespace)
+          else if (perNamespace) pendingNamespaces.add(targets[index] as string)
+          else needed.forEach((namespace) => pendingNamespaces.add(namespace))
+        }
+        unavailable = unavailable || query.isError
         return
       }
-      unavailable = unavailable || query.isError || response.block.errors.length > 0
+      const { complete, truncated, errors, coverage } = response.block
+      unavailable ||= query.isError || !complete || truncated || errors.length > 0 ||
+        Boolean(coverage && (coverage.completedNamespaces < coverage.requestedNamespaces ||
+          coverage.deniedNamespaces?.length || coverage.failed?.length))
       for (const pod of expirePods(response.block.value.pods, now, next)) {
         metricsByPod.set(`${pod.namespace}/${pod.pod}`, pod)
       }
@@ -112,7 +150,7 @@ export function useRowMetrics(generation: string | undefined, namespaces: string
     return { metricsByPod, pendingNamespaces, unavailable, nextExpiry: next.value }
     // `queries` e `targets` mudam de identidade a cada render; o memo é
     // recomputado por render, o que é barato perto da reconciliação da tabela.
-  }, [queries, targets, needed, perNamespace, now, clock.initialDeadline])
+  }, [queries, targets, batches, perNamespace, needed, now, clock.initialDeadline])
   useEffect(() => {
     if (!Number.isFinite(merged.nextExpiry)) return
     const timer = window.setTimeout(() => setClock((current) => ({ ...current, now: Date.now() })), Math.max(0, merged.nextExpiry - Date.now()))
@@ -136,7 +174,6 @@ function expireMetrics(value: DashboardMetrics | undefined, now: number, initial
     nextExpiry: next.value,
   }
 }
-
 // Remove pontos cujo timestamp + 120s já passou. Ausência de timestamp é
 // tratada como válida: fixtures e provedores sem proveniência não são punidos.
 function expirePods(pods: PodMetric[] | undefined, now: number, next: { value: number }): PodMetric[] {

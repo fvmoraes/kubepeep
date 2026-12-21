@@ -75,6 +75,27 @@ A composição concreta fica em `internal/application`; os runtimes CLI e
 desktop montam essa mesma plataforma. O scaffold Ginger foi referência
 histórica, sem introduzir dependência do template CLI.
 
+### 3.2 Entrypoints e a exigência do Wails
+
+Há dois `package main` finos, ambos delegando a `internal/cli.Execute()` — a
+lógica real de CLI/lifecycle vive em `internal/cli` e `internal/application`,
+nunca nos entrypoints:
+
+| Entrypoint | Papel | Build |
+| --- | --- | --- |
+| `cmd/kubePeep/main.go` | binário CLI/web (server) | `go build ./cmd/kubePeep` (`make build`, `CGO_ENABLED=0`) |
+| `main.go` (raiz) | entrypoint desktop compilado pelo Wails | `wails build -tags desktop` (`make build-desktop`) |
+
+O `main.go` permanece na **raiz por exigência técnica do Wails v2**: `wails build`
+compila o pacote main do diretório do projeto (onde está `wails.json`) e não
+oferece opção de main-package-path. Movê-lo para `cmd/` quebraria o build desktop
+e o workflow de release (`.github/workflows/release.yml` usa `wails build` para
+linux/windows/darwin). A tag `desktop` seleciona `internal/desktop/runner` →
+`internal/desktop/wails`, onde o runtime Wails é invocado; os assets do frontend
+já são embutidos por `internal/web/embed.go` (`go:embed all:dist`), independentes
+do Wails. Assim a raiz contém apenas o shim exigido pela ferramenta, e o
+entrypoint convencional do servidor fica em `cmd/kubePeep`.
+
 ## 4. Regra hexagonal
 
 Dependências apontam para dentro:
@@ -647,3 +668,62 @@ Para adicionar uma família de recursos, estender adapter, serviço/DTO,
 capabilities, API e resource framework, preservando limites e cancelamento.
 Os gates atuais estão no [guia de desenvolvimento](../guides/development.md);
 relatos de fases concluídas ficam no [arquivo histórico](../archive/README.md).
+
+## 18. AI Investigation (BETA)
+
+A investigação por IA é **opt-in, local-first e minimizada**. O núcleo
+determinístico (motor de diagnóstico, coleta autorizada, UI) permanece
+autoritativo; a IA é um auxílio sob ação explícita e nunca substitui os
+resultados locais nem aplica correções.
+
+### 18.1 Pacotes e camadas
+
+| Pacote | Camada | Papel |
+| --- | --- | --- |
+| `internal/services/aiexport` | serviço (folha pura) | DTO de exportação minimizado construído do zero; classificação `Prohibited`/`LocalOnly`/`ExportableBySchema`; aliases efêmeros `crypto/rand` (RAM-only, nova permutação por prévia); `BuildPreview`/`ValidatePreview`/`Toolset` (GetResourceHealth/Relationships por alias); `PreviewReport` (hash SHA-256, custo, categorias shared/not-included). Sem I/O de rede, sem clientes Kubernetes. |
+| `internal/services/aisettings` | serviço (núcleo puro) | Contrato de cofre `Vault{Put/Use/Delete/Status}` (`Use` por callback confinado); consentimento de ativação vinculado a provedor+versão da política; estados `Configured`/`SessionOnly`/`Unavailable`; `Disable` imediato; fallback memória-só-com-consentimento; inatividade 15 min (expiração preguiçosa, sem timers); rotação transacional com reconciliação local; `RemoveCredentials` revoga local mesmo se `Delete` falhar. |
+| `internal/integration/secretservice` | adapter | Cofre Linux Secret Service (D-Bus da sessão, godbus); sessão protegida DH (`dh-ietf1024-sha256-aes128-cbc-pkcs7`, HKDF-SHA256, AES-CBC PKCS7); coleção protegida/desbloqueada, **nunca Unlock/Prompt silencioso**; atributos sem dados privados; bus injetável + fake offline. |
+| `internal/integration/aiollama` | adapter | Provedor Ollama 100% local; **endpoint loopback-only literal com porta** (rejeita remoto/não-loopback/env); descritor imutável (sem catálogo remoto no startup); `ValidateConfig` (contexto ≤ homologado); requests puros (`BuildTestRequest` sintético, `BuildAnalysisRequest` alias-only, `Stream=false`); decode + erros tipados distintos (auth/model/rate/timeout/refusal/quota/incompatible), sem downgrade free-text. |
+| `internal/integration/aigateway` | fronteira de egress | **Único lugar que abre conexão.** `SendConsent` bindado ao SHA-256 exato do payload alias-only (anti-replay/tamper); **zero egress antes do consentimento específico**; `Gateway` cacheia a prévia exata por hash (RAM, session-bound) e envia aquela; `Discard` invalida sessão; teto de custo; `HTTPTransport` loopback-only com timeout, sem retries/discovery/telemetria. |
+| `internal/api/handlers/ai_settings.go`, `ai_analysis.go` | API local | `/ai-settings/*` (enable/disable/memory-consent/credential/rotate/remove/reconcile) e `/investigations/{id}/ai-preview` + `ai-analyze`. Interfaces consumer-defined; **nunca ecoam/cacheiam segredo**; respostas `no-store`; erros tipados sem erro bruto do provedor; POST na cadeia browser compartilhada (CSRF/origem). |
+| `web/src/components/AISettingsCard.tsx`, `AIAnalysisPanel.tsx` | UI | Cartão Settings AI BETA (diálogo com Cancel em foco/Escape/devolve foco; credencial uncontrolled nunca ecoada; Remove offline); painel de prévia sob ação explícita (What will be shared/Not included/Provider and region/Maximum cost/Retention; **Send once**/**Keep local**; resultado separa Observed locally/AI inference/Hypotheses/Recommendations read-only/Limitations). |
+
+### 18.2 Fronteiras de segurança
+
+- **Minimização na origem**: só códigos de regra conhecidos, relações entre
+  aliases efêmeros, estados de certeza/impacto e códigos bounded de
+  evidência/gaps saem pelo schema tipado. Nomes, namespaces, UIDs, endereços,
+  segredos, mensagens/free text, datas precisas, topologia completa e contagens
+  exatas **nunca** são exportados.
+- **Aliases efêmeros**: `crypto/rand`, RAM-only, session-bound, **nova permutação
+  por prévia** (dois envios não correlacionáveis por alias); alias consistente
+  dentro da prévia preserva relações; o mapa de sujeitos nunca sai do processo.
+- **Consentimento em dois níveis**: o aceite de ativação (vinculado a
+  provedor+política) **não** autoriza envio; cada envio exige consentimento
+  específico bindado ao hash exato do payload. Trocar corpo/sessão/modelo bloqueia.
+- **Zero egress antes do consentimento**: preview/validação usam transporte falso
+  desconectado; o Gateway só envia após consentimento válido.
+- **Cofre**: `Use` entrega o segredo a callback confinado (nunca retornado/retido);
+  segredo nunca em logs/erros/status/URLs/storage; `no-store` na superfície de
+  credencial; sem cofre, somente sessão consentida ou IA indisponível.
+- **Ollama loopback-only**: a configuração não redireciona inferência para fora da
+  máquina; trocar host fora do loopback exige rebuild.
+
+### 18.3 Fluxo de envio
+
+```text
+findings locais → aiexport.BuildPreviewReport (alias-only + hash + custo + categorias)
+  → UI prévia (ação explícita) → Send once (consentimento bindado ao hash)
+  → aigateway.Gateway.Analyze (prévia exata cacheada) → HTTPTransport (loopback)
+  → Ollama /api/chat (Stream=false, schema) → envelope separado local/IA
+```
+
+### 18.4 Estado e pendências
+
+O caminho **Ollama está completo e validado offline** (servidor simulado no
+loopback; teste de dependências arquitetural; canários de injection/replay/
+zero-egress; E2E visual/a11y). Pendências: homologação dos demais provedores
+(OpenAI/Groq/Z.ai/Google/Alibaba/IBM — contratos/região/preço/termos confirmados
+antes de expor a opção), cofres nativos macOS Keychain/Windows Credential Manager
+(runners nativos), modelo de custo real, test connection real, piloto externo (5G)
+e distribuição BETA opt-in (5H), além da revisão de segurança independente.

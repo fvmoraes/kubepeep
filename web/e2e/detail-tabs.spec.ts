@@ -40,7 +40,7 @@ test.beforeEach(async ({ page }) => {
       const value = { ...metadata, metadata, kind, ready: 1, desired: 1, available: 1, updated: 1, status: 'Healthy', conditions, containers: [container], resources: budget, related, secrets: [], configMaps: [], ageSeconds: 60 }
       data = path === '/api/v1/workloads' ? [value] : value
     }
-    else if (path.startsWith('/api/v1/investigation/')) data = { generation, ownerChain: [{ kind: 'Deployment', namespace: 'payments', name: 'api', status: 'Healthy' }], pods: [related[0]], services: [{ kind: 'Service', namespace: 'payments', name: 'api' }], endpointSlices: [], configMaps: [], pvcs: [], events: [], coverage: [{ topic: 'Services', complete: false }] }
+    else if (path.startsWith('/api/v1/investigation/')) data = { generation, target: path.includes('/pods/payments/api-pod') ? { kind: 'Pod', namespace: 'payments', name: 'api-pod', status: 'Running' } : { kind: 'Deployment', namespace: 'payments', name: 'api', status: 'Healthy' }, ownerChain: [{ kind: 'Deployment', namespace: 'payments', name: 'api', status: 'Healthy' }], pods: [related[0]], services: [{ kind: 'Service', namespace: 'payments', name: 'api' }], endpointSlices: [], configMaps: [], pvcs: [], events: [], coverage: [{ topic: 'Services', state: 'PARTIAL', complete: false, loadedNamespaces: ['payments'] }] }
     else if (path === '/api/v1/metrics') data = { complete: true, truncated: false, errors: [], coverage: null, value: { collectedAt: '2026-10-12T12:00:00Z', windowSeconds: 30, pods: [{ namespace: 'payments', pod: 'api-pod', uid: podMetadata.uid, cpuMillicores: 250, memoryBytes: 67108864, containers: [{ name: 'api', cpuMillicores: 250, memoryBytes: 67108864 }] }], topCPU: [], topMemory: [] } }
     else if (path === '/api/v1/events') data = [
       { namespace: 'payments', name: 'pod-event', uid: 'uid-pod-event', objectKind: 'Pod', objectName: 'api-pod', objectUid: podMetadata.uid, type: 'Normal', reason: 'Started', count: 1, message: 'Pod audit event', timestamp: '2026-10-12T12:00:00Z' },
@@ -96,6 +96,24 @@ for (const kind of ['Pod', 'Deployment']) {
     await expect(panel.getByRole('alert')).toHaveCount(0)
   })
 }
+
+test('Resource investigation runs the local six-state analysis from the Investigation tab', async ({ page }) => {
+  // A specific route intercepts the local analysis POST before the read-only
+  // catch-all, so it is not recorded as a resource mutation.
+  await page.route('**/api/v1/investigations', route => route.fulfill({ json: { data: {
+    investigation: { generation, target: { kind: 'Deployment', namespace: 'payments', name: 'api', uid: metadata.uid }, ownerChain: [], pods: [], services: [], endpointSlices: [], configMaps: [], pvcs: [], events: [], coverage: [] },
+    run: { id: 'run_e2e', mode: 'Resource', target: { kind: 'Deployment', namespace: 'payments', name: 'api' }, generation, context: 'development', clusterProfileId: 1, rulesVersion: 'v1', state: 'complete', revision: 4, createdAt: '2026-10-01T00:00:00Z', deadline: '2026-10-01T00:00:10Z', partial: false, progress: { collected: 0, pending: 0, denied: 0, operations: 0, domain: '' }, findings: [{ rule: 'W2', domain: 'Workload', subject: { kind: 'Deployment', namespace: 'payments', name: 'api', uid: metadata.uid }, code: 'ReplicasUnavailable', certainty: 'Confirmed', impact: 'Critical', evidence: ['AvailableBelowDesired'] }] },
+  } } }))
+  await page.goto('/workloads/deployments/payments/api')
+  const panel = page.locator('.workspace-panel')
+  await panel.getByRole('tab', { name: 'Investigation', exact: true }).click()
+  const investigation = panel.getByRole('region', { name: 'Resource investigation' })
+  await investigation.getByRole('button', { name: 'Investigate', exact: true }).click()
+  await expect(investigation).toContainText('Deployment · payments/api')
+  await expect(investigation).toContainText('ReplicasUnavailable')
+  await expect(investigation).toContainText('Confirmed')
+  await expect(panel.getByRole('alert')).toHaveCount(0)
+})
 
 test('StatefulSet PVCs preserve scoped related names and CronJob Jobs use explicit references', async ({ page }) => {
   await page.goto('/workloads/statefulsets/payments/api')

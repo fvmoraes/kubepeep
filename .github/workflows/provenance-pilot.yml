@@ -1,0 +1,129 @@
+name: CLI provenance pilot
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  build:
+    if: github.repository == 'fvmoraes/kubepeep' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    strategy:
+      matrix:
+        target: [linux, darwin, windows]
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c
+        with:
+          go-version: "1.26.12"
+          cache: false
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e
+        with:
+          node-version: "24.18.0"
+          package-manager-cache: false
+      - run: make web-build
+      - uses: anchore/sbom-action/download-syft@3ad7283483fc7af8ff2b4ea19663c2d5ca935e26
+      - name: Package a test CLI with notices, checksum and SPDX inventory
+        env:
+          GOOS: ${{ matrix.target }}
+          GOARCH: amd64
+          CGO_ENABLED: "0"
+        run: |
+          mkdir stage out
+          binary=kubePeep
+          if [ "$GOOS" = windows ]; then binary=kubePeep.exe; fi
+          go build -trimpath -o "stage/$binary" ./cmd/kubePeep
+          cp README.md LICENSE NOTICE THIRD_PARTY_NOTICES.md stage/
+          syft dir:stage -o spdx-json=out/sbom.spdx.json
+          archive="pilot-$GOOS-amd64"
+          if [ "$GOOS" = windows ]; then
+            (cd stage && zip -q "../out/$archive.zip" ./*)
+          else
+            tar -czf "out/$archive.tar.gz" -C stage .
+          fi
+          cd out
+          sha256sum pilot-* sbom.spdx.json > checksums.txt
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: pilot-${{ matrix.target }}
+          path: out/
+          retention-days: 7
+          if-no-files-found: error
+
+  verify:
+    needs: attest
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    strategy:
+      matrix:
+        target: [linux, darwin, windows]
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: pilot-${{ matrix.target }}
+          path: out
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: bundle-${{ matrix.target }}
+          path: evidence
+      - name: Verify expected identity and reject mismatches
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd out && sha256sum -c checksums.txt)
+          gh attestation trusted-root > root.jsonl
+          package=(out/pilot-*)
+          test "${#package[@]}" = 1
+          verify() {
+            sh scripts/release/verify-pilot.sh "$1" evidence/bundle.json "$GITHUB_SHA" root.jsonl
+          }
+          verify "${package[0]}"
+          if gh attestation verify "${package[0]}" --bundle evidence/bundle.json --custom-trusted-root root.jsonl \
+              --repo fvmoraes/kubepeep --source-digest "$GITHUB_SHA" --deny-self-hosted-runners \
+              --signer-workflow fvmoraes/kubepeep/.github/workflows/release.yml; then
+            echo 'Wrong workflow accepted' >&2
+            exit 1
+          fi
+          printf x >> "${package[0]}"
+          if verify "${package[0]}"; then
+            echo 'Modified package accepted' >&2
+            exit 1
+          fi
+
+  attest:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    strategy:
+      matrix:
+        target: [linux, darwin, windows]
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: pilot-${{ matrix.target }}
+          path: out
+      - uses: actions/attest-build-provenance@96278af6caaf10aea03fd8d33a09a777ca52d62f # v3.2.0
+        id: provenance
+        with:
+          subject-path: out/pilot-*
+          create-storage-record: false
+      - env:
+          BUNDLE: ${{ steps.provenance.outputs.bundle-path }}
+        run: cp "$BUNDLE" bundle.json
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: bundle-${{ matrix.target }}
+          path: bundle.json
+          retention-days: 7
+          if-no-files-found: error

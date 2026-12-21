@@ -23,21 +23,24 @@ const (
 )
 
 type WorkloadDTO struct {
-	Secrets    []string          `json:"secrets,omitempty"`
-	Resources  ResourceBudgetDTO `json:"resources"`
-	Namespace  string            `json:"namespace"`
-	Kind       string            `json:"kind"`
-	Name       string            `json:"name"`
-	Labels     map[string]string `json:"labels,omitempty"`
-	Owner      *OwnerDTO         `json:"owner,omitempty"`
-	ConfigMaps []string          `json:"configMaps,omitempty"`
-	PVCs       []string          `json:"pvcs,omitempty"`
-	Ready      *int64            `json:"ready"`
-	Desired    *int64            `json:"desired"`
-	Available  *int64            `json:"available"`
-	Updated    *int64            `json:"updated"`
-	Status     WorkloadStatus    `json:"status"`
-	AgeSeconds int64             `json:"ageSeconds"`
+	Secrets       []string          `json:"secrets,omitempty"`
+	Resources     ResourceBudgetDTO `json:"resources"`
+	Namespace     string            `json:"namespace"`
+	Kind          string            `json:"kind"`
+	Name          string            `json:"name"`
+	UID           string            `json:"uid,omitempty"`
+	Labels        map[string]string `json:"labels,omitempty"`
+	Owner         *OwnerDTO         `json:"owner,omitempty"`
+	ConfigMaps    []string          `json:"configMaps,omitempty"`
+	PVCs          []string          `json:"pvcs,omitempty"`
+	ConfigMapRefs []ConfigRefDTO    `json:"configMapRefs,omitempty"`
+	SecretRefs    []ConfigRefDTO    `json:"secretRefs,omitempty"`
+	Ready         *int64            `json:"ready"`
+	Desired       *int64            `json:"desired"`
+	Available     *int64            `json:"available"`
+	Updated       *int64            `json:"updated"`
+	Status        WorkloadStatus    `json:"status"`
+	AgeSeconds    int64             `json:"ageSeconds"`
 }
 
 func (WorkloadDTO) resourceListItem() {}
@@ -66,19 +69,19 @@ type WorkloadDetailDTO struct {
 func (WorkloadDetailDTO) resourceDetailItem() {}
 
 func ConvertDeployment(value *appsv1.Deployment, now time.Time) WorkloadDTO {
-	return withWorkloadIndex(workloadFromDashboard(dashboard.ClassifyDeployment(value, now)), value.Labels, value.OwnerReferences, value.Spec.Template.Spec)
+	return withWorkloadIndex(workloadFromDashboard(dashboard.ClassifyDeployment(value, now)), string(value.UID), value.Labels, value.OwnerReferences, value.Spec.Template.Spec)
 }
 
 func ConvertStatefulSet(value *appsv1.StatefulSet, now time.Time) WorkloadDTO {
-	return withWorkloadIndex(workloadFromDashboard(dashboard.ClassifyStatefulSetWithAvailability(value, true, now)), value.Labels, value.OwnerReferences, value.Spec.Template.Spec)
+	return withWorkloadIndex(workloadFromDashboard(dashboard.ClassifyStatefulSetWithAvailability(value, true, now)), string(value.UID), value.Labels, value.OwnerReferences, value.Spec.Template.Spec)
 }
 
 func ConvertDaemonSet(value *appsv1.DaemonSet, now time.Time) WorkloadDTO {
-	return withWorkloadIndex(workloadFromDashboard(dashboard.ClassifyDaemonSet(value, now)), value.Labels, value.OwnerReferences, value.Spec.Template.Spec)
+	return withWorkloadIndex(workloadFromDashboard(dashboard.ClassifyDaemonSet(value, now)), string(value.UID), value.Labels, value.OwnerReferences, value.Spec.Template.Spec)
 }
 
 func ConvertJob(value *batchv1.Job, now time.Time) WorkloadDTO {
-	return withWorkloadIndex(workloadFromDashboard(dashboard.ClassifyJob(value, now)), value.Labels, value.OwnerReferences, value.Spec.Template.Spec)
+	return withWorkloadIndex(workloadFromDashboard(dashboard.ClassifyJob(value, now)), string(value.UID), value.Labels, value.OwnerReferences, value.Spec.Template.Spec)
 }
 
 // ConvertReplicaSet classifies an apps/v1 ReplicaSet without inventing health:
@@ -93,7 +96,7 @@ func ConvertReplicaSet(value *appsv1.ReplicaSet, now time.Time) WorkloadDTO {
 	if ready == desired {
 		status = WorkloadHealthy
 	}
-	return withWorkloadIndex(WorkloadDTO{Namespace: value.Namespace, Kind: "ReplicaSet", Name: value.Name, Ready: &ready, Desired: &desired, Available: &available, Updated: nil, Status: status, AgeSeconds: int64(now.Sub(value.CreationTimestamp.Time) / time.Second)}, value.Labels, value.OwnerReferences, value.Spec.Template.Spec)
+	return withWorkloadIndex(WorkloadDTO{Namespace: value.Namespace, Kind: "ReplicaSet", Name: value.Name, Ready: &ready, Desired: &desired, Available: &available, Updated: nil, Status: status, AgeSeconds: int64(now.Sub(value.CreationTimestamp.Time) / time.Second)}, string(value.UID), value.Labels, value.OwnerReferences, value.Spec.Template.Spec)
 }
 
 func ReplicaSetDetail(value *appsv1.ReplicaSet, related []ResourceRef, now time.Time) WorkloadDetailDTO {
@@ -120,14 +123,17 @@ func ConvertCronJobWithHistory(value *batchv1.CronJob, jobs []batchv1.Job, histo
 	if !historyComplete {
 		result.Status = WorkloadUnknown
 	}
-	return withWorkloadIndex(result, value.Labels, value.OwnerReferences, value.Spec.JobTemplate.Spec.Template.Spec)
+	return withWorkloadIndex(result, string(value.UID), value.Labels, value.OwnerReferences, value.Spec.JobTemplate.Spec.Template.Spec)
 }
 
-func withWorkloadIndex(value WorkloadDTO, labels map[string]string, owners []metav1.OwnerReference, spec corev1.PodSpec) WorkloadDTO {
+func withWorkloadIndex(value WorkloadDTO, uid string, labels map[string]string, owners []metav1.OwnerReference, spec corev1.PodSpec) WorkloadDTO {
+	value.UID = uid
 	value.Labels = limitedStringMap(labels)
 	value.Owner = directOwner(owners)
 	value.ConfigMaps = podConfigMapRefs(spec)
 	value.Secrets = podSecretRefs(spec)
+	value.ConfigMapRefs = podConfigMapRefsDetailed(spec)
+	value.SecretRefs = podSecretRefsDetailed(spec)
 	value.Resources = podBudget(spec)
 	value.PVCs = podPVCRefs(spec)
 	return value

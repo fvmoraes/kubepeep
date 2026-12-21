@@ -60,6 +60,35 @@ afterEach(() => {
 })
 
 describe('namespace scope editor', () => {
+  it('makes manual entry primary when namespace listing is denied on the first scope', async () => {
+    // Item 05: a restricted identity that only knows its own namespace must
+    // reach it without listing every namespace. The initial options read is
+    // allowed to fail; typing and validating the manual name never re-lists.
+    let namespacesCalls = 0
+    const fetch = vi.fn((input: string | URL | Request) => {
+      const path = String(input)
+      if (path === '/api/v1/namespaces?limit=500') {
+        namespacesCalls += 1
+        return Promise.resolve(new Response(JSON.stringify({ code: 'FORBIDDEN', message: 'Namespace listing is denied.' }), { status: 403, headers: { 'Content-Type': 'application/json' } }))
+      }
+      if (path === '/api/v1/namespace-scopes/validate') return Promise.resolve(apiJSON({ valid: ['team-a'], validCount: 1, duplicateCount: 0, discardedEmptyCount: 0, invalid: [], invalidCount: 0, existence: { checked: false, reasonCode: 'NAMESPACE_LIST_FORBIDDEN' } }))
+      throw new Error(`Unexpected request: ${path}`)
+    })
+    vi.stubGlobal('fetch', fetch)
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } })
+    render(<QueryClientProvider client={client}><NamespaceScopeForm selection={selection} csrfToken={null} firstScope /></QueryClientProvider>)
+
+    expect(await screen.findByText(/Listing every namespace is optional\./i)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'I know my namespace' }))
+    const input = await screen.findByRole('textbox', { name: 'Namespace input' })
+    expect(document.activeElement).toBe(input)
+    fireEvent.change(input, { target: { value: 'team-a' } })
+
+    await waitFor(() => expect(counter('valid').querySelector('strong')).toHaveTextContent('1'))
+    // The denial is a final answer: no typing or validating may re-list namespaces.
+    expect(namespacesCalls).toBe(1)
+  })
+
   it('saves a discovered initial namespace in All mode without creating a manual list', async () => {
     const fetch = vi.fn(async (input: unknown, init?: RequestInit) => {
       if (String(input) === '/api/v1/namespaces?limit=500') return apiJSON([{ name: 'default' }, { name: 'billing' }])

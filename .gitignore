@@ -119,6 +119,7 @@ Thumbs.db
 .headroom/
 .codebase-memory/
 /semantic-review/
+/.plan/
 
 # AI instructions and dependency manifests (including nested projects)
 AGENTS.md

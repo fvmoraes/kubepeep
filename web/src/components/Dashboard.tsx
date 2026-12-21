@@ -1,4 +1,5 @@
 import { useAutoRefreshQueryOptions } from './resource/AutoRefreshProvider'
+import { EnvironmentCollection } from './EnvironmentCollection'
 import { LoadingState } from './ui/LoadingState'
 import { useQuery } from '@tanstack/react-query'
 import {
@@ -13,8 +14,7 @@ import {
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { Link } from 'react-router'
 
-import {
-  APIError,
+import { APIError,
   getDashboardEvents,
   getDashboardNamespaceHealth,
   getDashboardProblems,
@@ -43,6 +43,7 @@ import {
   type CollectionResult,
   type SelectionSummary,
 } from '../api/client'
+import { errorMessage } from './resource/errors'
 import { useResourceMetrics } from './resource/resourceMetrics'
 import { StatePanel } from './StatePanel'
 import { PanelErrorBoundary } from './PanelErrorBoundary'
@@ -333,26 +334,46 @@ function SummaryCards({ summary, logCounter }: { summary: DashboardSummary; logC
   return <div className="grid grid-cols-2 gap-2.5 md:grid-cols-4">{cards.map(([label, counter, href, icon]) => <CounterCard key={label} label={label} counter={counter} href={href} icon={icon} />)}</div>
 }
 
+interface InfrastructurePart<T> {
+  state: 'ok' | 'failed'
+  result?: CollectionResult<T>
+  error?: Error
+}
+
 interface InfrastructureSnapshot {
-  nodes: CollectionResult<NodeSummary>
-  claims: CollectionResult<PersistentVolumeClaim>
+  nodes: InfrastructurePart<NodeSummary>
+  claims: InfrastructurePart<PersistentVolumeClaim>
 }
 
 function InfrastructureView({ value }: { value: InfrastructureSnapshot }) {
-  const readyNodes = value.nodes.items.filter((node) => node.ready).length
-  const pendingClaims = value.claims.items.filter((claim) => claim.status !== 'Bound').length
-  const partial = !value.nodes.page.complete || !value.claims.page.complete ||
-    (value.nodes.coverage?.failed.length ?? 0) > 0 || (value.claims.coverage?.failed.length ?? 0) > 0
+  const { nodes, claims } = value
+  const readyNodes = nodes.result?.items.filter((node) => node.ready).length ?? 0
+  const pendingClaims = claims.result?.items.filter((claim) => claim.status !== 'Bound').length ?? 0
+  const partial = (nodes.result && (!nodes.result.page.complete || (nodes.result.coverage?.failed.length ?? 0) > 0))
+    || (claims.result && (!claims.result.page.complete || (claims.result.coverage?.failed.length ?? 0) > 0))
+  const unavailableLabel = (error: Error) => error instanceof APIError && error.status === 403
+    ? 'The identity is not authorized to read this resource.'
+    : errorMessage(error)
   return (
     <div className="grid gap-3 sm:grid-cols-2">
       {partial ? <WarningBanner className="sm:col-span-2">Infrastructure totals are bounded to the authorized pages currently available.</WarningBanner> : null}
       <Link className="grid gap-1 rounded-lg border border-kp-overlay-0 bg-kp-surface-1 p-3 hover:border-kp-overlay-2" to="/nodes">
         <span className="text-content text-kp-overlay-text">Node health</span>
-        <strong className="text-heading text-kp-text">{readyNodes}/{value.nodes.items.length} Ready</strong>
+        {nodes.state === 'ok'
+          ? <strong className="text-heading text-kp-text">{readyNodes}/{nodes.result!.items.length} Ready</strong>
+          : <>
+            <strong className="text-heading text-kp-yellow">Unavailable</strong>
+            <span className="text-content text-kp-overlay-text">{unavailableLabel(nodes.error!)}</span>
+          </>}
       </Link>
       <Link className="grid gap-1 rounded-lg border border-kp-overlay-0 bg-kp-surface-1 p-3 hover:border-kp-overlay-2" to="/storage/persistent-volume-claims">
         <span className="text-content text-kp-overlay-text">PersistentVolumeClaims</span>
-        <strong className={pendingClaims > 0 ? 'text-heading text-kp-yellow' : 'text-heading text-kp-text'}>{pendingClaims} not Bound</strong>
+        {claims.state === 'ok'
+          ? <strong className={pendingClaims > 0 ? 'text-heading text-kp-yellow' : 'text-heading text-kp-text'}>{pendingClaims} not Bound</strong>
+          : <>
+            <strong className="text-heading text-kp-yellow">Unavailable</strong>
+            <span className="text-content text-kp-overlay-text">{unavailableLabel(claims.error!)}</span>
+          </>}
       </Link>
     </div>
   )
@@ -640,8 +661,20 @@ function DashboardContent({ selection, cluster }: { selection: SelectionSummary;
 		queryFn: async ({ signal }) => {
 			// A cold scheduler admits one unrelated read while reserving capacity
 			// for visible work. Keep this background panel inside that allowance.
-			const nodes = await getNodes({ limit: 100, priority: 'unrelated', skipUXTiming: true }, signal, selection.generation)
-			const claims = await getPersistentVolumeClaims({ limit: 100, priority: 'unrelated', skipUXTiming: true }, signal, selection.generation)
+			// The two reads settle independently (defect 01A): a denied Nodes
+			// request must not suppress PersistentVolumeClaims the identity is
+			// authorized to see.
+			const settle = async <T,>(request: Promise<CollectionResult<T>>): Promise<InfrastructurePart<T>> => {
+				try {
+					return { state: 'ok', result: await request }
+				} catch (error) {
+					return { state: 'failed', error: error instanceof Error ? error : new Error(String(error)) }
+				}
+			}
+			const [nodes, claims] = await Promise.all([
+				settle(getNodes({ limit: 100, priority: 'unrelated', skipUXTiming: true }, signal, selection.generation)),
+				settle(getPersistentVolumeClaims({ limit: 100, priority: 'unrelated', skipUXTiming: true }, signal, selection.generation)),
+			])
 			return { nodes, claims }
 		},
 		...dashboardQueryDefaults, ...autoRefresh,
@@ -738,6 +771,10 @@ function DashboardContent({ selection, cluster }: { selection: SelectionSummary;
             {(value) => <RestartsTable values={value} />}
           </ResultBody>
         </DashboardSection>
+      </div>
+
+      <div className="rounded-xl border border-kp-overlay-0 bg-kp-surface-0 p-4">
+        <EnvironmentCollection generation={selection.generation} csrfToken={session.data?.csrfToken ?? ''} />
       </div>
 
       <div className="grid items-start gap-4 lg:grid-cols-2">

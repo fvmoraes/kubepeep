@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from 'react'
 import { getSecretData } from '../../api/client'
-import type { ConfigMapDetail, ContainerSpec, EnvironmentSource, ResourceRef } from '../../api/types'
+import type { ConfigMapDetail, ContainerSpec, EnvironmentSource, ResourceRef, SelectionSummary } from '../../api/types'
 import { Button } from '../ui'
 import { errorMessage } from '../resource/errors'
+import { EditableDataEntries } from './DataValueEditor'
 
 export function DataEntries({ entries, empty = 'No data entries.' }: { entries: ConfigMapDetail['entries']; empty?: string }) {
   if (!entries.length) return <p className="text-content text-kp-overlay-text">{empty}</p>
@@ -12,7 +13,7 @@ export function DataEntries({ entries, empty = 'No data entries.' }: { entries: 
   </details>)}</div>
 }
 
-export function SecretData({ namespace, name, generation }: { namespace: string; name: string; generation: string }) {
+export function SecretData({ namespace, name, generation, selection }: { namespace: string; name: string; generation: string; selection?: SelectionSummary }) {
   const [data, setData] = useState<ConfigMapDetail | null>(null)
   const [pending, setPending] = useState(false)
   const [error, setError] = useState<unknown>(null)
@@ -30,10 +31,12 @@ export function SecretData({ namespace, name, generation }: { namespace: string;
     finally { if (!request.signal.aborted) setPending(false) }
   }
   return <section className="grid gap-3" aria-label="Secret data">
-    <p className="m-0 text-content text-kp-subtext">Secret data is shown as Base64, as returned by Kubernetes. Values are revealed on request and cleared when you leave this tab. Open YAML to edit and save.</p>
+    <p className="m-0 text-content text-kp-subtext">Secret data is shown as Base64, as returned by Kubernetes. Values are revealed on request and cleared when you leave this tab. Decode to read a value as text, or edit it inline (decoded for editing, re-encoded on save). You can also edit the full document in YAML.</p>
     <div className="flex gap-2"><Button variant="secondary" disabled={pending} onClick={() => void reveal()}>{pending ? 'Loading data…' : data ? 'Refresh data' : 'Reveal data'}</Button>{data || pending ? <Button variant="ghost" onClick={() => { controller.current?.abort(); setData(null); setPending(false); setError(null) }}>Hide data</Button> : null}</div>
     {error ? <p role="alert" className="text-content text-kp-red">{errorMessage(error)}</p> : null}
-    {data ? <DataEntries entries={data.entries} empty="This Secret has no data." /> : null}
+    {data ? (selection
+      ? <EditableDataEntries entries={data.entries} collection="secrets" namespace={namespace} name={name} selection={selection} empty="This Secret has no data." onChanged={() => void reveal()} />
+      : <DataEntries entries={data.entries} empty="This Secret has no data." />) : null}
   </section>
 }
 

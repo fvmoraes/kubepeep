@@ -1,4 +1,4 @@
-import type { ButtonHTMLAttributes, ReactNode } from 'react'
+import type { ButtonHTMLAttributes, ReactNode, Ref } from 'react'
 
 export type ButtonVariant =
   | 'primary'    // blue — normal/primary actions (apply, refresh, open, connect…)
@@ -13,6 +13,8 @@ export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   variant?: ButtonVariant
   children?: ReactNode
   disabledReason?: string
+  /** React 19 ref-as-prop: forwarded to the underlying button for focus management. */
+  ref?: Ref<HTMLButtonElement>
 }
 
 const variants: Record<ButtonVariant, string> = {

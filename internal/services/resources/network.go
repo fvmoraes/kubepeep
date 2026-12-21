@@ -29,6 +29,7 @@ type ExternalEndpointDTO struct {
 type ServiceDTO struct {
 	Namespace         string                `json:"namespace"`
 	Name              string                `json:"name"`
+	UID               string                `json:"uid,omitempty"`
 	Type              string                `json:"type"`
 	ClusterIPs        []string              `json:"clusterIPs"`
 	Ports             []ServicePortDTO      `json:"ports"`
@@ -86,7 +87,7 @@ func ConvertService(value *corev1.Service) ServiceDTO {
 			external = append(external, ExternalEndpointDTO{Address: address, Port: port.Port, Protocol: port.Protocol})
 		}
 	}
-	return ServiceDTO{Namespace: value.Namespace, Name: value.Name, Type: normalizeServiceType(value.Spec.Type), ClusterIPs: clusterIPs, Ports: ports, Selector: limitedStringMap(value.Spec.Selector), ExternalEndpoints: external}
+	return ServiceDTO{Namespace: value.Namespace, Name: value.Name, UID: string(value.UID), Type: normalizeServiceType(value.Spec.Type), ClusterIPs: clusterIPs, Ports: ports, Selector: limitedStringMap(value.Spec.Selector), ExternalEndpoints: external}
 }
 
 func ServiceDetail(value *corev1.Service) ServiceDetailDTO {
@@ -116,6 +117,20 @@ func ServiceDetail(value *corev1.Service) ServiceDetailDTO {
 type IngressBackendDTO struct {
 	ServiceName string        `json:"serviceName"`
 	ServicePort TypedValueDTO `json:"servicePort"`
+}
+
+// TLSSecretRef is an internal-only structural reference to a Secret used by an
+// Ingress TLS block or a Gateway listener TLS certificateRef. It carries names
+// only (never certificate data) and is deliberately NOT part of any public DTO:
+// it is collected by the async Environment collection into the in-memory index
+// (json:"-"), so it never crosses the cache JSON clone nor the API
+// (DoNotExposeTLSSecret). The diagnostic engine uses it for the C1/C2 secret
+// inventory; the AI never sees the spec.
+type TLSSecretRef struct {
+	Namespace  string `json:"-"`
+	Name       string `json:"-"`
+	SourceKind string `json:"-"`
+	SourceName string `json:"-"`
 }
 type IngressPathDTO struct {
 	Host     string            `json:"host"`
@@ -217,6 +232,7 @@ type EndpointDTO struct {
 type EndpointSliceDTO struct {
 	Namespace   string                 `json:"namespace"`
 	Name        string                 `json:"name"`
+	UID         string                 `json:"uid,omitempty"`
 	ServiceName string                 `json:"serviceName,omitempty"`
 	AddressType string                 `json:"addressType"`
 	Ports       []EndpointSlicePortDTO `json:"ports"`
@@ -253,7 +269,7 @@ func ConvertEndpointSlice(value *discoveryv1.EndpointSlice) EndpointSliceDTO {
 	if addressType != string(discoveryv1.AddressTypeIPv4) && addressType != string(discoveryv1.AddressTypeIPv6) && addressType != string(discoveryv1.AddressTypeFQDN) {
 		addressType = "Unknown"
 	}
-	return EndpointSliceDTO{Namespace: value.Namespace, Name: value.Name, ServiceName: value.Labels[discoveryv1.LabelServiceName], AddressType: addressType, Ports: ports, Endpoints: endpoints}
+	return EndpointSliceDTO{Namespace: value.Namespace, Name: value.Name, UID: string(value.UID), ServiceName: value.Labels[discoveryv1.LabelServiceName], AddressType: addressType, Ports: ports, Endpoints: endpoints}
 }
 
 func EndpointSliceDetail(value *discoveryv1.EndpointSlice) EndpointSliceDetailDTO {

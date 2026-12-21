@@ -67,7 +67,7 @@ def command_with_environment(environment: dict[str, str], *args: str) -> str:
 def main() -> None:
     source = read_kind_source()
     require_dataset(source)
-    binary = (ROOT / "dist/kubePeep").resolve()
+    binary = Path(os.environ.get("KUBEPEEP_PROBE_BINARY", ROOT / "dist/kubePeep")).resolve()
     if not binary.is_file():
         raise RuntimeError("build dist/kubePeep before running the Phase 3 probe")
 
@@ -103,7 +103,8 @@ def main() -> None:
                 browser_environment = os.environ.copy()
                 browser_environment["KUBEPEEP_PHASE03_ORIGIN"] = origin
                 subprocess.run(
-                    ["rtk", "npm", "run", "test:e2e", "--", "phase03-real.spec.ts", "--workers=1"],
+                    ["npm", "run", "test:e2e", "--", "phase03-real.spec.ts", "--workers=1", "--retries=0",
+                     "--reporter=list", "--output", str(temporary_path / "results")],
                     cwd=ROOT / "web", env=browser_environment, check=True,
                 )
             finally:

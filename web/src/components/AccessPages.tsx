@@ -5,6 +5,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { useParams } from 'react-router'
 
 import {
+  APIError,
   getClusterRoleBindings,
   getClusterRoles,
   getCustomResourceDefinitions,
@@ -25,6 +26,7 @@ import type {
   WebhookConfiguration,
 } from '../api/types'
 import { type DataTableColumn } from './ui'
+import { PermissionHint, type PermissionHintProps } from './PermissionHint'
 import { ResourceListControls } from './ResourceListControls'
 
 import { SelectionGate } from './resource/states'
@@ -60,6 +62,8 @@ interface TabbedFamilyProps {
   draft: ListState
   applied: ListState
   onDraft: (next: ListState) => void
+  /** Identity of a cluster-scoped list, so a 403 can name the exact check. */
+  clusterScopeHint?: PermissionHintProps
 }
 
 // TabbedFamilyPage renders one group of read-only families on the shared
@@ -68,11 +72,14 @@ interface TabbedFamilyProps {
 function TabbedFamilyPage(props: TabbedFamilyProps) {
   const columnVisibility = usePreferenceColumnVisibility(props.tab)
   const { status, selection } = useActiveSelection()
+  const error = props.collection.query.error
+  const denied = error instanceof APIError && error.status === 403 && error.code === 'FORBIDDEN'
 
   return (
     <ResourcePage title={props.title} description={props.description}>
       <ResourceListControls search={props.draft.search} appliedSearch={props.applied.search} onSearchChange={(value) => props.onDraft({ ...props.draft, search: value })} onApply={props.onApply} />
       <SelectionGate pending={status.isPending} error={status.error} selected={Boolean(selection)}>
+        {props.clusterScopeHint && denied ? <PermissionHint {...props.clusterScopeHint} /> : null}
         <ResourceCollectionTable key={props.tab} collection={props.collection} columnVisibility={columnVisibility} caption={`Authorized ${props.tab} page`} columns={props.columns} getRowKey={props.rowKey} />
       </SelectionGate>
     </ResourcePage>
@@ -137,6 +144,11 @@ export function AccessControlPage() {
       columns={columns} rowKey={(row) => { const value = row as { namespace?: string; name: string }; return `${value.namespace ?? ''}/${value.name}` }}
       onApply={(interactionId) => { setApplied(bindListInteraction({ ...draft }, interactionId)) }}
       draft={draft} applied={applied} onDraft={setDraft}
+      clusterScopeHint={tab === 'cluster-roles'
+        ? { verb: 'list', resource: 'clusterroles', apiGroup: 'rbac.authorization.k8s.io', scope: 'cluster' }
+        : tab === 'cluster-role-bindings'
+          ? { verb: 'list', resource: 'clusterrolebindings', apiGroup: 'rbac.authorization.k8s.io', scope: 'cluster' }
+          : undefined}
     />
   )
 }
@@ -205,6 +217,13 @@ export function AdministrationPage() {
     }
   })()
 
+  const administrationScopeHints: Record<string, PermissionHintProps> = {
+    customresourcedefinitions: { verb: 'list', resource: 'customresourcedefinitions', apiGroup: 'apiextensions.k8s.io', scope: 'cluster' },
+    'priority-classes': { verb: 'list', resource: 'priorityclasses', apiGroup: 'scheduling.k8s.io', scope: 'cluster' },
+    'runtime-classes': { verb: 'list', resource: 'runtimeclasses', apiGroup: 'node.k8s.io', scope: 'cluster' },
+    'mutating-webhook-configurations': { verb: 'list', resource: 'mutatingwebhookconfigurations', apiGroup: 'admissionregistration.k8s.io', scope: 'cluster' },
+    'validating-webhook-configurations': { verb: 'list', resource: 'validatingwebhookconfigurations', apiGroup: 'admissionregistration.k8s.io', scope: 'cluster' },
+  }
   return (
     <TabbedFamilyPage
       title="Administration" description="Cluster administration objects; CRD discovery never implies access to custom resource instances."
@@ -212,6 +231,7 @@ export function AdministrationPage() {
       columns={columns} rowKey={(row) => (row as { name: string }).name}
       onApply={(interactionId) => { setApplied(bindListInteraction({ ...draft }, interactionId)) }}
       draft={draft} applied={applied} onDraft={setDraft}
+      clusterScopeHint={administrationScopeHints[tab]}
     />
   )
 }

@@ -4,12 +4,14 @@ import (
 	"encoding/json"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/fvmoraes/ginger/pkg/router"
 
 	"github.com/fvmoraes/kubepeep/internal/api"
 	"github.com/fvmoraes/kubepeep/internal/releases"
 	actionservice "github.com/fvmoraes/kubepeep/internal/services/actions"
+	"github.com/fvmoraes/kubepeep/internal/services/diagnostic"
 	"github.com/fvmoraes/kubepeep/internal/services/resourcecatalog"
 )
 
@@ -26,6 +28,8 @@ type Dependencies struct {
 	Dashboard     DashboardService
 	Resources     ResourceService
 	Investigation InvestigationService
+	AISettings    AISettingsService
+	AIAnalysis    AIAnalysisService
 	Diagnostics   DiagnosticsService
 	Preferences   PreferenceService
 	Actions       actionservice.ActionService
@@ -196,9 +200,31 @@ func Register(applicationRouter *router.Router, dependencies Dependencies) {
 		apiRouter.GET("/ingress-classes/{name}", resourceHandler.IngressClassDetail)
 	}
 	if dependencies.Investigation != nil && dependencies.Selection != nil {
-		investigation := NewInvestigation(dependencies.Investigation, dependencies.Selection)
+		coordinator := diagnostic.NewCoordinator("", time.Now, nil)
+		investigation := NewInvestigationWithCoordinator(dependencies.Investigation, dependencies.Selection, coordinator)
 		apiRouter.GET("/local-index", investigation.Index)
 		apiRouter.GET("/investigation/{kind}/{namespace}/{name}", investigation.Get)
+		apiRouter.POST("/investigations", investigation.Diagnose)
+		apiRouter.POST("/investigations/environment", investigation.Environment)
+		apiRouter.POST("/investigations/environment/start", investigation.EnvironmentStart)
+		apiRouter.GET("/investigations/{id}", investigation.RunProgress)
+		apiRouter.POST("/investigations/{id}/cancel", investigation.Cancel)
+		if dependencies.AIAnalysis != nil {
+			aiAnalysis := NewAIAnalysis(coordinator, dependencies.AIAnalysis)
+			apiRouter.GET("/investigations/{id}/ai-preview", aiAnalysis.Preview)
+			apiRouter.POST("/investigations/{id}/ai-analyze", aiAnalysis.Analyze)
+		}
+	}
+	if dependencies.AISettings != nil {
+		aiSettings := NewAISettings(dependencies.AISettings)
+		apiRouter.GET("/ai-settings", aiSettings.Status)
+		apiRouter.POST("/ai-settings/enable", aiSettings.Enable)
+		apiRouter.POST("/ai-settings/disable", aiSettings.Disable)
+		apiRouter.POST("/ai-settings/memory-consent", aiSettings.MemoryConsent)
+		apiRouter.POST("/ai-settings/credential", aiSettings.StoreCredential)
+		apiRouter.POST("/ai-settings/credential/rotate", aiSettings.RotateCredential)
+		apiRouter.POST("/ai-settings/credential/remove", aiSettings.RemoveCredentials)
+		apiRouter.POST("/ai-settings/reconcile", aiSettings.Reconcile)
 	}
 	if dependencies.Preferences != nil {
 		preferenceHandler := NewResources(nil, dependencies.Preferences, dependencies.Selection, dependencies.Cursors)
@@ -210,6 +236,7 @@ func Register(applicationRouter *router.Router, dependencies Dependencies) {
 		if dependencies.Actions != nil {
 			apiRouter.GET("/resources/{collection}/{namespace}/{name}/yaml", actions.ResourceYAML)
 			apiRouter.PUT("/resources/{collection}/{namespace}/{name}/yaml", actions.ResourceYAML)
+			apiRouter.DELETE("/resources/{collection}/{namespace}/{name}", actions.ResourceDelete)
 			apiRouter.GET("/resources/{collection}/{name}/yaml", actions.ResourceYAML)
 			apiRouter.PUT("/resources/{collection}/{name}/yaml", actions.ResourceYAML)
 			apiRouter.POST("/workloads/{kind}/{namespace}/{name}/restart", actions.Restart)
@@ -312,6 +339,12 @@ func allowedMethods(path string) (string, bool) {
 		return "GET", true
 	case apiPrefix + "/cluster/profiles/import", apiPrefix + "/contexts/select", apiPrefix + "/namespace-scopes/validate", apiPrefix + "/dashboard/log-scan":
 		return "POST", true
+	case apiPrefix + "/ai-settings":
+		return "GET, HEAD", true
+	case apiPrefix + "/ai-settings/enable", apiPrefix + "/ai-settings/disable", apiPrefix + "/ai-settings/memory-consent",
+		apiPrefix + "/ai-settings/credential", apiPrefix + "/ai-settings/credential/rotate",
+		apiPrefix + "/ai-settings/credential/remove", apiPrefix + "/ai-settings/reconcile":
+		return "POST", true
 	case apiPrefix + "/namespace-scopes":
 		return "GET, HEAD, POST", true
 	}
@@ -331,6 +364,19 @@ func allowedMethods(path string) (string, bool) {
 	if strings.HasPrefix(path, investigationPrefix) {
 		parts := strings.Split(strings.TrimPrefix(path, investigationPrefix), "/")
 		return "GET, HEAD", len(parts) == 3 && parts[0] != "" && parts[1] != "" && parts[2] != ""
+	}
+	investigationsPrefix := apiPrefix + "/investigations/"
+	if strings.HasPrefix(path, investigationsPrefix) {
+		parts := strings.Split(strings.TrimPrefix(path, investigationsPrefix), "/")
+		if len(parts) == 2 && parts[0] != "" {
+			switch parts[1] {
+			case "ai-preview":
+				return "GET, HEAD", true
+			case "ai-analyze", "cancel":
+				return "POST", true
+			}
+		}
+		return "", false
 	}
 	prefix := apiPrefix + "/namespace-scopes/"
 	if !strings.HasPrefix(path, prefix) {
@@ -370,6 +416,8 @@ func resourceAllowedMethods(path string) (string, bool) {
 	switch {
 	case (len(parts) == 4 || len(parts) == 5) && parts[0] == "resources" && parts[len(parts)-1] == "yaml":
 		return "GET, HEAD", true
+	case len(parts) == 4 && parts[0] == "resources" && (parts[1] == "configmaps" || parts[1] == "secrets") && parts[3] != "yaml":
+		return "DELETE", true
 	case len(parts) == 4 && parts[0] == "workloads":
 		return "GET, HEAD", true
 	case len(parts) == 5 && parts[0] == "workloads" && parts[1] == "deployments" && parts[4] == "history":

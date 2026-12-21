@@ -172,6 +172,14 @@ type ContainerPortDTO struct {
 	Protocol      string  `json:"protocol"`
 }
 
+// ContainerProbeDTO reports only the presence of each probe kind for a container.
+// Probe commands, HTTP paths/headers, ports and payloads never cross here (W4).
+type ContainerProbeDTO struct {
+	Liveness  bool `json:"liveness"`
+	Readiness bool `json:"readiness"`
+	Startup   bool `json:"startup"`
+}
+
 type ContainerSpecDTO struct {
 	Resources   ResourceBudgetDTO        `json:"resources"`
 	Environment []EnvironmentVariableDTO `json:"environment"`
@@ -191,6 +199,17 @@ type OwnerDTO struct {
 	Name       string `json:"name"`
 	APIVersion string `json:"apiVersion,omitempty"`
 	UID        string `json:"uid,omitempty"`
+}
+
+// ConfigRefDTO is a structural ConfigMap/Secret reference carrying the optional
+// flag and the reference kind, so the diagnostic engine can distinguish a
+// required reference from an optional one (G1). It never carries data, keys or
+// values. Kind is a bounded enum: Env, EnvFrom, Volume, Projected,
+// ImagePullSecret.
+type ConfigRefDTO struct {
+	Name     string `json:"name"`
+	Optional bool   `json:"optional"`
+	Kind     string `json:"kind"`
 }
 
 type PodContainerDTO struct {

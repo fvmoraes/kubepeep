@@ -7,9 +7,11 @@ import type { HelmRelease } from '../../api/types'
 import { useAutoRefreshQueryOptions } from '../resource/AutoRefreshProvider'
 import { LoadingState } from '../ui/LoadingState'
 import { DataEntries, SecretData, WorkloadEnvironment } from './WorkloadData'
+import { EditableDataEntries } from './DataValueEditor'
 import { relatedResources } from './relatedResources'
 import { PodMetrics, WorkloadMetrics } from './WorkloadMetrics'
 import { PodHistory } from './PodHistory'
+import { nextChecks } from '../resource/nextChecks'
 import { lazy, Suspense, useState } from 'react'
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ChevronLeft, ChevronRight, X } from 'lucide-react'
@@ -74,6 +76,7 @@ import { Badge, Button, Input, Select, StatusBadge } from '../ui'
 import { csrfForGeneration } from '../../actions/csrf'
 import { useToast } from '../ui/Toast'
 import { FavoriteButton } from '../FavoriteButton'
+import { ResourceInvestigation } from '../ResourceInvestigation'
 import { TableLink } from '../resource/TableLink'
 import { Facts } from '../resource/Facts'
 import { errorMessage } from '../resource/errors'
@@ -155,12 +158,23 @@ function availableTabsFor(entry: WorkspaceEntry): ResourceTab[] {
 }
 
 function InvestigationView({ value, onOpen }: { value: Investigation; onOpen: (ref: ResourceRef) => void }) {
+	const checks = nextChecks(value)
 	const groups: Array<[string, Investigation[keyof Pick<Investigation, 'ownerChain' | 'pods' | 'services' | 'endpointSlices' | 'configMaps' | 'pvcs' | 'events'>]]> = [
 		['Owner chain', value.ownerChain], ['Pods', value.pods], ['Services', value.services], ['EndpointSlices', value.endpointSlices], ['ConfigMaps', value.configMaps], ['PersistentVolumeClaims', value.pvcs], ['Events', value.events],
 	]
 	const incomplete = value.coverage.filter((item) => !item.complete)
 	return <div className="grid gap-3">
 		{incomplete.length > 0 ? <p className="rounded-md border border-kp-yellow-border bg-kp-yellow-bg px-3 py-2 text-content text-kp-yellow" role="status">Partial local coverage: {incomplete.map((item) => item.topic).join(', ')}. Absence below does not prove absence in the cluster.</p> : null}
+		{checks.length > 0 ? <section className="rounded-lg border border-kp-overlay-0 bg-kp-surface-1 p-3" aria-label="Next checks">
+			<h3 className="m-0 text-heading text-kp-text">Next checks</h3>
+			<p className="m-0 mt-1 text-content text-kp-overlay-text">Deterministic observations from the local index. Suggested reads only — no action is taken and correlation is not causation.</p>
+			<ul className="m-0 mt-2 grid list-none gap-2 p-0">
+				{checks.map((check) => <li key={check.id} className="grid gap-1 rounded-md border border-kp-overlay-0 bg-kp-surface-2 px-2.5 py-2">
+					<span className="text-content text-kp-text">{check.text}</span>
+					<span className="text-content text-kp-overlay-text">{check.basis}</span>
+				</li>)}
+			</ul>
+		</section> : null}
 		<div className="grid gap-3 sm:grid-cols-2">
 			{groups.map(([label, resources]) => <section key={label} className="rounded-lg border border-kp-overlay-0 bg-kp-surface-1 p-3"><h3 className="text-heading text-kp-text">{label}</h3>{resources.length === 0 ? <p className="mt-1 text-content text-kp-overlay-text">No item in the loaded local index.</p> : <ul className="mt-2 grid list-none gap-1 p-0">{resources.map((resource) => {
 				const navigable = resource.kind !== 'Event'
@@ -702,9 +716,14 @@ export function ResourceWorkspacePanel() {
     if (tab === 'investigation') {
       if (investigation.isPending) return <p className="text-content text-kp-overlay-text" role="status">Reading the generation-scoped local relationship index…</p>
       if (investigation.isError) return <p className="text-content text-kp-red" role="alert">{errorMessage(investigation.error)}</p>
-      if (investigation.data) return <InvestigationView value={investigation.data} onOpen={openRef} />
+      if (investigation.data) return (
+        <div className="grid gap-4">
+          <ResourceInvestigation target={{ kind: activeEntry.kind ?? (activeEntry.collection === 'pods' ? 'Pod' : ''), namespace: activeEntry.namespace!, name: activeEntry.name }} generation={generation ?? ''} />
+          <InvestigationView value={investigation.data} onOpen={openRef} />
+        </div>
+      )
     }
-    if (tab === 'data' && activeEntry.collection === 'secrets' && generation && activeEntry.namespace) return <SecretData key={entryKey} namespace={activeEntry.namespace} name={activeEntry.name} generation={generation} />
+    if (tab === 'data' && activeEntry.collection === 'secrets' && generation && activeEntry.namespace) return <SecretData key={entryKey} namespace={activeEntry.namespace} name={activeEntry.name} generation={generation} selection={selection ?? undefined} />
     if (tab === 'overview') {
       if (detail.isPending || detail.isError || !detail.data) return detailFallback()
       const data = detail.data
@@ -807,8 +826,12 @@ export function ResourceWorkspacePanel() {
       if (detail.data?.type === 'pod') return <WorkloadEnvironment containers={[...detail.data.data.containers, ...detail.data.data.initContainers, ...detail.data.data.ephemeralContainers].map((container) => container.spec)} namespace={activeEntry.namespace!} onOpen={openRef} />
       if (detail.data?.type === 'workload') return <WorkloadEnvironment containers={detail.data.data.containers} namespace={activeEntry.namespace!} onOpen={openRef} />
       if (detail.data?.type === 'other') {
-        const data = detail.data.data as { entries?: Array<{ key: string; encoding: 'utf-8' | 'base64'; value: string; truncated: boolean }> }
-        return <DataEntries entries={data.entries ?? []} />
+        const data = detail.data.data as { entries?: Array<{ key: string; field?: 'data' | 'binaryData'; encoding: 'utf-8' | 'base64'; value: string; truncated: boolean }> }
+        const entries = data.entries ?? []
+        if (selection && activeEntry.namespace) {
+          return <EditableDataEntries entries={entries} collection={activeEntry.collection} namespace={activeEntry.namespace} name={activeEntry.name} selection={selection} onChanged={() => void detail.refetch()} />
+        }
+        return <DataEntries entries={entries} />
       }
       return detailFallback()
     }

@@ -1,5 +1,6 @@
 import { cleanup, render, screen } from '@testing-library/react'
 import { afterEach, describe, expect, it } from 'vitest'
+import { MemoryRouter } from 'react-router'
 
 import type { CapabilityMatrix } from '../api/client'
 import { PermissionsMatrixView } from './PermissionsMatrix'
@@ -20,7 +21,7 @@ describe('permission matrix', () => {
       ],
     }
 
-    render(<PermissionsMatrixView matrix={matrix} />)
+    render(<MemoryRouter><PermissionsMatrixView matrix={matrix} /></MemoryRouter>)
 
     expect(screen.getByText('allowed')).toHaveClass('permission-decision--allowed')
     expect(screen.getByText('denied')).toHaveClass('permission-decision--denied')

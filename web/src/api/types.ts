@@ -284,7 +284,11 @@ export interface IndexedResource {
 	kind: string
 	namespace?: string
 	name: string
+	/** Distinguishes a recreated object (same namespace/name, new UID). */
+	uid?: string
 	status?: string
+	/** Inventory-only attention reason for Pods (for example CrashLoopBackOff). */
+	reason?: string
 }
 
 export interface LocalResourceIndex {
@@ -305,6 +309,62 @@ export interface Investigation {
 	pvcs: IndexedResource[]
 	events: IndexedResource[]
 	coverage: IndexCoverage[]
+}
+
+export type DiagnosticCertainty = 'Confirmed' | 'Potential' | 'Unknown' | 'Incomplete' | 'NotApplicable' | 'PermissionDenied'
+export type DiagnosticImpact = 'Critical' | 'Warning' | 'Info'
+
+export interface DiagnosticSubject {
+	apiGroup?: string
+	kind: string
+	namespace?: string
+	name: string
+	uid?: string
+}
+
+export interface DiagnosticFinding {
+	rule: string
+	domain: 'Workload' | 'Storage' | 'Network' | 'Config' | 'Event' | ''
+	subject: DiagnosticSubject
+	code: string
+	certainty: DiagnosticCertainty
+	impact: DiagnosticImpact
+	evidence?: string[]
+	gaps?: string[]
+	nextCheck?: string
+	counts?: Record<string, number>
+}
+
+export type DiagnosticRunState = 'queued' | 'collecting' | 'evaluating' | 'complete' | 'partial' | 'cancelled' | 'failed'
+
+export interface DiagnosticProgress {
+	collected: number
+	pending: number
+	denied: number
+	operations: number
+	domain: 'Workload' | 'Storage' | 'Network' | 'Config' | 'Event' | ''
+}
+
+export interface DiagnosticRun {
+	id: string
+	mode: 'Resource' | 'Environment'
+	target: { kind: string; namespace: string; name: string }
+	generation: string
+	context: string
+	clusterProfileId: number
+	rulesVersion: string
+	state: DiagnosticRunState
+	revision: number
+	createdAt: string
+	deadline: string
+	findings?: DiagnosticFinding[]
+	partial: boolean
+	progress: DiagnosticProgress
+}
+
+export interface LocalInvestigationResult {
+	investigation: Investigation
+	run: DiagnosticRun
 }
 
 export interface LatencyPercentiles {
@@ -541,12 +601,15 @@ export interface Workload {
   namespace: string
   kind: 'Deployment' | 'StatefulSet' | 'DaemonSet' | 'Job' | 'CronJob' | 'ReplicaSet'
   name: string
+  uid?: string
   ready: number | null
   desired: number | null
   available: number | null
   updated: number | null
   status: WorkloadStatus
   ageSeconds: number
+  configMapRefs?: ConfigRef[]
+  secretRefs?: ConfigRef[]
 }
 
 export interface WorkloadDetail {
@@ -578,6 +641,18 @@ export interface ResourceOwner {
   name: string
 }
 
+export interface ConfigRef {
+  name: string
+  optional: boolean
+  kind: 'Env' | 'EnvFrom' | 'Volume' | 'Projected' | 'ImagePullSecret'
+}
+
+export interface ContainerProbe {
+  liveness: boolean
+  readiness: boolean
+  startup: boolean
+}
+
 export interface Pod {
   uid?: string
   containerCount?: number
@@ -586,6 +661,10 @@ export interface Pod {
   resources?: ResourceBudget
   configMaps?: string[]
   secrets?: string[]
+  configMapRefs?: ConfigRef[]
+  secretRefs?: ConfigRef[]
+  portNames?: string[]
+  containerProbes?: Record<string, ContainerProbe>
   namespace: string
   name: string
   status: 'Running' | 'Pending' | 'Succeeded' | 'Failed' | 'Unknown'
@@ -683,6 +762,7 @@ export interface ServicePort {
 export interface ServiceResource {
   namespace: string
   name: string
+  uid?: string
   type: string
   clusterIPs: string[]
   ports: ServicePort[]
@@ -730,6 +810,7 @@ export interface IngressDetail {
 export interface EndpointSliceResource {
   namespace: string
   name: string
+  uid?: string
   addressType: 'IPv4' | 'IPv6' | 'FQDN' | 'Unknown'
   ports: Array<{ name: string | null; protocol: string | null; port: number | null; appProtocol: string | null }>
   endpoints: Array<{
@@ -853,6 +934,7 @@ export interface PersistentVolumeDetail {
 export interface PersistentVolumeClaim {
   namespace: string
   name: string
+  uid?: string
   status: string
   volumeName: string
   capacity: string | null
@@ -1269,7 +1351,7 @@ export interface ActionTarget {
   clusterProfileId: number
   context: string
   namespace: string
-  kind: ActionWorkloadKind | 'Pod' | 'Service'
+  kind: ActionWorkloadKind | 'Pod' | 'Service' | 'Secret' | 'ConfigMap'
   name: string
 }
 
@@ -1322,6 +1404,13 @@ export interface PodDeleteActionRequest extends ConfirmedAction {
 
 export interface WorkloadDeleteActionRequest extends ConfirmedAction {
   action: 'deleteWorkload'
+  consequenceCode: 'DELETE_RESOURCE'
+  expectedUid: string
+  expectedResourceVersion: string
+}
+
+export interface ResourceDeleteRequest extends ConfirmedAction {
+  action: 'deleteResource'
   consequenceCode: 'DELETE_RESOURCE'
   expectedUid: string
   expectedResourceVersion: string
@@ -1440,4 +1529,51 @@ export interface HelmMutation {
  action: 'values' | 'rollback'
  values?: string
  revision?: number
+}
+
+// AI investigation settings (5E). The credential state never reveals the key.
+export type AICredentialState = 'Unavailable' | 'SessionOnly' | 'Configured'
+export interface AIConsent {
+ provider: string
+ policyVersion: string
+ acceptedAt: string
+}
+export interface AISettingsStatus {
+ enabled: boolean
+ consent: AIConsent | null
+ credentialState: AICredentialState
+ pendingRemovals: number
+}
+export interface AICredentialResult {
+ state: AICredentialState
+ removalPending: boolean
+}
+
+// AI analysis preview and result (5D/5F). The preview is alias-only; the result
+// separates local observations from AI inference and read-only recommendations.
+export interface AIPreviewReport {
+ preview: { findings: Array<{ rule: string; domain: string; subjectAlias: string; code: string; certainty: string; impact: string }> }
+ sha256: string
+ estimatedTokens: number
+ shared: string[]
+ notIncluded: string[]
+}
+export interface AIAnalysisEnvelope {
+ observed: string[]
+ inference: string[]
+ hypotheses: string[]
+ recommendations: string[]
+ confidence: string
+ limitations: string[]
+}
+export interface AIAnalysisResult {
+ envelope: AIAnalysisEnvelope
+ promptTokens: number
+ outputTokens: number
+}
+export interface AIAnalysisConsent {
+ provider: string
+ policyVersion: string
+ payloadSha256: string
+ accepted: boolean
 }

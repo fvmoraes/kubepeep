@@ -1,5 +1,10 @@
 import type {
 APIErrorPayload,
+AIAnalysisConsent,
+AIAnalysisResult,
+AICredentialResult,
+AIPreviewReport,
+AISettingsStatus,
 CapabilityMatrix,
 ClusterProfile,
 CollectionResult,
@@ -16,7 +21,9 @@ DashboardResponse,
 DashboardRestart,
 DashboardSummary,
 Diagnostics,
+DiagnosticRun,
 Investigation,
+LocalInvestigationResult,
 LocalResourceIndex,
 Envelope,
 EndpointSliceDetail,
@@ -110,15 +117,27 @@ export class APIError extends Error {
   readonly code: string
   readonly requestId?: string
   readonly details?: unknown
+  /** Retry-After honored by the refresh budget; absent when the answer carried none. */
+  readonly retryAfterMs?: number
 
-  constructor(status: number, payload: APIErrorPayload, requestId?: string) {
+  constructor(status: number, payload: APIErrorPayload, requestId?: string, retryAfterMs?: number) {
     super(payload.message ?? 'The local API returned an unexpected response.')
     this.name = 'APIError'
     this.status = status
     this.code = payload.code ?? 'UNKNOWN'
     this.requestId = requestId ?? payload.requestId
     this.details = payload.details
+    this.retryAfterMs = retryAfterMs
   }
+}
+
+/** Retry-After is seconds per HTTP semantics; anything else is ignored. */
+function retryAfterMsFrom(response: ResponseLike): number | undefined {
+  const header = response.headers.get('Retry-After')?.trim()
+  if (!header) return undefined
+  const delay = /^\d+$/.test(header) ? Number(header) * 1_000
+    : header.endsWith(' GMT') ? Date.parse(header) - Date.now() : NaN
+  return Number.isFinite(delay) && delay > 0 ? Math.min(delay, 2_147_483_647) : undefined
 }
 
 // requestIdFrom extracts the backend correlation id (O-04) so support and
@@ -146,7 +165,7 @@ async function requestEnvelope<T>(path: string, init: RequestInit = {}): Promise
   }
   const body = (await decodeJSON(response)) as Envelope<T> & APIErrorPayload
   if (!response.ok) {
-    throw new APIError(response.status, body, requestIdFrom(response))
+    throw new APIError(response.status, body, requestIdFrom(response), retryAfterMsFrom(response))
   }
   if (body && typeof body === 'object' && 'data' in body) {
     return body
@@ -526,6 +545,90 @@ export function getInvestigation(kind: string, namespace: string, name: string, 
 	return request<Investigation>(`/api/v1/investigation/${resourcePath(kind)}/${resourcePath(namespace)}/${resourcePath(name)}`, { method: 'GET', signal })
 }
 
+// runLocalInvestigation starts the expanded local Resource investigation: the
+// seven groups plus deterministic six-state findings, all from the cached
+// index. It is a local control protected by the session CSRF nonce; it never
+// mutates Kubernetes and performs no extra cluster read.
+export function runLocalInvestigation(target: { kind: string; namespace: string; name: string }, csrfToken: string, signal?: AbortSignal): Promise<LocalInvestigationResult> {
+	return mutation<LocalInvestigationResult>('/api/v1/investigations', 'POST', target, csrfToken, signal)
+}
+
+// runEnvironmentInvestigation starts the domain-aggregated local investigation
+// over the cached index. Like the Resource run it is a CSRF-protected local
+// control that performs no extra cluster read in this increment.
+export function runEnvironmentInvestigation(csrfToken: string, signal?: AbortSignal): Promise<DiagnosticRun> {
+	return mutation<DiagnosticRun>('/api/v1/investigations/environment', 'POST', {}, csrfToken, signal)
+}
+
+// startEnvironmentCollection starts an async Environment collection beyond the
+// cache. It returns the queued run immediately (opaque id); poll getInvestigationRun
+// for progress/delta by revision and cancelInvestigation to stop. CSRF-protected
+// local control; the collection is bounded by an operation budget and never
+// mutates Kubernetes.
+export function startEnvironmentCollection(csrfToken: string, signal?: AbortSignal): Promise<DiagnosticRun> {
+	return mutation<DiagnosticRun>('/api/v1/investigations/environment/start', 'POST', {}, csrfToken, signal)
+}
+
+// getInvestigationRun returns a run snapshot (state, revision, progress, findings)
+// for bounded local polling. The revision lets the caller detect delta; an expired
+// or discarded run rejects with 410.
+export function getInvestigationRun(id: string, signal?: AbortSignal): Promise<DiagnosticRun> {
+	return request<DiagnosticRun>(`/api/v1/investigations/${encodeURIComponent(id)}`, { method: 'GET', signal })
+}
+
+// cancelInvestigation idempotently cancels a run. A terminal or unknown run
+// rejects with 409; cancellation retains the local partial summary and never
+// recovers bytes already sent.
+export function cancelInvestigation(id: string, csrfToken: string, signal?: AbortSignal): Promise<DiagnosticRun> {
+	return mutation<DiagnosticRun>(`/api/v1/investigations/${encodeURIComponent(id)}/cancel`, 'POST', {}, csrfToken, signal)
+}
+
+// AI investigation settings (5E). Responses carry states and consent metadata
+// only; a credential travels solely in the request body to the local core and
+// is never echoed, cached or stored by the client.
+export function getAISettings(signal?: AbortSignal): Promise<AISettingsStatus> {
+	return request<AISettingsStatus>('/api/v1/ai-settings', { method: 'GET', signal })
+}
+
+export function enableAISettings(provider: string, policyVersion: string, csrfToken: string, signal?: AbortSignal): Promise<AISettingsStatus> {
+	return mutation<AISettingsStatus>('/api/v1/ai-settings/enable', 'POST', { provider, policyVersion, accepted: true }, csrfToken, signal)
+}
+
+export function disableAISettings(csrfToken: string, signal?: AbortSignal): Promise<AISettingsStatus> {
+	return mutation<AISettingsStatus>('/api/v1/ai-settings/disable', 'POST', {}, csrfToken, signal)
+}
+
+export function consentAIMemoryOnly(accepted: boolean, csrfToken: string, signal?: AbortSignal): Promise<AISettingsStatus> {
+	return mutation<AISettingsStatus>('/api/v1/ai-settings/memory-consent', 'POST', { accepted }, csrfToken, signal)
+}
+
+export function storeAICredential(provider: string, secret: string, csrfToken: string, signal?: AbortSignal): Promise<AICredentialResult> {
+	return mutation<AICredentialResult>('/api/v1/ai-settings/credential', 'POST', { provider, secret }, csrfToken, signal)
+}
+
+export function rotateAICredential(provider: string, secret: string, csrfToken: string, signal?: AbortSignal): Promise<AICredentialResult> {
+	return mutation<AICredentialResult>('/api/v1/ai-settings/credential/rotate', 'POST', { provider, secret }, csrfToken, signal)
+}
+
+export function removeAICredentials(provider: string, csrfToken: string, signal?: AbortSignal): Promise<AICredentialResult> {
+	return mutation<AICredentialResult>('/api/v1/ai-settings/credential/remove', 'POST', { provider }, csrfToken, signal)
+}
+
+export function reconcileAIRemovals(csrfToken: string, signal?: AbortSignal): Promise<AISettingsStatus> {
+	return mutation<AISettingsStatus>('/api/v1/ai-settings/reconcile', 'POST', {}, csrfToken, signal)
+}
+
+// getAIPreview returns the alias-only preview report for a run (local read; no
+// provider call). analyzeAI performs one consent-bound send; without a valid
+// payload-bound consent the server performs zero egress.
+export function getAIPreview(runId: string, signal?: AbortSignal): Promise<AIPreviewReport> {
+	return request<AIPreviewReport>(`/api/v1/investigations/${encodeURIComponent(runId)}/ai-preview`, { method: 'GET', signal })
+}
+
+export function analyzeAI(runId: string, consent: AIAnalysisConsent, csrfToken: string, signal?: AbortSignal): Promise<AIAnalysisResult> {
+	return mutation<AIAnalysisResult>(`/api/v1/investigations/${encodeURIComponent(runId)}/ai-analyze`, 'POST', consent, csrfToken, signal)
+}
+
 export function getYAMLDiff(collection: string, namespace: string, name: string, signal?: AbortSignal, expectedGeneration?: string): Promise<YAMLDiff> {
 	return requestEnvelope<YAMLDiff>(`/api/v1/resources/${encodeURIComponent(collection)}/${encodeURIComponent(namespace)}/${encodeURIComponent(name)}/yaml-diff`, { method: 'GET', signal }).then((response) => {
 		if (expectedGeneration && response.meta?.generation && response.meta.generation !== expectedGeneration) {
@@ -864,6 +967,10 @@ export function deletePod(namespace: string, name: string, body: PodDeleteAction
 
 export function deleteWorkload(kind: string, namespace: string, name: string, body: WorkloadDeleteActionRequest, csrfToken: string, signal?: AbortSignal): Promise<import('./types').ActionAccepted> {
   return mutation<import('./types').ActionAccepted>(`/api/v1/workloads/${resourcePath(kind)}/${resourcePath(namespace)}/${resourcePath(name)}`, 'DELETE', body, csrfToken, signal)
+}
+
+export function deleteResource(collection: string, namespace: string, name: string, body: import('./types').ResourceDeleteRequest, csrfToken: string, signal?: AbortSignal): Promise<import('./types').ActionAccepted> {
+  return mutation<import('./types').ActionAccepted>(`/api/v1/resources/${resourcePath(collection)}/${resourcePath(namespace)}/${resourcePath(name)}`, 'DELETE', body, csrfToken, signal)
 }
 
 export function updateCronJobSuspend(namespace: string, name: string, body: CronJobSuspendActionRequest, csrfToken: string, signal?: AbortSignal): Promise<import('./types').ActionAccepted> {

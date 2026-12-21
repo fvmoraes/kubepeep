@@ -38,6 +38,29 @@ function queryClient() {
 }
 
 describe('allowlisted settings', () => {
+  it('previews locally without kubeconfig and copies only the reviewed snapshot', async () => {
+    const fetch = vi.fn((url: string) => Promise.resolve(json(url.endsWith('/status')
+      ? { version: '0.14.0', selection: null, components: { kubeconfig: { status: 'unhealthy', code: 'KUBECONFIG_NOT_FOUND', message: '/private/sentinel' } } }
+      : preferences())))
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    vi.stubGlobal('fetch', fetch)
+    vi.stubGlobal('navigator', { clipboard: { writeText } })
+    const client = queryClient()
+    render(<QueryClientProvider client={client}><SettingsPage /></QueryClientProvider>)
+    await waitFor(() => expect(client.getQueryData(['local-status'])).toBeDefined())
+    const calls = fetch.mock.calls.length
+    expect(screen.queryByText('Copy report')).toBeNull()
+    fireEvent.click(screen.getByText('Preview report'))
+    const preview = screen.getByLabelText('Support report preview').textContent!
+    expect(JSON.parse(preview)).toMatchObject({ schema: 1, mode: 'none', errors: ['KUBECONFIG_NOT_FOUND'], apiP95Ms: null })
+    expect(preview).not.toContain('sentinel')
+    expect(writeText).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByText('Copy report'))
+    expect(await screen.findByText('Report copied.')).toBeInTheDocument()
+    expect(writeText).toHaveBeenCalledWith(preview)
+    expect(fetch).toHaveBeenCalledTimes(calls)
+    expect(localStorage.length + sessionStorage.length).toBe(0)
+  })
 	it('renders generation-bound performance and namespace diagnostics without inventing missing coverage', async () => {
 		vi.stubGlobal('fetch', vi.fn((input: string | URL | Request) => {
 			const path = String(input)

@@ -70,6 +70,7 @@ func ConvertLeaseDetail(value *coordinationv1.Lease) LeaseDetailDTO {
 // PersistentVolumeDTO is the bounded list view of one PV.
 type PersistentVolumeDTO struct {
 	Name          string             `json:"name"`
+	UID           string             `json:"uid,omitempty"`
 	Status        string             `json:"status"`
 	Capacity      string             `json:"capacity"`
 	AccessModes   []string           `json:"accessModes"`
@@ -81,10 +82,12 @@ type PersistentVolumeDTO struct {
 
 func (PersistentVolumeDTO) resourceListItem() {}
 
-// VolumeClaimRefDTO names the bound claim without prefetching its object.
+// VolumeClaimRefDTO names the bound claim without prefetching its object. UID
+// lets the S1 reciprocal match reject a recycled claim name (same name, new UID).
 type VolumeClaimRefDTO struct {
 	Namespace string `json:"namespace"`
 	Name      string `json:"name"`
+	UID       string `json:"uid,omitempty"`
 }
 
 // PersistentVolumeDetailDTO keeps operator-useful PV fields. CSI volume
@@ -113,7 +116,7 @@ func ConvertPersistentVolume(value *corev1.PersistentVolume, now time.Time) Pers
 		capacity = quantity.String()
 	}
 	return PersistentVolumeDTO{
-		Name: value.Name, Status: string(value.Status.Phase), Capacity: capacity,
+		Name: value.Name, UID: string(value.UID), Status: string(value.Status.Phase), Capacity: capacity,
 		AccessModes: accessModes(value.Spec.AccessModes), ReclaimPolicy: reclaim,
 		StorageClass: value.Spec.StorageClassName,
 		Claim:        volumeClaimRef(value.Spec.ClaimRef),
@@ -145,6 +148,7 @@ func ConvertPersistentVolumeDetail(value *corev1.PersistentVolume) PersistentVol
 type PersistentVolumeClaimDTO struct {
 	Namespace    string   `json:"namespace"`
 	Name         string   `json:"name"`
+	UID          string   `json:"uid,omitempty"`
 	Status       string   `json:"status"`
 	VolumeName   string   `json:"volumeName"`
 	Capacity     *string  `json:"capacity"`
@@ -175,7 +179,7 @@ func ConvertPersistentVolumeClaim(value *corev1.PersistentVolumeClaim, now time.
 	capacityQuantity, capacityPresent := value.Status.Capacity[corev1.ResourceStorage]
 	capacity := quantityStringOrNil(capacityQuantity, capacityPresent)
 	return PersistentVolumeClaimDTO{
-		Namespace: value.Namespace, Name: value.Name, Status: string(value.Status.Phase),
+		Namespace: value.Namespace, Name: value.Name, UID: string(value.UID), Status: string(value.Status.Phase),
 		VolumeName: value.Spec.VolumeName, Capacity: capacity,
 		AccessModes: accessModes(value.Spec.AccessModes), StorageClass: value.Spec.StorageClassName,
 		AgeSeconds: int64(now.Sub(value.CreationTimestamp.Time) / time.Second),
@@ -425,7 +429,7 @@ func volumeClaimRef(ref *corev1.ObjectReference) *VolumeClaimRefDTO {
 	if ref == nil || ref.Namespace == "" || ref.Name == "" {
 		return nil
 	}
-	return &VolumeClaimRefDTO{Namespace: ref.Namespace, Name: ref.Name}
+	return &VolumeClaimRefDTO{Namespace: ref.Namespace, Name: ref.Name, UID: string(ref.UID)}
 }
 
 func rfc3339OrNil(value *metav1.Time) *string {

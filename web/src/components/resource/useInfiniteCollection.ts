@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef } from 'react'
 
 import { APIError } from '../../api/client'
 import type { CollectionResult } from '../../api/types'
+import { recordTraffic } from '../../observability/uxMetrics'
 import { useAutoRefreshQueryOptions } from './AutoRefreshProvider'
 import { useResourceListFocus } from './ResourceListFocus'
 import { useWarmInventoryCache } from './WarmInventoryCache'
@@ -25,7 +26,11 @@ export function useInfiniteCollection<T>(options: {
   const query = useInfiniteQuery({
     queryKey,
     initialPageParam: '',
-    queryFn: ({ pageParam, signal }) => options.fetchPage(pageParam, signal, pageParam !== '' && prefetchCursorRef.current === pageParam, focus ? { fieldSelector: `metadata.name=${focus.name}` } : {}),
+    queryFn: ({ pageParam, signal, client, queryKey }) => {
+      const prefetch = pageParam !== '' && prefetchCursorRef.current === pageParam
+      if (!prefetch && client.getQueryCache().find({ queryKey, exact: true })?.getObserversCount()) recordTraffic('visible')
+      return options.fetchPage(pageParam, signal, prefetch, focus ? { fieldSelector: `metadata.name=${focus.name}` } : {})
+    },
     getNextPageParam: (lastPage) => lastPage.page.next || undefined,
     maxPages: 5,
     staleTime: collectionStaleTime,

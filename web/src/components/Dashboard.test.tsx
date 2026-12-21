@@ -111,14 +111,50 @@ describe('progressive dashboard', () => {
 		renderDashboard()
 
 		await waitFor(() => expect(fetch.mock.calls.some(([input]) => String(input) === '/api/v1/nodes?limit=100')).toBe(true))
-		expect(fetch.mock.calls.some(([input]) => String(input) === '/api/v1/persistent-volume-claims?limit=100')).toBe(false)
+		// Intentional change (defect 01A): both unrelated reads are issued in
+		// parallel after the summary so a denied Nodes response can no longer
+		// withhold the authorized PVC read.
+		expect(fetch.mock.calls.some(([input]) => String(input) === '/api/v1/persistent-volume-claims?limit=100')).toBe(true)
 		resolveNodes(json([{ name: 'worker-1', ready: true, roles: [], version: 'v1', ageSeconds: 10, cpuCapacity: '', memoryCapacity: '', pods: 1 }], { generation: 'gen_42', collectedAt: '2026-08-10T12:00:00Z', page: { limit: 100, complete: true, truncated: false, filterScope: 'collection' } }))
 		expect(await screen.findByText('1/1 Ready')).toBeInTheDocument()
 		expect(screen.getByText('1 not Bound')).toBeInTheDocument()
 	})
 
-  it('isolates a failed metrics request and retries only that panel', async () => {
-    let metricsCalls = 0
+	it('embeds the Environment investigation with a start control in the overview', async () => {
+		vi.stubGlobal('fetch', vi.fn((input: string | URL | Request) => Promise.resolve(defaultResponse(String(input)))))
+		renderDashboard()
+		expect(await screen.findByRole('button', { name: 'Start investigation' })).toBeInTheDocument()
+		expect(screen.getByRole('region', { name: 'Environment investigation' })).toBeInTheDocument()
+	})
+
+  it('keeps authorized PVCs visible when the Nodes read is denied', async () => {
+    // Defect 01A at 0.14.0: the sequential infrastructure query stops at the
+    // denied Nodes read, so PersistentVolumeClaims the identity may read
+    // disappear behind a whole-panel error.
+    let claimsRequested = false
+    const fetch = vi.fn((input: string | URL | Request) => {
+      const path = String(input)
+      if (path === '/api/v1/nodes?limit=100') {
+        return Promise.resolve(new Response(JSON.stringify({ code: 'FORBIDDEN', message: 'Nodes are forbidden.' }), { status: 403, headers: { 'Content-Type': 'application/json' } }))
+      }
+      if (path === '/api/v1/persistent-volume-claims?limit=100') {
+        claimsRequested = true
+        return Promise.resolve(json([{ namespace: 'payments', name: 'data', status: 'Pending', volume: '', capacity: '', accessModes: [], storageClass: '', ageSeconds: 10 }], { generation: 'gen_42', collectedAt: '2026-08-10T12:00:00Z', page: { limit: 100, complete: true, truncated: false, filterScope: 'collection' } }))
+      }
+      return Promise.resolve(defaultResponse(path))
+    })
+    vi.stubGlobal('fetch', fetch)
+    renderDashboard()
+
+    expect(await screen.findByText('1 not Bound')).toBeInTheDocument()
+    expect(claimsRequested).toBe(true)
+    const nodesCard = screen.getByText('Node health').closest('a')
+    expect(nodesCard).toHaveTextContent('Unavailable')
+    expect(nodesCard).toHaveTextContent('The identity is not authorized to read this resource.')
+    expect(screen.queryByText('Infrastructure', { selector: 'h2' })).toBeInTheDocument()
+  })
+
+  it('isolates a failed metrics request and retries only that panel', async () => {    let metricsCalls = 0
     const fetch = vi.fn((input: string | URL | Request) => {
       const path = String(input)
       if (path === '/api/v1/metrics') {

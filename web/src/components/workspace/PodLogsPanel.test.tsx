@@ -2,6 +2,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 import { StrictMode } from 'react'
+import { MemoryRouter } from 'react-router'
 import type { SelectionSummary } from '../../api/types'
 import { PodLogsPanel, type PodLogTarget } from './PodLogsPanel'
 
@@ -31,7 +32,7 @@ function mockLogs(mode: 'stream' | 'fallback' = 'stream') {
 }
 function open(pods: PodLogTarget[]) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  return render(<StrictMode><QueryClientProvider client={client}><PodLogsPanel pods={pods} selection={selection} /></QueryClientProvider></StrictMode>)
+  return render(<StrictMode><QueryClientProvider client={client}><MemoryRouter><PodLogsPanel pods={pods} selection={selection} /></MemoryRouter></QueryClientProvider></StrictMode>)
 }
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); vi.useRealTimers() })
 
@@ -59,6 +60,34 @@ it('bounds aggregation to five exact targets and stops sibling streams on a gene
   expect(await screen.findByRole('alert')).toHaveTextContent('generation changed')
   expect(mock.signals.every((signal) => signal.aborted)).toBe(true)
   await waitFor(() => expect(mock.canceled).toHaveLength(5))
+})
+
+it('names the exact denied capability when the log stream is forbidden', async () => {
+  // Item 06: a 403 from the logs stream must surface the SelfSubjectAccessReview
+  // fields at the point of failure — not just the raw server message.
+  const writeText = vi.fn(() => Promise.resolve())
+  Object.assign(navigator, { clipboard: { writeText } })
+  vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {
+    const path = String(input)
+    if (path === '/api/v1/session') return json({ csrfToken: 'csrf-logs', generation: selection.generation })
+    if (path === '/api/v1/pods/payments/api') return json({ metadata: { namespace: 'payments', name: 'api' }, containers: [{ spec: { name: 'app' } }], initContainers: [], ephemeralContainers: [] })
+    if (path.includes('/logs/stream')) return new Response(JSON.stringify({ code: 'FORBIDDEN', message: 'pods/log is forbidden: User "dev" cannot get resource "pods/log" in API group "" in the namespace "payments"' }), { status: 403, headers: { 'Content-Type': 'application/json' } })
+    throw new Error(`Unexpected request: ${path}`)
+  }))
+  open([{ namespace: 'payments', name: 'api' }])
+
+  const hint = await screen.findByRole('alert', { name: 'Permission required' })
+  expect(hint).toHaveTextContent('cannot get pods/log')
+  expect(hint).toHaveTextContent('namespace payments')
+  expect(hint).toHaveTextContent('(target api)')
+  // The raw Kubernetes denial message is never echoed into the hint.
+  expect(hint).not.toHaveTextContent('User "dev" cannot get')
+  const link = screen.getByRole('link', { name: 'Review this capability in the permissions matrix' })
+  expect(link).toHaveAttribute('href', expect.stringContaining(encodeURIComponent('get pods/log payments api')))
+
+  fireEvent.click(screen.getByRole('button', { name: 'Copy permission request' }))
+  await waitFor(() => expect(writeText).toHaveBeenCalledWith('SelfSubjectAccessReview verb="get" resource="pods/log" namespace="payments" name="api"'))
+  expect(screen.getByText('Request copied')).toBeInTheDocument()
 })
 
 it('reconnects live streams and keeps receiving while the display is paused', async () => {

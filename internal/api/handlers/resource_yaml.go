@@ -15,6 +15,39 @@ type resourceYAMLService interface {
 	UpdateResourceYAML(context.Context, namespaces.SelectionBinding, namespaces.ScopeResolution, actions.RouteTarget, actions.ResourceYAMLRequest) (actions.ActionAcceptedDTO, error)
 }
 
+type resourceDeleteService interface {
+	DeleteResource(context.Context, namespaces.SelectionBinding, namespaces.ScopeResolution, actions.RouteTarget, actions.ResourceDeleteRequest) (actions.ActionAcceptedDTO, error)
+}
+
+// ResourceDelete deletes one ConfigMap or Secret with optimistic preconditions.
+// It is a confirmed local control protected by the shared browser security
+// chain; the service re-validates authorization and scope before deleting.
+func (handler *ActionHandlers) ResourceDelete(w http.ResponseWriter, r *http.Request) {
+	noStore(w)
+	if err := validateDetailRequest(r); err != nil {
+		api.WriteError(w, r, err)
+		return
+	}
+	service, ok := handler.actions.(resourceDeleteService)
+	if !ok {
+		api.WriteError(w, r, api.NewHTTPError(http.StatusNotImplemented, api.CodeInternal, "Resource deletion is unavailable.", nil, nil))
+		return
+	}
+	binding, resolution := handler.selection.Snapshot()
+	route := actions.RouteTarget{Kind: r.PathValue("collection"), Namespace: r.PathValue("namespace"), Name: r.PathValue("name")}
+	var request actions.ResourceDeleteRequest
+	if err := api.DecodeStrict(w, r, &request, 4<<10); err != nil {
+		api.WriteError(w, r, err)
+		return
+	}
+	result, err := service.DeleteResource(r.Context(), binding, resolution, route, request)
+	if err != nil {
+		api.WriteError(w, r, actionHTTPError(err))
+		return
+	}
+	response.OK(w, result)
+}
+
 func (handler *ActionHandlers) ResourceYAML(w http.ResponseWriter, r *http.Request) {
 	noStore(w)
 	if err := validateDetailRequest(r); err != nil {

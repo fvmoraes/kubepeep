@@ -23,6 +23,7 @@ import {
 } from '../api/client'
 import { streamURL } from '../api/desktop'
 import { csrfForGeneration as sharedCsrfForGeneration } from '../actions/csrf'
+import { PermissionHint, type PermissionHintProps } from './PermissionHint'
 import { lazy, Suspense } from 'react'
 import type { ExecTerminalHandle } from './ExecTerminal'
 
@@ -74,12 +75,38 @@ function kindPath(kind: WorkloadDetail['kind']): string {
   return paths[kind]
 }
 
+function forActionTarget(matrix: CapabilityMatrix, target: { namespace: string; name: string }): CapabilityMatrix {
+  const decisions = Array.isArray(matrix.decisions) ? matrix.decisions.filter((check) => {
+    if (!check || typeof check.capabilityId !== 'string') return false
+    const name = check.capabilityId === 'cronjobs.runnow' ? '' : target.name
+    return (check.namespace === undefined || check.namespace === target.namespace) &&
+      (check.resourceName === undefined || check.resourceName === name)
+  }) : []
+  return { ...matrix, decisions }
+}
+
 function decision(matrix: CapabilityMatrix | undefined, capabilityID: string): CapabilityDecision | 'loading' {
   if (!matrix) return 'loading'
   return matrix.decisions.find((value) => value.capabilityId === capabilityID)?.decision ?? 'unknown'
 }
 
-function CapabilityNotice({ label, value }: { label: string; value: CapabilityDecision | 'loading' }) {
+/** The exact SSAR sentence for a denied capability; inconclusive stays a notice, never a denial claim. */
+function hintFor(matrix: CapabilityMatrix | undefined, capabilityID: string): PermissionHintProps | null {
+  const found = matrix?.decisions.find((value) => value.capabilityId === capabilityID)
+  if (!found || found.decision !== 'denied' || !found.namespace || !found.verb || !found.resource ||
+    (!found.resourceName && capabilityID !== 'cronjobs.runnow')) return null
+  return {
+    verb: found.verb,
+    resource: found.resource,
+    apiGroup: found.apiGroup || undefined,
+    subresource: found.subresource || undefined,
+    namespace: found.namespace || null,
+    resourceName: found.resourceName || null,
+    scope: found.namespace ? 'namespace' : 'cluster',
+  }
+}
+
+function CapabilityNotice({ label, value, hint }: { label: string; value: CapabilityDecision | 'loading'; hint?: PermissionHintProps | null }) {
   const copy = value === 'allowed'
     ? 'allowed (the backend will recheck immediately before execution)'
     : value === 'denied'
@@ -88,7 +115,7 @@ function CapabilityNotice({ label, value }: { label: string; value: CapabilityDe
         ? 'could not be verified; action disabled'
         : 'checking Kubernetes permission'
   const variant = value === 'allowed' ? 'healthy' : value === 'denied' ? 'danger' : value === 'unknown' ? 'warning' : 'unknown'
-  return <li className="flex items-center gap-1.5 text-content"><strong className="text-kp-subtext">{label}:</strong> <Badge variant={variant}>{copy}</Badge></li>
+  return <li className="grid list-none gap-1.5 text-content"><span className="flex items-center gap-1.5"><strong className="text-kp-subtext">{label}:</strong> <Badge variant={variant}>{copy}</Badge></span>{value === 'denied' && hint ? <PermissionHint {...hint} /> : null}</li>
 }
 
 function useGenerationRequests(generation: string) {
@@ -190,6 +217,7 @@ export function WorkloadActions({ detail, selection }: { detail: WorkloadDetail;
   const capabilityFor = (id: WorkloadActionID) => actionCatalog.find((action) => action.id === id)?.capabilityID
   const permissions = useQuery({
     queryKey: ['action-permissions', selection.generation, detail.metadata.namespace, detail.metadata.name, ...capabilityIDs],
+    select: (matrix: CapabilityMatrix) => forActionTarget(matrix, detail.metadata),
     queryFn: ({ signal }) => getPermissions({
       namespaces: [detail.metadata.namespace],
       capabilityIds: capabilityIDs,
@@ -409,11 +437,11 @@ export function WorkloadActions({ detail, selection }: { detail: WorkloadDetail;
       <h3 className="m-0 text-heading text-kp-text">Authorized actions — {detail.kind}</h3>
       <p className="m-0 text-content leading-relaxed text-kp-overlay-text">These capability hints never replace the Kubernetes authorization check performed when the action runs. Destructive actions ask for confirmation first.</p>
       <ul className="m-0 grid list-none gap-1 p-0" aria-label="Workload action permissions">
-        {canRestart ? <CapabilityNotice label="Restart" value={restartDecision} /> : null}
-        {canScale ? <CapabilityNotice label="Scale" value={scaleDecision} /> : null}
-        <CapabilityNotice label="Delete" value={deleteDecision} />
-        {isCronJob ? <CapabilityNotice label="Suspend / Resume" value={suspendDecision} /> : null}
-        {isCronJob ? <CapabilityNotice label="Run now" value={runNowDecision} /> : null}
+        {canRestart ? <CapabilityNotice label="Restart" value={restartDecision} hint={canRestart ? hintFor(permissions.data, capabilityFor('restart')!) : null} /> : null}
+        {canScale ? <CapabilityNotice label="Scale" value={scaleDecision} hint={canScale ? hintFor(permissions.data, capabilityFor('scale')!) : null} /> : null}
+        <CapabilityNotice label="Delete" value={deleteDecision} hint={hintFor(permissions.data, capabilityFor('delete')!)} />
+        {isCronJob ? <CapabilityNotice label="Suspend / Resume" value={suspendDecision} hint={isCronJob ? hintFor(permissions.data, capabilityFor('suspend')!) : null} /> : null}
+        {isCronJob ? <CapabilityNotice label="Run now" value={runNowDecision} hint={isCronJob ? hintFor(permissions.data, capabilityFor('runNow')!) : null} /> : null}
       </ul>
       {permissions.isError ? <p className="m-0 text-content text-kp-red">Permission check failed; actions remain disabled.</p> : null}
       <div className="flex flex-wrap items-center gap-2">
@@ -539,6 +567,7 @@ export function PodActions({ detail, selection }: { detail: PodDetail; selection
   const actionTarget = target(selection, detail.metadata.namespace, 'Pod', detail.metadata.name)
   const permissions = useQuery({
     queryKey: ['action-permissions', selection.generation, detail.metadata.namespace, detail.metadata.name, 'pod-actions'],
+    select: (matrix: CapabilityMatrix) => forActionTarget(matrix, detail.metadata),
     queryFn: ({ signal }) => getPermissions({
       namespaces: [detail.metadata.namespace],
       capabilityIds: ['pods.delete', 'pods.exec.create', 'pods.portforward.create'],
@@ -751,9 +780,9 @@ export function PodActions({ detail, selection }: { detail: PodDetail; selection
         Restart Pod removes this Pod so its controller recreates it: {detail.summary.owner ? `${detail.summary.owner.kind}/${detail.summary.owner.name} is the owner.` : 'this Pod is standalone; it will NOT be recreated automatically.'}
       </p>
       <ul className="m-0 grid list-none gap-1 p-0" aria-label="Pod action permissions">
-        <CapabilityNotice label="Delete" value={deleteDecision} />
-        <CapabilityNotice label="Port-forward" value={portForwardDecision} />
-        <CapabilityNotice label="Exec" value={execDecision} />
+        <CapabilityNotice label="Delete" value={deleteDecision} hint={hintFor(permissions.data, 'pods.delete')} />
+        <CapabilityNotice label="Port-forward" value={portForwardDecision} hint={hintFor(permissions.data, 'pods.portforward.create')} />
+        <CapabilityNotice label="Exec" value={execDecision} hint={hintFor(permissions.data, 'pods.exec.create')} />
       </ul>
       {permissions.isError ? <p className="m-0 text-content text-kp-red">Permission check failed; actions remain disabled.</p> : null}
       <div className="flex flex-wrap items-center gap-2">

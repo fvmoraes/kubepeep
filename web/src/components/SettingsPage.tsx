@@ -5,9 +5,11 @@ import { APIError, getDiagnostics, getPreferences, getStatus } from '../api/clie
 import { mutatePreferences } from '../api/preferences'
 import type { Preferences } from '../api/types'
 import { StatePanel } from './StatePanel'
+import { AISettingsCard } from './AISettingsCard'
 import { Button, Card, CardContent, Checkbox, Input, PageHeader, Select } from './ui'
 import { ErrorBanner, SuccessBanner, WarningBanner } from './ui/Banner'
 import { ClientLoadDiagnostics } from './ClientLoadDiagnostics'
+import { SupportReport } from './SupportReport'
 
 function errorMessage(error: unknown): string {
   return error instanceof APIError ? error.message : 'Preferences could not be saved.'
@@ -22,6 +24,7 @@ export function SettingsPage() {
       {preferences.isPending ? <StatePanel kind="loading" title="Loading preferences">Defaults are materialized by the local service.</StatePanel>
         : preferences.isError ? <StatePanel kind="error" title="Preferences unavailable" details={errorMessage(preferences.error)}>{errorMessage(preferences.error)}</StatePanel>
 		  : <SettingsForm initial={preferences.data} />}
+      <SupportReport />
 		<ClientLoadDiagnostics />
 		<PerformanceDiagnostics />
     </div>
@@ -143,6 +146,7 @@ function SettingsForm({ initial }: { initial: Preferences }) {
           <label className="grid gap-1"><span className="text-column uppercase tracking-wider text-kp-overlay-text">Log scan window</span><Select value={draft.dashboard.logScanWindow} onChange={(event) => update({ ...draft, dashboard: { ...draft.dashboard, logScanWindow: event.target.value as Preferences['dashboard']['logScanWindow'] } })}><option value="15m">15 minutes</option><option value="30m">30 minutes</option><option value="1h">1 hour</option><option value="4h">4 hours</option></Select></label>
           <fieldset className="m-0 grid gap-1.5 rounded-lg border border-kp-overlay-0 p-3"><legend className="px-1 text-column uppercase tracking-wider text-kp-overlay-text">Hidden sections</legend>{draft.dashboard.sectionOrder.map((section) => <Checkbox key={section} checked={draft.dashboard.hiddenSections.includes(section)} onChange={(event) => update({ ...draft, dashboard: { ...draft.dashboard, hiddenSections: event.target.checked ? [...draft.dashboard.hiddenSections, section] : draft.dashboard.hiddenSections.filter((value) => value !== section) } })}>{section}</Checkbox>)}</fieldset>
         </CardContent></Card>
+        <AISettingsCard />
         <Card><CardContent className="grid content-start gap-2.5 p-4">
           <h2 className="m-0 text-heading text-kp-text">Saved filters</h2>
           <p className="m-0 text-content leading-relaxed text-kp-overlay-text">Create and apply filters on Workloads, Pods, Events or Logs. Manage removal here. Only schema-limited payloads are stored; pagination cursors and limits are never persisted.</p>

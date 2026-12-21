@@ -3,11 +3,14 @@ package resources
 import (
 	"bytes"
 	"encoding/json"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
 )
 
 func TestPodInventoryContainerStatesAndStartup(t *testing.T) {
@@ -130,5 +133,121 @@ func TestPodDetailRelatedEventsJSON(t *testing.T) {
 				t.Error("event reference was lost")
 			}
 		})
+	}
+}
+
+func TestConfigRefDetailedProjectionCarriesOptionalAndKind(t *testing.T) {
+	t.Parallel()
+	optional := true
+	spec := corev1.PodSpec{
+		Volumes: []corev1.Volume{
+			{Name: "vol-cm", VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: "settings"}, Optional: &optional}}},
+			{Name: "vol-secret", VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: "creds"}}},
+			{Name: "vol-projected", VolumeSource: corev1.VolumeSource{Projected: &corev1.ProjectedVolumeSource{Sources: []corev1.VolumeProjection{
+				{ConfigMap: &corev1.ConfigMapProjection{LocalObjectReference: corev1.LocalObjectReference{Name: "projected-cm"}}},
+				{Secret: &corev1.SecretProjection{LocalObjectReference: corev1.LocalObjectReference{Name: "projected-secret"}, Optional: &optional}},
+			}}}},
+		},
+		ImagePullSecrets: []corev1.LocalObjectReference{{Name: "registry"}},
+		InitContainers: []corev1.Container{{EnvFrom: []corev1.EnvFromSource{
+			{ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "init-cm"}}},
+			{SecretRef: &corev1.SecretEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "init-secret"}, Optional: &optional}},
+		}}},
+		Containers: []corev1.Container{{
+			EnvFrom: []corev1.EnvFromSource{{ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "settings"}}}},
+			Env: []corev1.EnvVar{
+				{Name: "A", ValueFrom: &corev1.EnvVarSource{ConfigMapKeyRef: &corev1.ConfigMapKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "settings"}, Key: "a", Optional: &optional}}},
+				{Name: "B", ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "creds"}, Key: "b"}}},
+				{Name: "C", ValueFrom: &corev1.EnvVarSource{ConfigMapKeyRef: &corev1.ConfigMapKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "settings"}, Key: "a", Optional: &optional}}},
+			},
+		}},
+	}
+	configs := podConfigMapRefsDetailed(spec)
+	wantConfigs := []ConfigRefDTO{
+		{Name: "init-cm", Kind: "EnvFrom"},
+		{Name: "projected-cm", Kind: "Projected"},
+		{Name: "settings", Kind: "Env", Optional: true},
+		{Name: "settings", Kind: "EnvFrom"},
+		{Name: "settings", Kind: "Volume", Optional: true},
+	}
+	if !reflect.DeepEqual(configs, wantConfigs) {
+		t.Fatalf("config refs = %#v want %#v", configs, wantConfigs)
+	}
+	secrets := podSecretRefsDetailed(spec)
+	wantSecrets := []ConfigRefDTO{
+		{Name: "creds", Kind: "Env"},
+		{Name: "creds", Kind: "Volume"},
+		{Name: "init-secret", Kind: "EnvFrom", Optional: true},
+		{Name: "projected-secret", Kind: "Projected", Optional: true},
+		{Name: "registry", Kind: "ImagePullSecret"},
+	}
+	if !reflect.DeepEqual(secrets, wantSecrets) {
+		t.Fatalf("secret refs = %#v want %#v", secrets, wantSecrets)
+	}
+	// Flat lists must stay unchanged (inventory parity): same names, sorted.
+	if !reflect.DeepEqual(podConfigMapRefs(spec), []string{"init-cm", "projected-cm", "settings"}) {
+		t.Fatalf("flat config map names changed: %#v", podConfigMapRefs(spec))
+	}
+	if !reflect.DeepEqual(podSecretRefs(spec), []string{"creds", "init-secret", "projected-secret", "registry"}) {
+		t.Fatalf("flat secret names changed: %#v", podSecretRefs(spec))
+	}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "portal", Name: "api", UID: "uid"}, Spec: spec}
+	dto := ConvertPod(pod, time.Unix(1000, 0))
+	if !reflect.DeepEqual(dto.ConfigMapRefs, configs) || !reflect.DeepEqual(dto.SecretRefs, secrets) {
+		t.Fatalf("ConvertPod must expose detailed refs: %#v %#v", dto.ConfigMapRefs, dto.SecretRefs)
+	}
+	encoded, err := json.Marshal(configs)
+	if err != nil || strings.Contains(string(encoded), `"key"`) || strings.Contains(string(encoded), `"value"`) || strings.Contains(string(encoded), `"data"`) {
+		t.Fatalf("refs must never carry keys/values/data: %s", encoded)
+	}
+}
+
+func TestConvertPodProjectsNamedContainerPortsOnly(t *testing.T) {
+	t.Parallel()
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "portal", Name: "api", UID: "uid"},
+		Spec: corev1.PodSpec{
+			Containers:     []corev1.Container{{Name: "api", Ports: []corev1.ContainerPort{{Name: "http", ContainerPort: 8080}, {Name: "grpc", ContainerPort: 9090}, {ContainerPort: 9999}}}},
+			InitContainers: []corev1.Container{{Name: "init", Ports: []corev1.ContainerPort{{Name: "http", ContainerPort: 8081}, {Name: "metrics", ContainerPort: 9100}}}},
+		},
+	}
+	dto := ConvertPod(pod, time.Unix(1000, 0))
+	want := []string{"grpc", "http", "metrics"}
+	if !reflect.DeepEqual(dto.PortNames, want) {
+		t.Fatalf("PortNames = %#v want %#v (sorted, deduped, names only)", dto.PortNames, want)
+	}
+	encoded, _ := json.Marshal(dto.PortNames)
+	if strings.Contains(string(encoded), "8080") || strings.Contains(string(encoded), "9090") {
+		t.Fatalf("PortNames must carry names only, never port numbers: %s", encoded)
+	}
+}
+
+func TestConvertPodProjectsProbePresenceOnly(t *testing.T) {
+	t.Parallel()
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "portal", Name: "api", UID: "uid"},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{
+				{Name: "api", LivenessProbe: &corev1.Probe{ProbeHandler: corev1.ProbeHandler{Exec: &corev1.ExecAction{Command: []string{"secret-command"}}}}, ReadinessProbe: &corev1.Probe{ProbeHandler: corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{Path: "/private-path"}}}},
+				{Name: "sidecar", StartupProbe: &corev1.Probe{ProbeHandler: corev1.ProbeHandler{TCPSocket: &corev1.TCPSocketAction{Port: intstr.FromInt(9999)}}}},
+				{Name: "plain"},
+			},
+		},
+	}
+	dto := ConvertPod(pod, time.Unix(1000, 0))
+	if !reflect.DeepEqual(dto.ContainerProbes["api"], ContainerProbeDTO{Liveness: true, Readiness: true}) {
+		t.Fatalf("api probes = %#v", dto.ContainerProbes["api"])
+	}
+	if !reflect.DeepEqual(dto.ContainerProbes["sidecar"], ContainerProbeDTO{Startup: true}) {
+		t.Fatalf("sidecar probes = %#v", dto.ContainerProbes["sidecar"])
+	}
+	if _, ok := dto.ContainerProbes["plain"]; ok {
+		t.Fatal("container without probes must be omitted")
+	}
+	encoded, _ := json.Marshal(dto.ContainerProbes)
+	for _, prohibited := range []string{"secret-command", "private-path", "9999", "command", "path"} {
+		if strings.Contains(string(encoded), prohibited) {
+			t.Fatalf("ContainerProbes must carry presence only, leaked %q: %s", prohibited, encoded)
+		}
 	}
 }

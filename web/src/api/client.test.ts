@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { getContexts, getDashboardRestarts, getDashboardSummary, getPermissions, getPods, scanDashboardLogs, selectContext } from './client'
+import { APIError, getContexts, getDashboardRestarts, getDashboardSummary, getPermissions, getPods, getStatus, runEnvironmentInvestigation, runLocalInvestigation, scanDashboardLogs, selectContext } from './client'
 
 function json(data: unknown): Response {
   return new Response(JSON.stringify({ data }), { status: 200, headers: { 'Content-Type': 'application/json; charset=utf-8' } })
@@ -138,4 +138,67 @@ describe('local API client security boundary', () => {
     }))
     expect(String(fetch.mock.calls[1][0])).not.toContain('scan-token')
   })
+})
+
+it('honors an HTTP date in Retry-After', async () => {
+  const now = Date.UTC(2026, 11, 20, 12)
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(now)
+  try {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('{"code":"RATE_LIMITED"}', {
+      status: 429, headers: { 'Content-Type': 'application/json', 'Retry-After': new Date(now + 30_000).toUTCString() },
+    })))
+    await expect(getStatus()).rejects.toMatchObject({ retryAfterMs: 30_000 })
+  } finally {
+    clock.mockRestore()
+    vi.unstubAllGlobals()
+  }
+})
+
+it('carries Retry-After from a 429 answer into the API error budget', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ code: 'RATE_LIMITED', message: 'The cluster is throttling requests.' }), { status: 429, headers: { 'Content-Type': 'application/json', 'Retry-After': '30' } })))
+  let thrown: unknown = null
+  try {
+    await getStatus()
+  } catch (error) {
+    thrown = error
+  }
+  expect(thrown).toBeInstanceOf(APIError)
+  expect((thrown as InstanceType<typeof APIError>).status).toBe(429)
+  expect((thrown as InstanceType<typeof APIError>).retryAfterMs).toBe(30_000)
+  vi.unstubAllGlobals()
+})
+
+describe('runLocalInvestigation', () => {
+	it('posts a validated target with the session CSRF nonce and returns groups plus a run', async () => {
+		const payload = { investigation: { target: { kind: 'Deployment', namespace: 'portal', name: 'api', uid: 'uid-api' }, ownerChain: [], pods: [], services: [], endpointSlices: [], configMaps: [], pvcs: [], events: [], coverage: [] }, run: { id: 'run_x', mode: 'Resource', target: { kind: 'Deployment', namespace: 'portal', name: 'api' }, generation: 'gen', context: 'dev', clusterProfileId: 1, rulesVersion: 'v1', state: 'complete', revision: 4, createdAt: '2026-12-20T00:00:00Z', deadline: '2026-12-20T00:00:10Z', partial: false, findings: [{ rule: 'W2', subject: { kind: 'Deployment', namespace: 'portal', name: 'api', uid: 'uid-api' }, code: 'ReplicasUnavailable', certainty: 'Confirmed', impact: 'Critical' }] } }
+		const fetch = vi.fn().mockResolvedValue(new Response(JSON.stringify(payload), { status: 200, headers: { 'Content-Type': 'application/json' } }))
+		vi.stubGlobal('fetch', fetch)
+
+		const result = await runLocalInvestigation({ kind: 'Deployment', namespace: 'portal', name: 'api' }, 'nonce')
+
+		expect(fetch.mock.calls[0][0]).toBe('/api/v1/investigations')
+		expect(fetch.mock.calls[0][1].method).toBe('POST')
+		expect(fetch.mock.calls[0][1].headers).toMatchObject({ 'Content-Type': 'application/json', 'X-KubePeep-CSRF': 'nonce' })
+		expect(JSON.parse(fetch.mock.calls[0][1].body)).toEqual({ kind: 'Deployment', namespace: 'portal', name: 'api' })
+		expect(result.investigation.target.uid).toBe('uid-api')
+		expect(result.run.state).toBe('complete')
+		expect(result.run.findings?.[0].certainty).toBe('Confirmed')
+	})
+})
+
+describe('runEnvironmentInvestigation', () => {
+	it('posts an empty body with the session CSRF nonce and returns the run', async () => {
+		const payload = { id: 'run_env', mode: 'Environment', target: { kind: '', namespace: '', name: '' }, generation: 'gen', context: 'dev', clusterProfileId: 1, rulesVersion: 'v1', state: 'complete', revision: 4, createdAt: '2026-12-20T00:00:00Z', deadline: '2026-12-20T00:00:45Z', partial: false, findings: [] }
+		const fetch = vi.fn().mockResolvedValue(new Response(JSON.stringify(payload), { status: 200, headers: { 'Content-Type': 'application/json' } }))
+		vi.stubGlobal('fetch', fetch)
+
+		const result = await runEnvironmentInvestigation('nonce')
+
+		expect(fetch.mock.calls[0][0]).toBe('/api/v1/investigations/environment')
+		expect(fetch.mock.calls[0][1].method).toBe('POST')
+		expect(fetch.mock.calls[0][1].headers).toMatchObject({ 'X-KubePeep-CSRF': 'nonce' })
+		expect(JSON.parse(fetch.mock.calls[0][1].body)).toEqual({})
+		expect(result.mode).toBe('Environment')
+		expect(result.state).toBe('complete')
+	})
 })

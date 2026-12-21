@@ -33,7 +33,7 @@ def require_dataset(source: KindSource) -> None:
 
 def write_restricted_kubeconfig(path: Path, source: KindSource) -> None:
     config_source = json.loads(source.command("config", "view", "--raw", "--minify", "-o", "json"))
-    token = source.command("-n", "kp-benchmark-system", "create", "token", "global-viewer", "--duration=1h")
+    token = source.command("-n", "kp-benchmark-system", "create", "token", "browser-viewer", "--duration=1h")
     config = {
         "apiVersion": "v1", "kind": "Config", "current-context": source.context,
         "clusters": [{"name": source.context, "cluster": config_source["clusters"][0]["cluster"]}],
@@ -65,6 +65,8 @@ def process_stats(pid: int) -> dict[str, int]:
     for line in Path(f"/proc/{pid}/status").read_text(encoding="utf-8").splitlines():
         if line.startswith("VmRSS:"):
             values["rssBytes"] = int(line.split()[1]) * 1024
+        elif line.startswith("VmHWM:"):
+            values["peakRssBytes"] = int(line.split()[1]) * 1024
         elif line.startswith("Threads:"):
             values["threads"] = int(line.split()[1])
     return values
@@ -80,7 +82,7 @@ def extract_report(output: str, prefix: str) -> dict[str, object]:
 def main() -> None:
     source = read_kind_source()
     require_dataset(source)
-    binary = (ROOT / "dist/kubePeep").resolve()
+    binary = Path(os.environ.get("KUBEPEEP_PROBE_BINARY", ROOT / "dist/kubePeep")).resolve()
     if not binary.is_file():
         raise RuntimeError("build dist/kubePeep before running the Phase 2 probe")
     report_path = ROOT / "test/kind/.state/phase02-real.json"
@@ -128,7 +130,8 @@ def main() -> None:
                 browser_environment = os.environ.copy()
                 browser_environment["KUBEPEEP_PHASE02_ORIGIN"] = origin
                 completed = subprocess.run(
-                    ["rtk", "npm", "run", "test:e2e", "--", "phase02-real.spec.ts", "--workers=1"],
+                    ["npm", "run", "test:e2e", "--", "phase02-real.spec.ts", "--workers=1", "--retries=0",
+                     "--reporter=list", "--output", str(temporary_path / "results")],
                     cwd=ROOT / "web", env=browser_environment, check=False, text=True, capture_output=True,
                 )
                 print(completed.stdout, end="")
@@ -147,7 +150,7 @@ def main() -> None:
                     "navigation": extract_report(completed.stdout, "Phase 02 real Kind navigation:"),
                     "tiers": extract_report(completed.stdout, "Phase 02 real Kind tiers:"),
                 }
-                if final.get("rssBytes", 0) >= report["memoryBudgetBytes"]:
+                if not 0 < final["rssBytes"] < report["memoryBudgetBytes"]:
                     raise RuntimeError(f"process RSS exceeded aggregate memory budget: {report}")
                 temporary_report = report_path.with_suffix(".tmp")
                 temporary_report.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")

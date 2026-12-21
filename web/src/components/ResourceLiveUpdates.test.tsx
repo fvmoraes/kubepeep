@@ -1,4 +1,4 @@
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query'
 import { Profiler } from 'react'
 import { act, cleanup, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -17,6 +17,48 @@ afterEach(() => {
 })
 
 describe('automatic resource SSE', () => {
+  it('bounds individual SSE events even when multiple events arrive together', async () => {
+    const client = new QueryClient()
+    const frame = `event: snapshot\ndata: {"generation":"gen_42","items":["${'x'.repeat(48_000)}"]}\n\n`
+    vi.stubGlobal('fetch', vi.fn(async (input: string) => input.endsWith('/session')
+      ? json({ csrfToken: 'test', generation: 'gen_42' })
+      : new Response(new ReadableStream({ start(controller) {
+        controller.enqueue(new TextEncoder().encode(frame.repeat(3)))
+      } }), { headers: { 'Content-Type': 'text/event-stream' } })))
+    render(<QueryClientProvider client={client}><ResourceLiveUpdates generation="gen_42" topics={['pods']} queryKeys={[['resources', 'pods']]} /></QueryClientProvider>)
+    await waitFor(() => expect(screen.getByLabelText('Resource live updates').title).toContain('3 snapshot items'))
+  })
+
+  it('reuses an HTTP-confirmed Pod snapshot only for the same fresh query and resource version', async () => {
+    vi.useFakeTimers()
+    const client = new QueryClient()
+    const list = vi.fn(async () => ({ pages: [{ items: [] }] }))
+    let revision = '42'
+    vi.stubGlobal('fetch', vi.fn(async (input: string) => input.endsWith('/session')
+      ? json({ csrfToken: 'test', generation: 'gen_42' })
+      : new Response(new ReadableStream({ start(controller) {
+        controller.enqueue(new TextEncoder().encode(`event: snapshot\ndata: {"generation":"gen_42","topic":"pods","resourceVersion":"${revision}","final":true}\n\n`))
+      } }), { headers: { 'Content-Type': 'text/event-stream' } })))
+    function Inventory() {
+      useQuery({ queryKey: ['resources', 'pods', 'gen_42'], queryFn: list, staleTime: 30_000 })
+      return <ResourceLiveUpdates generation="gen_42" topics={['pods']} queryKeys={[['resources', 'pods']]} />
+    }
+    async function visit() {
+      const view = render(<QueryClientProvider client={client}><Inventory /></QueryClientProvider>)
+      await act(async () => vi.advanceTimersByTimeAsync(600))
+      view.unmount()
+    }
+    await visit()
+    expect(list).toHaveBeenCalledTimes(2)
+    await visit()
+    expect(list).toHaveBeenCalledTimes(2)
+    revision = '43'
+    await visit()
+    expect(list).toHaveBeenCalledTimes(3)
+    await vi.advanceTimersByTimeAsync(6_000)
+    await visit()
+    expect(list).toHaveBeenCalledTimes(4)
+  })
   it('uses fetch with CSRF, invalidates HTTP snapshots, and aborts on unmount', async () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
     const invalidate = vi.spyOn(client, 'invalidateQueries')

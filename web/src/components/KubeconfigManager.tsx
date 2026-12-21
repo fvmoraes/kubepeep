@@ -54,6 +54,9 @@ function KubeconfigDialog({ profiles, activeProfileId, onRemoved, onClose }: Pro
   }, [])
   useEffect(() => {
     if (target) dialog.current?.querySelector<HTMLButtonElement>('[data-remove-cancel]')?.focus()
+    // Defect 03: leaving the removal view must not strand focus on the button
+    // that just left the DOM; send it to the first list action instead.
+    else dialog.current?.querySelector<HTMLButtonElement>('[data-kubeconfig-remove]')?.focus()
   }, [target])
 
   function goBack() {
@@ -87,7 +90,7 @@ function KubeconfigDialog({ profiles, activeProfileId, onRemoved, onClose }: Pro
                 {profile.kubeconfigFiles.length > 1 ? <small className="block text-kp-subtext">{profile.name}</small> : null}
                 {activeProfileId === profile.id ? <small className="block text-kp-subtext">Active source</small> : null}
               </span>
-              <Button className="shrink-0" variant="ghost" aria-label={`Remove ${file.displayPath}`} title="Remove this kubeconfig file" onClick={() => setTarget({ profileId: profile.id, position: file.position, label: file.displayPath })}><Trash2 size={15} aria-hidden="true" /></Button>
+              <Button className="shrink-0" variant="ghost" aria-label={`Remove ${file.displayPath}`} title="Remove this kubeconfig file" onClick={() => setTarget({ profileId: profile.id, position: file.position, label: file.displayPath })} data-kubeconfig-remove><Trash2 size={15} aria-hidden="true" /></Button>
             </li>
           )))}
         </ul> : <p className="m-0 text-content text-kp-subtext">No kubeconfigs are listed.</p>}

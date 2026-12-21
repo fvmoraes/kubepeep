@@ -44,11 +44,12 @@ type ResourceStreams struct {
 
 	extraOrigins []string
 
-	streamMu         sync.Mutex
-	streamSessions   map[string]*resourceStreamSession
-	instance         string
-	replayRetention  time.Duration
-	reauthorizeEvery time.Duration
+	streamMu           sync.Mutex
+	streamSessions     map[string]*resourceStreamSession
+	instance           string
+	replayRetention    time.Duration
+	reauthorizeEvery   time.Duration
+	snapshotPaceBudget time.Duration
 }
 
 func NewResourceStreams(service ResourceStreamService, selection SelectionReader, sessions *api.SessionStore, origin string) *ResourceStreams {

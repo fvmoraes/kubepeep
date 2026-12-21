@@ -871,6 +871,77 @@ func TestWatchManagerCachedSnapshotsCannotBypassCombinedBudget(t *testing.T) {
 	}
 }
 
+func TestWatchJoiningDuringPublicationReceivesSnapshotOnce(t *testing.T) {
+	stream := &fakeWatchStream{channel: make(chan WatchChange, 1)}
+	port := &fakeWatchPort{snapshot: WatchSnapshot{ResourceVersion: "1"}, stream: stream}
+	installed, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	manager := NewWatchManagerWithConfig(port, WatchManagerConfig{OnChange: func(WatchKey) {
+		once.Do(func() { close(installed); <-release })
+	}})
+	defer manager.Close()
+	first, err := manager.Subscribe(t.Context(), podWatchKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+	<-installed
+	second, err := manager.Subscribe(t.Context(), podWatchKey())
+	close(release)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+	stream.channel <- WatchChange{Type: "ADDED", ResourceVersion: "2", Object: PodDTO{Namespace: "ns", Name: "new"}}
+	for _, reader := range []*Subscription{first, second} {
+		for _, want := range []string{"snapshot", "added"} {
+			if event, err := nextWithin(reader); err != nil || event.Event != want {
+				t.Fatalf("expected %s, got %s, err=%v", want, event.Event, err)
+			}
+		}
+	}
+}
+
+func TestWatchLiveReplayStreamsSnapshotLargerThanDeltaQueue(t *testing.T) {
+	items := make([]TopicObject, 20)
+	for i := range items {
+		items[i] = PodDTO{Namespace: "ns", Name: strconv.Itoa(i), Labels: map[string]string{"padding": strings.Repeat("x", 60000)}}
+	}
+	stream := &fakeWatchStream{channel: make(chan WatchChange, 1)}
+	port := &fakeWatchPort{snapshot: WatchSnapshot{ResourceVersion: "1", Items: items}, stream: stream}
+	manager := NewWatchManager(port)
+	defer manager.Close()
+	first, err := manager.Subscribe(t.Context(), podWatchKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+	for {
+		event, err := nextWithin(first)
+		if err != nil || event.Event != "snapshot" {
+			t.Fatalf("initial event=%s err=%v", event.Event, err)
+		}
+		if event.Final {
+			break
+		}
+	}
+	second, err := manager.Subscribe(t.Context(), podWatchKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+	stream.channel <- WatchChange{Type: "ADDED", ResourceVersion: "2", Object: PodDTO{Namespace: "ns", Name: "new"}}
+	for i := range items {
+		event, err := nextWithin(second)
+		if err != nil || event.Event != "snapshot" || event.Chunk != i || event.Final != (i == len(items)-1) {
+			t.Fatalf("chunk %d: got %s (%s), err=%v", i, event.Event, event.Reason, err)
+		}
+	}
+	if event, err := nextWithin(second); err != nil || event.Event != "added" || event.ResourceVersion != "2" {
+		t.Fatalf("expected live delta after replay, got %s, err=%v", event.Event, err)
+	}
+}
+
 func TestWatchRejectedCachedReplayReleasesUnstartedWorker(t *testing.T) {
 	t.Parallel()
 	cache := NewResourceCache(ResourceCacheConfig{})

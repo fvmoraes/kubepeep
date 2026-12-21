@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"runtime"
 	"time"
 
 	gingerhealth "github.com/fvmoraes/ginger/pkg/health"
@@ -24,12 +25,16 @@ import (
 	httpapp "github.com/fvmoraes/kubepeep/internal/app"
 	"github.com/fvmoraes/kubepeep/internal/buildinfo"
 	productconfig "github.com/fvmoraes/kubepeep/internal/config"
+	"github.com/fvmoraes/kubepeep/internal/integration/aigateway"
+	"github.com/fvmoraes/kubepeep/internal/integration/aiollama"
 	"github.com/fvmoraes/kubepeep/internal/integration/kubeconfigimport"
 	kuberuntime "github.com/fvmoraes/kubepeep/internal/integration/kubernetesruntime"
+	"github.com/fvmoraes/kubepeep/internal/integration/secretservice"
 	"github.com/fvmoraes/kubepeep/internal/logging"
 	"github.com/fvmoraes/kubepeep/internal/observability"
 	localruntime "github.com/fvmoraes/kubepeep/internal/runtime"
 	actionservice "github.com/fvmoraes/kubepeep/internal/services/actions"
+	"github.com/fvmoraes/kubepeep/internal/services/aisettings"
 	"github.com/fvmoraes/kubepeep/internal/services/authorization"
 	"github.com/fvmoraes/kubepeep/internal/services/clusterprofiles"
 	contextservice "github.com/fvmoraes/kubepeep/internal/services/contexts"
@@ -305,6 +310,28 @@ func Compose(ctx context.Context, options Options) (*Platform, error) {
 	namespaceRepository := sqlite.NewNamespaceScopeRepository(store)
 	namespaceService := namespaces.NewService(namespaceRepository, selectionState, kubernetesRuntime)
 
+	// AI settings core (5E). The vault is resolved lazily on the first
+	// credential operation, so a disabled AI performs no vault reads at startup.
+	// Linux uses the Secret Service; other platforms await their native adapters
+	// (Keychain/Credential Manager) and fall back to consented memory meanwhile.
+	aiSettings := aisettings.NewService(aisettings.NewLazyVault(func(ctx context.Context) aisettings.Vault {
+		if runtime.GOOS != "linux" {
+			return nil
+		}
+		vault, err := secretservice.New()
+		if err != nil {
+			return nil
+		}
+		return vault
+	}), time.Now)
+
+	// AI egress gateway (5D/5F): the single network boundary. Ollama is local
+	// loopback-only; the transport refuses any non-loopback destination. The
+	// adapter exposes the handler-facing preview/analyze contract.
+	aiEndpoint, _ := aiollama.ParseEndpoint("http://127.0.0.1:11434")
+	aiGateway := aigateway.NewGateway(aigateway.NewHTTPTransport(30*time.Second), aiollama.DefaultDescriptor, aiEndpoint, aigateway.CostBudget{MaxTokens: 16384})
+	aiAnalysis := newAIAnalysisAdapter(aiGateway)
+
 	gingerConfig := options.Config.ToGinger(options.Layout.Database)
 	application, err := httpapp.New(httpapp.Options{
 		Config: &gingerConfig,
@@ -324,6 +351,8 @@ func Compose(ctx context.Context, options Options) (*Platform, error) {
 		Dashboard:     dashboardBackend,
 		Resources:     resourceBackend,
 		Investigation: resourceBackend,
+		AISettings:    aiSettings,
+		AIAnalysis:    aiAnalysis,
 		Diagnostics:   dashboardBackend,
 		Streams:       resourceBackend,
 		Preferences:   preferenceService,

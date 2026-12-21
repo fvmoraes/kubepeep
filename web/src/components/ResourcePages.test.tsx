@@ -174,6 +174,58 @@ describe('read-only resource pages', () => {
     expect(await screen.findByRole('status')).toHaveTextContent('Restarted 2 workloads')
   })
 
+  it('reports zero accepted restarts as a failure without clearing the selection', async () => {
+    // Defect 02 at 0.14.0: an all-failed bulk restart still raised the success
+    // toast with 'Restarted 0 workloads'.
+    const restartAttempts: string[] = []
+    const workloads = [
+      { namespace: 'payments', kind: 'Deployment', name: 'api', ready: 2, desired: 2, available: 2, updated: 2, status: 'Healthy', ageSeconds: 120 },
+      { namespace: 'payments', kind: 'StatefulSet', name: 'db', ready: 1, desired: 1, available: 1, updated: 1, status: 'Healthy', ageSeconds: 240 },
+    ]
+    vi.stubGlobal('fetch', vi.fn((input: string | URL | Request) => {
+      const path = String(input)
+      if (path === '/api/v1/status') return Promise.resolve(json(selectedStatus()))
+      if (path === '/api/v1/preferences') return Promise.resolve(json(preferences()))
+      if (path === '/api/v1/namespace-scopes/7') return Promise.resolve(json({ namespaces: ['payments'] }))
+      if (path.startsWith('/api/v1/workloads?')) return Promise.resolve(json(workloads, page()))
+      if (path.startsWith('/api/v1/stream?')) return Promise.resolve(new Response('', { status: 503, headers: { 'Content-Type': 'application/json' } }))
+      if (path.startsWith('/api/v1/permissions?')) {
+        const query = new URL(path, 'http://127.0.0.1').searchParams
+        const capabilities = query.getAll('capability')
+        const names = query.getAll('resourceName')
+        return Promise.resolve(json({ generation, complete: true, truncated: false, errors: [], decisions: capabilities.flatMap((capabilityId) => names.map((resourceName) => ({ capabilityId, namespace: 'payments', resourceName, decision: 'allowed' }))) }))
+      }
+      if (path === '/api/v1/session') return Promise.resolve(json({ csrfToken: 'csrf-bulk', generation, origin: 'http://127.0.0.1:2748', expiresAt: '2026-08-17T18:00:00Z' }))
+      const detail = path.match(/^\/api\/v1\/workloads\/(deployments|statefulsets)\/payments\/(api|db)$/)
+      if (detail) {
+        const kind = detail[1] === 'deployments' ? 'Deployment' : 'StatefulSet'
+        return Promise.resolve(json({ metadata: { namespace: 'payments', name: detail[2], uid: `uid-${detail[2]}`, resourceVersion: '17', creationTimestamp: '2026-08-17T10:00:00Z', labels: {} }, kind, ready: 1, desired: 1, available: 1, updated: 1, status: 'Healthy', selector: {}, restartAt: null, conditions: [], containers: [], related: [] }))
+      }
+      const restart = path.match(/^\/api\/v1\/workloads\/(deployments|statefulsets)\/payments\/(api|db)\/restart$/)
+      if (restart) {
+        restartAttempts.push(restart[2])
+        return Promise.resolve(new Response(JSON.stringify({ code: 'FORBIDDEN', message: 'The identity cannot restart this workload.' }), { status: 403, headers: { 'Content-Type': 'application/json' } }))
+      }
+      throw new Error(`Unexpected request: ${path}`)
+    }))
+
+    renderPage(<WorkloadsPage />)
+    fireEvent.click(await screen.findByRole('checkbox', { name: 'Select row Deployment/payments/api' }))
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Select row StatefulSet/payments/db' }))
+    const restart = screen.getByRole('button', { name: 'Restart selected' })
+    await waitFor(() => expect(restart).toBeEnabled())
+    fireEvent.click(restart)
+    fireEvent.click(within(screen.getByRole('alertdialog', { name: 'Restart 2 workloads' })).getByRole('checkbox'))
+    fireEvent.click(within(screen.getByRole('alertdialog', { name: 'Restart 2 workloads' })).getByRole('button', { name: 'Restart selected' }))
+
+    await waitFor(() => expect(restartAttempts).toEqual(['api', 'db']))
+    const failureToast = await screen.findByRole('alert')
+    expect(failureToast).toHaveTextContent('No selected workload was restarted')
+    expect(failureToast).toHaveTextContent('2 failed: Deployment/api, StatefulSet/db')
+    expect(screen.queryByText('Restarted 0 workloads')).not.toBeInTheDocument()
+    expect(screen.getByRole('toolbar', { name: 'Bulk actions' })).toHaveTextContent('2 selected')
+  })
+
   it('shows only the authorized namespace seed as a non-selectable preview and clears it on revocation', async () => {
     const pod = { namespace: 'payments', name: 'seed-pod', status: 'Running', ready: { current: 1, desired: 1 }, restarts: 0, node: null, ip: null, owner: null, ageSeconds: 60, problematic: false }
     let rejectFullPage: ((response: Response) => void) | undefined
@@ -258,6 +310,48 @@ describe('read-only resource pages', () => {
     await waitFor(() => expect(screen.getByRole('table')).toHaveTextContent('from-http'))
     expect(screen.getByRole('table')).not.toHaveTextContent('streamed')
     streamController?.close()
+  })
+
+  it('bulk-deletes selected ConfigMaps through a confirmation dialog with per-item authorization', async () => {
+    const deleted: string[] = []
+    const yamlDoc = (name: string) => ['apiVersion: v1', 'kind: ConfigMap', 'metadata:', `  name: ${name}`, '  namespace: payments', `  uid: uid-${name}`, '  resourceVersion: "9"', 'data:', '  k: v'].join('\n')
+    vi.stubGlobal('fetch', vi.fn((input: string | URL | Request, init?: RequestInit) => {
+      const path = String(input)
+      if (path === '/api/v1/status') return Promise.resolve(json(selectedStatus()))
+      if (path === '/api/v1/preferences') return Promise.resolve(json(preferences()))
+      if (path === '/api/v1/namespace-scopes/7') return Promise.resolve(json({ namespaces: ['payments'] }))
+      if (path === '/api/v1/session') return Promise.resolve(json({ csrfToken: 'csrf', generation, origin: 'http://127.0.0.1:2748', expiresAt: '2026-09-12T12:00:00Z' }))
+      if (path.startsWith('/api/v1/configmaps?')) return Promise.resolve(json([
+        { namespace: 'payments', name: 'a', uid: 'uid-a', creationTimestamp: '2026-09-21T12:00:00Z' },
+        { namespace: 'payments', name: 'b', uid: 'uid-b', creationTimestamp: '2026-09-21T12:00:00Z' },
+      ], page()))
+      if (path.startsWith('/api/v1/permissions')) return Promise.resolve(json({ generation, complete: true, truncated: false, errors: [], decisions: [
+        { capabilityId: 'configmaps.delete', namespace: 'payments', resourceName: 'a', decision: 'allowed' },
+        { capabilityId: 'configmaps.delete', namespace: 'payments', resourceName: 'b', decision: 'allowed' },
+      ] }))
+      if (path.endsWith('/yaml') && init?.method !== 'DELETE') return Promise.resolve(json({ yaml: yamlDoc(path.includes('/a/') ? 'a' : 'b'), kind: 'ConfigMap', updateCapability: 'yaml.configmaps.update', generation }))
+      if (path.startsWith('/api/v1/resources/configmaps/payments/') && init?.method === 'DELETE') {
+        deleted.push(path)
+        const body = JSON.parse(String(init?.body))
+        expect(body).toMatchObject({ confirmed: true, action: 'deleteResource', consequenceCode: 'DELETE_RESOURCE', expectedUid: expect.any(String), expectedResourceVersion: '9' })
+        return Promise.resolve(json({ accepted: true }))
+      }
+      throw new Error(`Unexpected request: ${path}`)
+    }))
+    renderPage(<Routes><Route path="/config/:tab" element={<ConfigPage />} /></Routes>, ['/config/configmaps'])
+    await screen.findByRole('button', { name: 'Open ConfigMap a in payments' })
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Select row payments/a' }))
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Select row payments/b' }))
+    const deleteButton = await screen.findByRole('button', { name: 'Delete selected' })
+    await waitFor(() => expect(deleteButton).toBeEnabled())
+    fireEvent.click(deleteButton)
+    const dialog = await screen.findByRole('alertdialog', { name: 'Delete 2 ConfigMaps' })
+    expect(within(dialog).getAllByText(/ns payments/).length).toBe(2)
+    fireEvent.click(within(dialog).getByRole('checkbox'))
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Delete selected' }))
+    await waitFor(() => expect(deleted.length).toBe(2))
+    expect(deleted.some((path) => path.endsWith('/a'))).toBe(true)
+    expect(deleted.some((path) => path.endsWith('/b'))).toBe(true)
   })
 
   it('keeps hidden Storage columns in the chooser so they can be restored', async () => {

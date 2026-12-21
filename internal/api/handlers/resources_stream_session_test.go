@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"regexp"
@@ -12,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -46,6 +48,18 @@ type progressiveHandlerWatchPort struct {
 
 func (port *progressiveHandlerWatchPort) ListProgress(ctx context.Context, key resourcecore.WatchKey, emit func([]resourcecore.TopicObject) bool) (resourcecore.WatchSnapshot, error) {
 	items := []resourcecore.TopicObject{resourcecore.PodDTO{Namespace: key.Namespace, Name: "early", Status: "Running"}}
+	if port.itemsPerNamespace > 0 {
+		snapshot, err := port.List(ctx, key)
+		if err != nil {
+			return resourcecore.WatchSnapshot{}, err
+		}
+		items = snapshot.Items
+		for i, item := range items {
+			pod := item.(resourcecore.PodDTO)
+			pod.Name += strings.Repeat("y", 2000)
+			items[i] = pod
+		}
+	}
 	if !emit(items) {
 		return resourcecore.WatchSnapshot{}, context.Canceled
 	}
@@ -275,6 +289,24 @@ func TestResourceStreamPublishesOneTransactionalSnapshotPerTopic(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("stream did not stop after request cancellation")
 	}
+}
+
+func TestResourceStreamSplitsOversizedProgressByBytes(t *testing.T) {
+	port := &progressiveHandlerWatchPort{newHandlerWatchPort(), make(chan struct{})}
+	port.itemsPerNamespace = 32
+	manager := resourcecore.NewWatchManager(port)
+	defer manager.Close()
+	handler, _, origin, csrf := streamHandlerFixture(t, &liveResourceStreamService{manager: manager}, []string{"alpha"})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	recorder := newLiveResponseRecorder()
+	go handler.Resources(recorder, newAuthorizedStreamRequest(ctx, origin, csrf, ""))
+	body := recorder.waitContains(t, "pod-alpha-31-")
+	if strings.Count(body, "event: progress") < 2 || strings.Count(body, "pod-alpha-") != 32 {
+		t.Fatal("large preview was not split into bounded events")
+	}
+	close(port.release)
+	recorder.waitContains(t, `"final":true`)
 }
 
 func TestResourceStreamPublishesListPageBeforeTransactionalSnapshot(t *testing.T) {
@@ -598,5 +630,131 @@ func TestReplayRegistryKeepsAtMostEightBoundedSessions(t *testing.T) {
 	}
 	for _, session := range created[1:] {
 		session.expire()
+	}
+}
+
+// Incident PH2-LIVE-RESET, faces one and two: with an explicit All scope the
+// snapshot burst overflowed the bounded replay client (slow_consumer reset
+// 20–32 ms) or stayed without a terminal state beyond 90 s. The session must
+// pace snapshot delivery against the bounded consumer: a slow reader keeps
+// receiving steady progress and the whole transactional snapshot without any
+// reset. The client queue limits (1 MiB / 1000 events) stay unchanged.
+func TestResourceStreamPacesSnapshotForSlowConsumerWithoutReset(t *testing.T) {
+	port := newHandlerWatchPort()
+	port.itemsPerNamespace = 60
+	scopeNamespaces := make([]string, 0, 20)
+	for index := range 20 {
+		scopeNamespaces = append(scopeNamespaces, fmt.Sprintf("ns-%02d", index))
+	}
+	manager := resourcecore.NewWatchManager(port)
+	defer manager.Close()
+	service := &liveResourceStreamService{manager: manager}
+	handler, _, _, _ := streamHandlerFixture(t, service, scopeNamespaces)
+	binding := namespaces.SelectionBinding{ClusterProfileID: 1, Context: "ctx", Generation: "gen"}
+	resolution := namespaces.ScopeResolution{ScopeName: "scope", Namespaces: scopeNamespaces}
+	topics := []resourcecore.Topic{resourcecore.TopicPods}
+	expectedBinding, err := resourcecore.ReplayBinding(handler.instance, binding.Generation, topics)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, err := handler.createStreamSession(binding, resolution, resolution, topics)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, _, err := session.attach("", expectedBinding)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session.start()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	deadline := time.Now().Add(30 * time.Second)
+	snapshotChunks, sawProgress, sawFinal := 0, false, false
+	for !sawFinal {
+		if time.Now().After(deadline) {
+			t.Fatalf("paced snapshot did not finish in bounded time (chunks=%d progress=%v)", snapshotChunks, sawProgress)
+		}
+		delivery, err := client.next(ctx)
+		if err != nil {
+			t.Fatalf("slow consumer stopped unexpectedly: %v", err)
+		}
+		event := delivery.entry.Event
+		if delivery.terminal {
+			t.Fatalf("slow consumer received %q (reason %q) instead of paced snapshot delivery", event.Event, event.Reason)
+		}
+		switch event.Event {
+		case "progress":
+			sawProgress = true
+		case "snapshot":
+			snapshotChunks++
+			sawFinal = event.Final
+		}
+		// A browser tab drains slower than the publish burst; 30 ms per
+		// delivery keeps this reader slower than any unpaced publisher.
+		time.Sleep(30 * time.Millisecond)
+	}
+	if !sawProgress {
+		t.Fatal("the paced snapshot never published the bounded progress transcript")
+	}
+	if snapshotChunks < 4 {
+		t.Fatalf("expected a multi-chunk transactional snapshot, got %d chunks", snapshotChunks)
+	}
+}
+
+// A consumer that never reads still reaches a terminal state in bounded time
+// instead of an unbounded intermediate phase (PH2-LIVE-RESET face two).
+func TestResourceStreamStalledConsumerReachesTerminalStateInBoundedTime(t *testing.T) {
+	synctest.Test(t, checkStalledConsumer)
+}
+
+func checkStalledConsumer(t *testing.T) {
+	port := newHandlerWatchPort()
+	port.itemsPerNamespace = 60
+	scopeNamespaces := make([]string, 0, 12)
+	for index := range 12 {
+		scopeNamespaces = append(scopeNamespaces, fmt.Sprintf("ns-%02d", index))
+	}
+	manager := resourcecore.NewWatchManager(port)
+	defer manager.Close()
+	service := &liveResourceStreamService{manager: manager}
+	handler, _, _, _ := streamHandlerFixture(t, service, scopeNamespaces)
+	handler.snapshotPaceBudget = 20 * time.Millisecond
+	binding := namespaces.SelectionBinding{ClusterProfileID: 1, Context: "ctx", Generation: "gen"}
+	resolution := namespaces.ScopeResolution{ScopeName: "scope", Namespaces: scopeNamespaces}
+	topics := []resourcecore.Topic{resourcecore.TopicPods}
+	expectedBinding, err := resourcecore.ReplayBinding(handler.instance, binding.Generation, topics)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, err := handler.createStreamSession(binding, resolution, resolution, topics)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, _, err := session.attach("", expectedBinding)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.stop()
+	session.start()
+	synctest.Wait()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	// The consumer is genuinely stalled: nothing drains the queue while the
+	// paced publisher walks its budget. After the stall window the very next
+	// delivery must be the documented terminal instead of an unbounded
+	// intermediate phase (PH2-LIVE-RESET face two).
+	time.Sleep(2 * time.Second) // Synthetic time; setup CPU cost does not consume the stall budget.
+	synctest.Wait()
+	delivery, nextErr := client.next(ctx)
+	if nextErr != nil {
+		t.Fatalf("stalled consumer stopped unexpectedly: %v", nextErr)
+	}
+	if !delivery.terminal {
+		t.Fatalf("stalled consumer received %q instead of the bounded terminal state", delivery.entry.Event.Event)
+	}
+	if delivery.entry.Event.Reason != "slow_consumer" {
+		t.Fatalf("stalled consumer terminal reason = %q", delivery.entry.Event.Reason)
 	}
 }

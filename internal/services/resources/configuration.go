@@ -16,6 +16,30 @@ const (
 	maximumHPAMetrics    = 16
 )
 
+// NamespaceDTO is a bounded supplemental namespace projection for the E2
+// resilience rules: identity, lifecycle phase and age only. No labels,
+// annotations, finalizers or spec cross here.
+type NamespaceDTO struct {
+	Name       string `json:"name"`
+	UID        string `json:"uid"`
+	Phase      string `json:"phase"`
+	AgeSeconds int64  `json:"ageSeconds"`
+}
+
+func (NamespaceDTO) resourceListItem() {}
+
+// ConvertNamespace projects one namespace onto the bounded supplemental DTO.
+func ConvertNamespace(value *corev1.Namespace, now time.Time) NamespaceDTO {
+	phase := string(value.Status.Phase)
+	if phase != "Active" && phase != "Terminating" {
+		phase = "Unknown"
+	}
+	return NamespaceDTO{
+		Name: value.Name, UID: string(value.UID), Phase: phase,
+		AgeSeconds: max(0, int64(now.Sub(value.CreationTimestamp.Time)/time.Second)),
+	}
+}
+
 // ServiceAccountDTO is metadata-only: tokens, Secret references and
 // annotations are never projected (V3-07).
 type ServiceAccountDTO struct {

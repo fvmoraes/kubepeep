@@ -9,6 +9,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useParams, useSearchParams } from 'react-router'
 import { RotateCcw, ScrollText, Trash2 } from 'lucide-react'
+import { parseDocument } from 'yaml'
 
 import {
   closePortForward,
@@ -29,6 +30,8 @@ import {
   getWorkload,
   getWorkloads,
   deletePod,
+  deleteResource,
+  getResourceYAML,
   restartWorkload,
   APIError,
 } from '../api/client'
@@ -368,7 +371,14 @@ export function WorkloadsPage() {
       return outcome
     }),
     onSuccess: (outcome) => {
-      toast.success(`Restarted ${outcome.succeeded} workload${outcome.succeeded === 1 ? '' : 's'}`, outcome.failed.length ? `${outcome.failed.length} failed: ${outcome.failed.map((item) => item.name).join(', ')}` : 'Every selected controller accepted a rollout restart.')
+      const failureDetail = outcome.failed.length ? `${outcome.failed.length} failed: ${outcome.failed.map((item) => item.name).join(', ')}` : undefined
+      // Honest bulk outcome (defect 02): zero accepted actions is a failure,
+      // never a success notification. The selection is preserved for retry.
+      if (outcome.succeeded === 0) {
+        toast.error('No selected workload was restarted', failureDetail ?? 'The selection changed before the restart.')
+        return
+      }
+      toast.success(`Restarted ${outcome.succeeded} workload${outcome.succeeded === 1 ? '' : 's'}`, failureDetail ?? 'Every selected controller accepted a rollout restart.')
       setBulkAction(null)
       setSelectedKeys(new Set())
       void queryClient.invalidateQueries({ queryKey: ['resources', 'workloads'] })
@@ -568,7 +578,15 @@ export function PodsPage() {
     }),
     onSuccess: (outcome) => {
       const restarted = bulkAction === 'restart'
-      toast.success(`${restarted ? 'Restarted' : 'Deleted'} ${outcome.succeeded} Pod${outcome.succeeded === 1 ? '' : 's'}`, outcome.failed.length ? `${outcome.failed.length} failed: ${outcome.failed.map((item) => item.name).join(', ')}` : restarted ? 'Every selected Pod will be recreated by its controller.' : 'The selected Pods were removed.')
+      const verb = restarted ? 'restarted' : 'deleted'
+      const failureDetail = outcome.failed.length ? `${outcome.failed.length} failed: ${outcome.failed.map((item) => item.name).join(', ')}` : undefined
+      // Honest bulk outcome (defect 02): zero accepted actions is a failure,
+      // never a success notification. The selection is preserved for retry.
+      if (outcome.succeeded === 0) {
+        toast.error(`No selected Pod was ${verb}`, failureDetail ?? 'The selection changed before the action.')
+        return
+      }
+      toast.success(`${restarted ? 'Restarted' : 'Deleted'} ${outcome.succeeded} Pod${outcome.succeeded === 1 ? '' : 's'}`, failureDetail ?? (restarted ? 'Every selected Pod will be recreated by its controller.' : 'The selected Pods were removed.'))
       setBulkAction(null)
       setSelectedKeys(new Set())
       void queryClient.invalidateQueries({ queryKey: ['resources', 'pods'] })
@@ -959,6 +977,77 @@ export function ConfigPage() {
   const previewActive = !collection.focused && tab === 'configmaps' && activeQuery.isPending && !collection.authorizationFailed && sameListState(applied, defaultSimpleList) && Boolean(preview.preview?.items.length)
   const visibleItems: ConfigItem[] = previewActive ? preview.preview!.items : collection.items
 
+  // Bulk delete of the selected ConfigMaps/Secrets, mirroring the Pods pattern:
+  // per-item delete authorization, a confirmation dialog listing every target,
+  // and an honest bulk outcome (zero accepted is a failure). Each delete loads
+  // the current object for optimistic UID/resourceVersion preconditions.
+  const configMeta = (item: ConfigItem) => ('metadata' in item ? item.metadata : item)
+  const configRowKey = (item: ConfigItem) => { const value = configMeta(item); return `${value.namespace}/${value.name}` }
+  const configKind = tab === 'secrets' ? 'Secret' : 'ConfigMap'
+  const deleteCapability = `${tab}.delete`
+  const toast = useToast()
+  const bulkRequests = useGenerationRequests(generation)
+  const [selectedKeys, setSelectedKeys] = useState<Set<string>>(new Set())
+  const [prevSelectionScope, setPrevSelectionScope] = useState(`${tab}/${generation}`)
+  if (prevSelectionScope !== `${tab}/${generation}`) {
+    setPrevSelectionScope(`${tab}/${generation}`)
+    setSelectedKeys(new Set())
+  }
+  const selectedItems = useMemo(() => visibleItems.filter((item) => selectedKeys.has(configRowKey(item))), [visibleItems, selectedKeys])
+  const [deleteTargets, setDeleteTargets] = useState<ConfigItem[] | null>(null)
+  const bulkPermissions = useQuery({
+    queryKey: ['bulk-action-permissions', generation, deleteCapability, selectedItems.map(configRowKey).join('|')],
+    queryFn: ({ signal }) => getBulkPermissions(selectedItems.map((item) => { const value = configMeta(item); return { capabilityId: deleteCapability, namespace: value.namespace, name: value.name } }), generation!, signal),
+    enabled: Boolean(generation && selectedItems.length),
+    staleTime: 15_000,
+  })
+  const canBulkDelete = selectedItems.length > 0 && selectedItems.every((item) => { const value = configMeta(item); return allows(bulkPermissions.data, deleteCapability, value.namespace, value.name) })
+  const bulkDelete = useMutation({
+    mutationFn: (): Promise<BulkOutcome> => bulkRequests.run(async (signal) => {
+      if (!canBulkDelete || !deleteTargets) throw new Error('The action is unavailable for this selection.')
+      const csrfToken = await csrfForGeneration(generation!)
+      const outcome: BulkOutcome = { succeeded: 0, failed: [] }
+      for (const item of deleteTargets) {
+        signal.throwIfAborted()
+        const value = configMeta(item)
+        try {
+          const document = await getResourceYAML(tab, value.namespace, value.name, generation!, signal)
+          const parsed = parseDocument(document.yaml, { uniqueKeys: true })
+          const data = parsed.toJS({ maxAliasCount: 50 }) as { metadata: { uid: string; resourceVersion: string } }
+          await deleteResource(tab, value.namespace, value.name, {
+            confirmed: true,
+            action: 'deleteResource',
+            consequenceCode: 'DELETE_RESOURCE',
+            target: { clusterProfileId: selection!.clusterProfileId, context: selection!.context, namespace: value.namespace, kind: configKind, name: value.name },
+            expectedGeneration: generation!,
+            expectedUid: data.metadata.uid,
+            expectedResourceVersion: data.metadata.resourceVersion,
+          }, csrfToken, signal)
+          outcome.succeeded += 1
+        } catch (error) {
+          outcome.failed.push({ name: `${value.namespace}/${value.name}`, reason: mutationError(error) })
+        }
+      }
+      signal.throwIfAborted()
+      return outcome
+    }),
+    onSuccess: (outcome) => {
+      const failureDetail = outcome.failed.length ? `${outcome.failed.length} failed: ${outcome.failed.map((item) => item.name).join(', ')}` : undefined
+      if (outcome.succeeded === 0) {
+        toast.error(`No selected ${configKind} was deleted`, failureDetail ?? 'The selection changed before the action.')
+        return
+      }
+      toast.success(`Deleted ${outcome.succeeded} ${configKind}${outcome.succeeded === 1 ? '' : 's'}`, failureDetail ?? 'The selected objects were removed.')
+      setDeleteTargets(null)
+      setSelectedKeys(new Set())
+      void queryClient.invalidateQueries({ queryKey: ['resources', tab] })
+    },
+    onError: (error) => {
+      toast.error('Bulk delete failed', mutationError(error))
+      setDeleteTargets(null)
+    },
+  })
+
   return (
     <ResourcePage title="Configuration" description="ConfigMaps and Secrets in the active scope. Open a resource to inspect its data." actions={selection && tab === 'configmaps' ? <ResourceLiveUpdates key={`configmaps/${generation}`} generation={generation!} topics={['configmaps']} queryKeys={[["resources", "configmaps"]]} autoStart onProgress={preview.onProgress} onPreviewReset={preview.onReset} /> : null}>
       <ResourceListControls search={draft.search} appliedSearch={applied.search} onSearchChange={(value) => setDrafts((current) => ({ ...current, [tab]: { ...current[tab], search: value } }))} onApply={(interactionId) => { setAppliedLists((current) => ({ ...current, [tab]: bindListInteraction({ ...draft }, interactionId) })) }} />
@@ -969,19 +1058,41 @@ export function ConfigPage() {
 
               {previewActive ? <p className="px-3 py-1.5 text-content text-kp-sky" role="status">Receiving ConfigMaps · ✓ {preview.preview!.completed}/{preview.preview!.requested} namespaces · partial preview</p> : null}
               {activeQuery.isPlaceholderData || activeQuery.isFetching && !activeQuery.isFetchingNextPage ? <p className="sr-only" role="status">Refreshing {tab}…</p> : null}
-              <SelectableResourceTable selectionIdentity={collection.queryKey} selectable={!previewActive}
+              {selectedItems.length > 0 && !previewActive ? (
+                <BulkSelectionToolbar names={selectedItems.map(configRowKey)} onClear={() => setSelectedKeys(new Set())}>
+                  <Button variant="danger" disabled={!canBulkDelete || bulkPermissions.isPending} disabledReason="Delete must be authorized for every selected object." onClick={() => setDeleteTargets(selectedItems)}><Trash2 size={12} aria-hidden="true" /> Delete selected</Button>
+                </BulkSelectionToolbar>
+              ) : null}
+              <DataTable
                 caption={`Authorized ${tab} metadata pages`}
                 rows={visibleItems}
-                onScrollProgress={collection.onScrollProgress}
-                getRowKey={(item) => { const value = 'metadata' in item ? item.metadata : item; return `${value.namespace}/${value.name}` }}
+                getRowKey={configRowKey}
                 key={tab} columns={configColumns} columnVisibility={configColumnState}
                 stickyHeader
+                selectable={!previewActive}
+                selectedKeys={selectedKeys}
+                onToggleRow={(key, checked) => setSelectedKeys((current) => { const next = new Set(current); if (checked) next.add(key); else next.delete(key); return next })}
+                onToggleAll={(checked, rows) => setSelectedKeys(checked ? new Set(rows.map(configRowKey)) : new Set())}
+                onScrollProgress={collection.onScrollProgress}
               />
               {collection.lastPage ? <InfiniteCollectionFooter result={collection.lastPage} itemCount={collection.items.length} pageCount={activeQuery.data?.pages.length ?? 0} firstPage={activeQuery.data?.pageParams[0] === '' && activeQuery.data.pages.length === 1} hasNextPage={Boolean(activeQuery.hasNextPage)} loading={activeQuery.isFetching} refreshing={activeQuery.isPlaceholderData} nextPageError={collection.nextPageError} onNext={() => void collection.loadNextPage()} onRestart={() => void queryClient.resetQueries({ queryKey: collection.queryKey })} /> : null}
             </div>
           </QueryState>
         </SelectionGate>
       </div>
+      <ConfirmDialog
+        open={deleteTargets !== null && deleteTargets.length > 0}
+        severity="danger"
+        title={`Delete ${deleteTargets?.length ?? 0} ${configKind}${(deleteTargets?.length ?? 0) === 1 ? '' : 's'}`}
+        description={`Each ${configKind} deletion is authorized and re-validated by Kubernetes individually before it executes.`}
+        resources={(deleteTargets ?? []).map((item) => { const value = configMeta(item); return { kind: configKind, namespace: value.namespace, name: value.name } })}
+        consequenceNote={`Deleted ${configKind}s are gone for good; workloads that reference them may fail to start or mount. This action cannot be undone.`}
+        confirmLabel="Delete selected"
+        pendingLabel="Deleting…"
+        pending={bulkDelete.isPending}
+        onConfirm={() => { if (canBulkDelete && !bulkDelete.isPending) bulkDelete.mutate() }}
+        onCancel={() => setDeleteTargets(null)}
+      />
     </ResourcePage>
   )
 }

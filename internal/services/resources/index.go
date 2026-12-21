@@ -20,7 +20,12 @@ type IndexedResource struct {
 	Kind      string `json:"kind"`
 	Namespace string `json:"namespace"`
 	Name      string `json:"name"`
-	Status    string `json:"status,omitempty"`
+	// UID distinguishes a recreated object (same namespace/name, new UID) from
+	// the one a reference points at. Additive to the existing JSON contract.
+	UID    string `json:"uid,omitempty"`
+	Status string `json:"status,omitempty"`
+	// Inventory-only attention reason for Pods (for example CrashLoopBackOff).
+	Reason string `json:"reason,omitempty"`
 }
 
 type NamespaceIndexCounts struct {
@@ -41,6 +46,39 @@ type LocalIndexSnapshot struct {
 	ConfigMaps     []ConfigMapListDTO         `json:"-"`
 	PVCs           []PersistentVolumeClaimDTO `json:"-"`
 	Events         []EventDTO                 `json:"-"`
+	// PVs holds supplemental PersistentVolumes collected beyond the cache by the
+	// async Environment collection (S1). Empty for synchronous local runs.
+	PVs []PersistentVolumeDTO `json:"-"`
+	// PDBs holds supplemental PodDisruptionBudgets collected for E2. Empty for
+	// synchronous local runs.
+	PDBs []PodDisruptionBudgetDTO `json:"-"`
+	// HPAs holds supplemental HorizontalPodAutoscalers collected for W5. Empty for
+	// synchronous local runs.
+	HPAs []HorizontalPodAutoscalerDTO `json:"-"`
+	// Ingresses retains cached Ingresses for the N3 backend-resolution rule.
+	Ingresses []IngressDTO `json:"-"`
+	// Gateways holds supplemental Gateway API resources collected for N3. Empty
+	// for synchronous local runs.
+	Gateways []GatewayDTO `json:"-"`
+	// ResourceQuotas holds supplemental ResourceQuotas collected for E2. Empty for
+	// synchronous local runs.
+	ResourceQuotas []ResourceQuotaDTO `json:"-"`
+	// Namespaces holds supplemental namespaces collected for E2. Empty for
+	// synchronous local runs.
+	Namespaces []NamespaceDTO `json:"-"`
+	// HTTPRoutes holds supplemental HTTPRoutes collected for N3. Empty for
+	// synchronous local runs.
+	HTTPRoutes []GatewayDTO `json:"-"`
+	// IngressTLSSecrets holds internal-only Ingress TLS secret references collected
+	// by the async Environment collection (C1/C2). In-memory only: never serialized
+	// to the API nor carried through the cache JSON clone (DoNotExposeTLSSecret).
+	IngressTLSSecrets []TLSSecretRef `json:"-"`
+	// GatewayTLSSecrets holds internal-only Gateway listener TLS certificateRefs
+	// collected by the async Environment collection (C1/C2). In-memory only.
+	GatewayTLSSecrets []TLSSecretRef `json:"-"`
+	// NodePressures holds internal-only Node pressure conditions collected ONLY
+	// when expressly authorized (E2). In-memory only; never in the public DTO.
+	NodePressures []NodePressure `json:"-"`
 }
 
 type Investigation struct {
@@ -184,26 +222,27 @@ func (index *LocalIndexSnapshot) addObject(object TopicObject) {
 	switch value := object.(type) {
 	case PodDTO:
 		index.Pods = append(index.Pods, value)
-		index.Resources = append(index.Resources, IndexedResource{Kind: "Pod", Namespace: value.Namespace, Name: value.Name, Status: value.Status})
+		index.Resources = append(index.Resources, IndexedResource{Kind: "Pod", Namespace: value.Namespace, Name: value.Name, UID: value.UID, Status: value.Status})
 	case WorkloadDTO:
 		index.Workloads = append(index.Workloads, value)
-		index.Resources = append(index.Resources, IndexedResource{APIGroup: workloadAPIGroup(value.Kind), Kind: value.Kind, Namespace: value.Namespace, Name: value.Name, Status: string(value.Status)})
+		index.Resources = append(index.Resources, IndexedResource{APIGroup: workloadAPIGroup(value.Kind), Kind: value.Kind, Namespace: value.Namespace, Name: value.Name, UID: value.UID, Status: string(value.Status)})
 	case ServiceDTO:
 		index.Services = append(index.Services, value)
-		index.Resources = append(index.Resources, IndexedResource{Kind: "Service", Namespace: value.Namespace, Name: value.Name})
+		index.Resources = append(index.Resources, IndexedResource{Kind: "Service", Namespace: value.Namespace, Name: value.Name, UID: value.UID})
 	case EndpointSliceDTO:
 		index.EndpointSlices = append(index.EndpointSlices, value)
-		index.Resources = append(index.Resources, IndexedResource{APIGroup: "discovery.k8s.io", Kind: "EndpointSlice", Namespace: value.Namespace, Name: value.Name})
+		index.Resources = append(index.Resources, IndexedResource{APIGroup: "discovery.k8s.io", Kind: "EndpointSlice", Namespace: value.Namespace, Name: value.Name, UID: value.UID})
 	case ConfigMapListDTO:
 		index.ConfigMaps = append(index.ConfigMaps, value)
-		index.Resources = append(index.Resources, IndexedResource{Kind: "ConfigMap", Namespace: value.Namespace, Name: value.Name})
+		index.Resources = append(index.Resources, IndexedResource{Kind: "ConfigMap", Namespace: value.Namespace, Name: value.Name, UID: value.UID})
 	case PersistentVolumeClaimDTO:
 		index.PVCs = append(index.PVCs, value)
-		index.Resources = append(index.Resources, IndexedResource{Kind: "PersistentVolumeClaim", Namespace: value.Namespace, Name: value.Name, Status: value.Status})
+		index.Resources = append(index.Resources, IndexedResource{Kind: "PersistentVolumeClaim", Namespace: value.Namespace, Name: value.Name, UID: value.UID, Status: value.Status})
 	case EventDTO:
 		index.Events = append(index.Events, value)
-		index.Resources = append(index.Resources, IndexedResource{Kind: "Event", Namespace: value.Namespace, Name: value.Name, Status: value.Type})
+		index.Resources = append(index.Resources, IndexedResource{Kind: "Event", Namespace: value.Namespace, Name: value.Name, UID: value.UID, Status: value.Type})
 	case IngressDTO:
+		index.Ingresses = append(index.Ingresses, value)
 		index.Resources = append(index.Resources, IndexedResource{APIGroup: "networking.k8s.io", Kind: "Ingress", Namespace: value.Namespace, Name: value.Name})
 	}
 }
@@ -298,11 +337,11 @@ func (index LocalIndexSnapshot) Investigate(kind, namespace, name string) Invest
 		}
 	}
 	for _, pod := range pods {
-		result.Pods = append(result.Pods, IndexedResource{Kind: "Pod", Namespace: pod.Namespace, Name: pod.Name, Status: pod.Status})
+		result.Pods = append(result.Pods, IndexedResource{Kind: "Pod", Namespace: pod.Namespace, Name: pod.Name, UID: pod.UID, Status: pod.Status, Reason: pod.Reason})
 	}
 	for _, service := range index.Services {
 		if service.Namespace == namespace && anyPodMatches(service.Selector, pods) {
-			result.Services = append(result.Services, IndexedResource{Kind: "Service", Namespace: namespace, Name: service.Name})
+			result.Services = append(result.Services, IndexedResource{Kind: "Service", Namespace: namespace, Name: service.Name, UID: service.UID})
 		}
 	}
 	serviceNames := make(map[string]struct{})
@@ -312,31 +351,46 @@ func (index LocalIndexSnapshot) Investigate(kind, namespace, name string) Invest
 	for _, slice := range index.EndpointSlices {
 		if slice.Namespace == namespace {
 			if _, ok := serviceNames[slice.ServiceName]; ok {
-				result.EndpointSlices = append(result.EndpointSlices, IndexedResource{APIGroup: "discovery.k8s.io", Kind: "EndpointSlice", Namespace: namespace, Name: slice.Name})
+				result.EndpointSlices = append(result.EndpointSlices, IndexedResource{APIGroup: "discovery.k8s.io", Kind: "EndpointSlice", Namespace: namespace, Name: slice.Name, UID: slice.UID})
 			}
 		}
 	}
 	for _, config := range index.ConfigMaps {
 		if config.Namespace == namespace {
 			if _, ok := configNames[config.Name]; ok {
-				result.ConfigMaps = append(result.ConfigMaps, IndexedResource{Kind: "ConfigMap", Namespace: namespace, Name: config.Name})
+				result.ConfigMaps = append(result.ConfigMaps, IndexedResource{Kind: "ConfigMap", Namespace: namespace, Name: config.Name, UID: config.UID})
 			}
 		}
 	}
 	for _, pvc := range index.PVCs {
 		if pvc.Namespace == namespace {
 			if _, ok := pvcNames[pvc.Name]; ok {
-				result.PVCs = append(result.PVCs, IndexedResource{Kind: "PersistentVolumeClaim", Namespace: namespace, Name: pvc.Name, Status: pvc.Status})
+				result.PVCs = append(result.PVCs, IndexedResource{Kind: "PersistentVolumeClaim", Namespace: namespace, Name: pvc.Name, UID: pvc.UID, Status: pvc.Status})
 			}
 		}
 	}
 	podNames := make(map[string]struct{})
+	podUIDs := make(map[string]struct{})
 	for _, pod := range pods {
 		podNames[pod.Name] = struct{}{}
+		if pod.UID != "" {
+			podUIDs[pod.UID] = struct{}{}
+		}
 	}
 	for _, event := range index.Events {
-		if event.Namespace == namespace && ((strings.EqualFold(event.ObjectKind, kind) && event.ObjectName == name) || strings.EqualFold(event.ObjectKind, "Pod") && containsName(podNames, event.ObjectName)) {
-			result.Events = append(result.Events, IndexedResource{Kind: "Event", Namespace: namespace, Name: event.Name, Status: event.Reason})
+		if event.Namespace != namespace {
+			continue
+		}
+		var matches bool
+		if event.ObjectUID != "" {
+			// Associate by involved-object UID so a recycled name never pulls
+			// events that belong to a different object.
+			matches = event.ObjectUID == result.Target.UID || containsName(podUIDs, event.ObjectUID)
+		} else {
+			matches = (strings.EqualFold(event.ObjectKind, kind) && event.ObjectName == name) || strings.EqualFold(event.ObjectKind, "Pod") && containsName(podNames, event.ObjectName)
+		}
+		if matches {
+			result.Events = append(result.Events, IndexedResource{Kind: "Event", Namespace: namespace, Name: event.Name, UID: event.UID, Status: event.Reason})
 		}
 	}
 	return result
@@ -345,18 +399,24 @@ func (index LocalIndexSnapshot) Investigate(kind, namespace, name string) Invest
 func (result *Investigation) followOwner(workloads []WorkloadDTO, namespace string, owner *OwnerDTO) {
 	seen := make(map[string]struct{})
 	for owner != nil && len(result.OwnerChain) < 8 {
-		key := strings.ToLower(owner.Kind) + "\x00" + owner.Name
+		key := strings.ToLower(owner.Kind) + "\x00" + owner.Name + "\x00" + owner.UID
 		if _, ok := seen[key]; ok {
 			break
 		}
 		seen[key] = struct{}{}
-		result.OwnerChain = append(result.OwnerChain, IndexedResource{APIGroup: workloadAPIGroup(owner.Kind), Kind: owner.Kind, Namespace: namespace, Name: owner.Name})
+		result.OwnerChain = append(result.OwnerChain, IndexedResource{APIGroup: workloadAPIGroup(owner.Kind), Kind: owner.Kind, Namespace: namespace, Name: owner.Name, UID: owner.UID})
 		var next *OwnerDTO
 		for _, workload := range workloads {
-			if workload.Namespace == namespace && strings.EqualFold(workload.Kind, owner.Kind) && workload.Name == owner.Name {
-				next = workload.Owner
-				break
+			if workload.Namespace != namespace || !strings.EqualFold(workload.Kind, owner.Kind) || workload.Name != owner.Name {
+				continue
 			}
+			// A reference carrying a UID must resolve to that exact object; a
+			// workload recreated under the same name is a different owner.
+			if owner.UID != "" && workload.UID != owner.UID {
+				continue
+			}
+			next = workload.Owner
+			break
 		}
 		owner = next
 	}

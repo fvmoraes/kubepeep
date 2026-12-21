@@ -1,6 +1,7 @@
 import { useAutoRefreshQueryOptions } from './resource/AutoRefreshProvider'
 import { useQuery } from '@tanstack/react-query'
 import { useMemo, useState } from 'react'
+import { useSearchParams } from 'react-router'
 
 import { getStatus, type Capability, type CapabilityDecision, type CapabilityMatrix } from '../api/client'
 import { getBatchedPermissions } from '../permissions/batchedPermissions'
@@ -29,7 +30,10 @@ function decisionBadgeVariant(decision: CapabilityDecision) {
 }
 
 export function PermissionsMatrixView({ matrix, columnVisibility }: { matrix: CapabilityMatrix; columnVisibility?: ColumnVisibilityState }) {
-  const [search, setSearch] = useState('')
+  const [searchParams] = useSearchParams()
+  // Item 06: a denial elsewhere deep-links here with the capability search so
+  // the operator lands on the exact decision instead of scanning the matrix.
+  const [search, setSearch] = useState(() => searchParams.get('capabilitySearch') ?? '')
   const columns = useMemo(() => [
     {
       key: 'capability',

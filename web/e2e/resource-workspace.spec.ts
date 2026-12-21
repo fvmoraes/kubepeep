@@ -966,7 +966,9 @@ for (const example of inventoryExamples) {
     await expect(table).toBeVisible()
     await table.getByRole('checkbox', { name: 'Select all loaded rows' }).check()
     await expect(page.getByRole('toolbar', { name: 'Bulk actions' })).toContainText('1 selected')
-    await expect(page.getByRole('button', { name: 'Delete selected' })).toHaveCount(0)
+    // ConfigMaps/Secrets gained bulk delete; other inventory pages stay read-only.
+    const deletable = example.api === 'configmaps' || example.api === 'secrets'
+    await expect(page.getByRole('button', { name: 'Delete selected' })).toHaveCount(deletable ? 1 : 0)
     await page.getByRole('button', { name: 'Clear selection' }).click()
     const inventory = page.locator('.resource-collection')
     const initial = (await inventory.boundingBox())!

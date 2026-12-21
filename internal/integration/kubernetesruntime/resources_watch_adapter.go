@@ -19,6 +19,8 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	kwatch "k8s.io/apimachinery/pkg/watch"
 
+	"github.com/fvmoraes/kubepeep/internal/throttle"
+
 	"github.com/fvmoraes/kubepeep/internal/services/namespaces"
 	"github.com/fvmoraes/kubepeep/internal/services/resources"
 )
@@ -108,7 +110,15 @@ func (port *resourceWatchPort) ListProgress(ctx context.Context, key resources.W
 	return port.list(ctx, key, emit)
 }
 
+// watchListContext marks the initial watch snapshot fan-out as background
+// work on the shared unary token bucket: it must never delay the interactive
+// collection path that commits the first page (incident PH3-1500).
+func watchListContext(ctx context.Context) context.Context {
+	return throttle.WithThrottleClass(ctx, throttle.Background)
+}
+
 func (port *resourceWatchPort) list(ctx context.Context, key resources.WatchKey, emit func([]resources.TopicObject) bool) (resources.WatchSnapshot, error) {
+	ctx = watchListContext(ctx)
 	binding, err := port.binding(key.Generation)
 	if err != nil {
 		return resources.WatchSnapshot{}, err
