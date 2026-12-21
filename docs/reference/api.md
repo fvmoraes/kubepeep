@@ -945,6 +945,8 @@ Allowlist completa do MVP (`group=""` significa core):
 | `nodes.list` | `""` | nodes | list | cluster / vazio |
 | `nodes.get` | `""` | nodes | get | cluster / target |
 | `metrics.pods.list` | `metrics.k8s.io` | pods | list | namespace / vazio |
+| `vulnerabilityreports.list` | `aquasecurity.github.io` | vulnerabilityreports | list | namespace / vazio |
+| `vulnerabilityreports.get` | `aquasecurity.github.io` | vulnerabilityreports | get | namespace / target |
 
 O backend separa `resource` e `subresource` no `Capability`; a barra da tabela é
 somente notação compacta. Namespace fora do scope, ID/nome inválido, parâmetro

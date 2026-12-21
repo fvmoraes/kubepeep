@@ -142,6 +142,8 @@ var baseCapabilityAllowlist = [...]CapabilitySpec{
 	{ID: "endpoints.list", Resource: "endpoints", Verb: "list", Scope: ScopeNamespace, ResourceNamePolicy: ResourceNameEmpty},
 	{ID: "endpoints.get", Resource: "endpoints", Verb: "get", Scope: ScopeNamespace, ResourceNamePolicy: ResourceNameTarget},
 	{ID: "metrics.pods.list", APIGroup: "metrics.k8s.io", Resource: "pods", Verb: "list", Scope: ScopeNamespace, ResourceNamePolicy: ResourceNameEmpty},
+	{ID: "vulnerabilityreports.list", APIGroup: "aquasecurity.github.io", Resource: "vulnerabilityreports", Verb: "list", Scope: ScopeNamespace, ResourceNamePolicy: ResourceNameEmpty},
+	{ID: "vulnerabilityreports.get", APIGroup: "aquasecurity.github.io", Resource: "vulnerabilityreports", Verb: "get", Scope: ScopeNamespace, ResourceNamePolicy: ResourceNameTarget},
 }
 
 var capabilityAllowlist = func() []CapabilitySpec {

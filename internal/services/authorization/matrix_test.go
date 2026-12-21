@@ -53,6 +53,7 @@ func TestAllowlistExactlyMatchesDocumentedMVPIDs(t *testing.T) {
 		"networkpolicies.list", "networkpolicies.get",
 		"endpoints.list", "endpoints.get",
 		"metrics.pods.list",
+		"vulnerabilityreports.list", "vulnerabilityreports.get",
 	}
 	for _, resource := range resourcecatalog.All() {
 		want = append(want, resource.UpdateCapability())
