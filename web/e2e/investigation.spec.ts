@@ -68,3 +68,45 @@ test('Environment collection cancel retains a non-exportable partial summary', a
 	await expect(section).toContainText('not exportable')
 	await expect(section.getByRole('button', { name: 'Cancel investigation' })).toBeDisabled()
 })
+
+test('Environment investigation is keyboard operable with a polite live status and text badges', async ({ page }) => {
+	await page.goto('/')
+	const section = page.getByRole('region', { name: 'Environment investigation' })
+	const start = section.getByRole('button', { name: 'Start investigation' })
+	await start.focus()
+	await expect(start).toBeFocused()
+	await page.keyboard.press('Enter')
+	const status = section.getByRole('status')
+	await expect(status).toHaveAttribute('aria-live', 'polite')
+	await expect(status).toContainText('1 of 2 checked')
+	await expect(section).toContainText('Complete', { timeout: 10_000 })
+	// Certainty/impact badges carry text, never color alone.
+	await expect(section.getByText('Confirmed', { exact: true })).toBeVisible()
+	await expect(section.getByText('Warning', { exact: true })).toBeVisible()
+	// Findings are grouped under labelled domain sections with semantic lists.
+	await expect(section.getByRole('region', { name: 'Config findings' })).toBeVisible()
+})
+
+for (const width of [360, 768, 1280]) {
+	test(`Environment investigation has no horizontal overflow at ${width}px`, async ({ page }) => {
+		await page.setViewportSize({ width, height: 800 })
+		await page.goto('/')
+		const section = page.getByRole('region', { name: 'Environment investigation' })
+		await section.getByRole('button', { name: 'Start investigation' }).click()
+		await expect(section).toContainText('Complete', { timeout: 10_000 })
+		const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)
+		expect(overflow).toBeLessThanOrEqual(0)
+	})
+}
+
+test('Environment investigation respects reduced motion', async ({ page }) => {
+	await page.emulateMedia({ reducedMotion: 'reduce' })
+	await page.goto('/')
+	const section = page.getByRole('region', { name: 'Environment investigation' })
+	const start = section.getByRole('button', { name: 'Start investigation' })
+	// The global reduced-motion rule collapses transitions/animations to ~0.
+	const duration = await start.evaluate(el => getComputedStyle(el).transitionDuration)
+	expect(parseFloat(duration)).toBeLessThan(0.01)
+	await start.click()
+	await expect(section).toContainText('Complete', { timeout: 10_000 })
+})
