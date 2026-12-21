@@ -7,6 +7,20 @@ versions follow [Semantic Versioning](https://semver.org/) **without the `v`
 prefix** (official tags: `1.4.2`, `1.4.3`, …), and entries are generated
 automatically from Conventional Commits by `.github/workflows/release.yml`.
 
+## [0.14.2] - 2026-12-21
+
+## Changed
+- Merge pull request #64 from fvmoraes/feat/image-cves-trivy
+- Add a Pods CVE column (fixable HIGH orange/CRITICAL yellow) and a Security CVEs verification window
+- Read trivy-operator image VulnerabilityReports (fixable HIGH/CRITICAL only) with not-collected vs zero state
+
+## Download
+
+Permanently-updated links: https://github.com/fvmoraes/kubepeep/blob/main/docs/download.md
+
+## Full Changelog
+**Full Changelog**: https://github.com/fvmoraes/kubepeep/compare/0.14.1...0.14.2
+
 ## [0.14.1] - 2026-12-21
 
 ## Changed
@@ -995,3 +1009,4 @@ Permanently-updated links: https://github.com/fvmoraes/kubepeep/blob/main/docs/d
 [0.13.2]: https://github.com/fvmoraes/kubepeep/releases/tag/0.13.2
 [0.14.0]: https://github.com/fvmoraes/kubepeep/releases/tag/0.14.0
 [0.14.1]: https://github.com/fvmoraes/kubepeep/releases/tag/0.14.1
+[0.14.2]: https://github.com/fvmoraes/kubepeep/releases/tag/0.14.2
