@@ -178,14 +178,18 @@ def exercise_collection(client: Client, status: dict) -> None:
 
 
 def verify_audit_readonly(audit_log: pathlib.Path, identity: str) -> None:
-    """Prove the collection performed zero Kubernetes writes for the identity.
+    """Prove the collection performed zero Kubernetes mutations for the identity.
 
     The audit policy logs write verbs (create/update/patch/delete) at Metadata
-    level and drops reads. Any audit entry for the product identity therefore
-    indicates a mutation; finding none proves the collection is read-only.
+    level and drops reads. Authorization/authentication reviews (SSAR, token
+    reviews, etc.) are created via the API but do not mutate cluster state; the
+    plan explicitly separates them, so they are excluded. Any remaining write
+    entry for the product identity indicates a real mutation; finding none proves
+    the collection is read-only.
     """
     if not audit_log.is_file():
         raise E2EFailure(f"audit log not found: {audit_log}")
+    reviews = {"selfsubjectaccessreviews", "selfsubjectrulesreviews", "subjectaccessreviews", "tokenreviews", "localsubjectaccessreviews"}
     writes = 0
     for line in audit_log.read_text().splitlines():
         if not line.strip():
@@ -196,11 +200,12 @@ def verify_audit_readonly(audit_log: pathlib.Path, identity: str) -> None:
             continue
         user = event.get("user", {}).get("username", "")
         verb = event.get("verb", "")
-        if user == identity and verb in {"create", "update", "patch", "delete", "deletecollection"}:
+        resource = event.get("objectRef", {}).get("resource", "")
+        if user == identity and verb in {"create", "update", "patch", "delete", "deletecollection"} and resource not in reviews:
             writes += 1
     if writes:
-        raise E2EFailure(f"collection performed {writes} Kubernetes writes for {identity}; it must be read-only")
-    print(f"kind-phase5: ok: audit log shows zero write verbs for {identity} (read-only proven)")
+        raise E2EFailure(f"collection performed {writes} Kubernetes mutations for {identity}; it must be read-only")
+    print(f"kind-phase5: ok: audit log shows zero non-review mutations for {identity} (read-only proven)")
 
 
 def main() -> int:
