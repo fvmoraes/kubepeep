@@ -48,3 +48,14 @@ id = "generic-api-key"
     paths = [
       '''^\.agents/skills/golang-security/references/secrets\.md$''',
     ]
+
+    [[rules.allowlists]]
+    description = "Fictitious credential-leak canary in the aisettings tests; never a real key"
+    condition = "AND"
+    regexTarget = "secret"
+    regexes = [
+      '''^sk-canary-secret-0123456789$''',
+    ]
+    paths = [
+      '''^internal/services/aisettings/service_test\.go$''',
+    ]
