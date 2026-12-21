@@ -312,6 +312,48 @@ describe('read-only resource pages', () => {
     streamController?.close()
   })
 
+  it('bulk-deletes selected ConfigMaps through a confirmation dialog with per-item authorization', async () => {
+    const deleted: string[] = []
+    const yamlDoc = (name: string) => ['apiVersion: v1', 'kind: ConfigMap', 'metadata:', `  name: ${name}`, '  namespace: payments', `  uid: uid-${name}`, '  resourceVersion: "9"', 'data:', '  k: v'].join('\n')
+    vi.stubGlobal('fetch', vi.fn((input: string | URL | Request, init?: RequestInit) => {
+      const path = String(input)
+      if (path === '/api/v1/status') return Promise.resolve(json(selectedStatus()))
+      if (path === '/api/v1/preferences') return Promise.resolve(json(preferences()))
+      if (path === '/api/v1/namespace-scopes/7') return Promise.resolve(json({ namespaces: ['payments'] }))
+      if (path === '/api/v1/session') return Promise.resolve(json({ csrfToken: 'csrf', generation, origin: 'http://127.0.0.1:2748', expiresAt: '2026-09-12T12:00:00Z' }))
+      if (path.startsWith('/api/v1/configmaps?')) return Promise.resolve(json([
+        { namespace: 'payments', name: 'a', uid: 'uid-a', creationTimestamp: '2026-09-21T12:00:00Z' },
+        { namespace: 'payments', name: 'b', uid: 'uid-b', creationTimestamp: '2026-09-21T12:00:00Z' },
+      ], page()))
+      if (path.startsWith('/api/v1/permissions')) return Promise.resolve(json({ generation, complete: true, truncated: false, errors: [], decisions: [
+        { capabilityId: 'configmaps.delete', namespace: 'payments', resourceName: 'a', decision: 'allowed' },
+        { capabilityId: 'configmaps.delete', namespace: 'payments', resourceName: 'b', decision: 'allowed' },
+      ] }))
+      if (path.endsWith('/yaml') && init?.method !== 'DELETE') return Promise.resolve(json({ yaml: yamlDoc(path.includes('/a/') ? 'a' : 'b'), kind: 'ConfigMap', updateCapability: 'yaml.configmaps.update', generation }))
+      if (path.startsWith('/api/v1/resources/configmaps/payments/') && init?.method === 'DELETE') {
+        deleted.push(path)
+        const body = JSON.parse(String(init?.body))
+        expect(body).toMatchObject({ confirmed: true, action: 'deleteResource', consequenceCode: 'DELETE_RESOURCE', expectedUid: expect.any(String), expectedResourceVersion: '9' })
+        return Promise.resolve(json({ accepted: true }))
+      }
+      throw new Error(`Unexpected request: ${path}`)
+    }))
+    renderPage(<Routes><Route path="/config/:tab" element={<ConfigPage />} /></Routes>, ['/config/configmaps'])
+    await screen.findByRole('button', { name: 'Open ConfigMap a in payments' })
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Select row payments/a' }))
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Select row payments/b' }))
+    const deleteButton = await screen.findByRole('button', { name: 'Delete selected' })
+    await waitFor(() => expect(deleteButton).toBeEnabled())
+    fireEvent.click(deleteButton)
+    const dialog = await screen.findByRole('alertdialog', { name: 'Delete 2 ConfigMaps' })
+    expect(within(dialog).getAllByText(/ns payments/).length).toBe(2)
+    fireEvent.click(within(dialog).getByRole('checkbox'))
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Delete selected' }))
+    await waitFor(() => expect(deleted.length).toBe(2))
+    expect(deleted.some((path) => path.endsWith('/a'))).toBe(true)
+    expect(deleted.some((path) => path.endsWith('/b'))).toBe(true)
+  })
+
   it('keeps hidden Storage columns in the chooser so they can be restored', async () => {
     const storedPreferences = {
       ...preferences(),

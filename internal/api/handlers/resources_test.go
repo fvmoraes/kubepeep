@@ -393,6 +393,12 @@ func TestResourceAllowedMethodsMergeReadAndDelete(t *testing.T) {
 	if allow, known = allowedMethods("/api/v1/secrets/default/name/yaml"); known || allow != "" {
 		t.Fatalf("secret YAML unexpectedly reserved: allow=%q known=%v", allow, known)
 	}
+	if allow, known := allowedMethods("/api/v1/resources/configmaps/payments/settings"); !known || allow != "DELETE" {
+		t.Fatalf("configmap delete allow=%q known=%v", allow, known)
+	}
+	if allow, known := allowedMethods("/api/v1/resources/secrets/payments/creds"); !known || allow != "DELETE" {
+		t.Fatalf("secret delete allow=%q known=%v", allow, known)
+	}
 }
 
 func (stub *resourceServiceStub) listNodes(options resourcecore.ListOptions) (resourcecore.ListResult[resourcecore.NodeDTO], error) {

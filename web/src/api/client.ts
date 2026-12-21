@@ -969,6 +969,10 @@ export function deleteWorkload(kind: string, namespace: string, name: string, bo
   return mutation<import('./types').ActionAccepted>(`/api/v1/workloads/${resourcePath(kind)}/${resourcePath(namespace)}/${resourcePath(name)}`, 'DELETE', body, csrfToken, signal)
 }
 
+export function deleteResource(collection: string, namespace: string, name: string, body: import('./types').ResourceDeleteRequest, csrfToken: string, signal?: AbortSignal): Promise<import('./types').ActionAccepted> {
+  return mutation<import('./types').ActionAccepted>(`/api/v1/resources/${resourcePath(collection)}/${resourcePath(namespace)}/${resourcePath(name)}`, 'DELETE', body, csrfToken, signal)
+}
+
 export function updateCronJobSuspend(namespace: string, name: string, body: CronJobSuspendActionRequest, csrfToken: string, signal?: AbortSignal): Promise<import('./types').ActionAccepted> {
   return mutation<import('./types').ActionAccepted>(`/api/v1/workloads/cronjobs/${resourcePath(namespace)}/${resourcePath(name)}/suspend`, 'PUT', body, csrfToken, signal)
 }

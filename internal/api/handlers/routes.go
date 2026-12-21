@@ -236,6 +236,7 @@ func Register(applicationRouter *router.Router, dependencies Dependencies) {
 		if dependencies.Actions != nil {
 			apiRouter.GET("/resources/{collection}/{namespace}/{name}/yaml", actions.ResourceYAML)
 			apiRouter.PUT("/resources/{collection}/{namespace}/{name}/yaml", actions.ResourceYAML)
+			apiRouter.DELETE("/resources/{collection}/{namespace}/{name}", actions.ResourceDelete)
 			apiRouter.GET("/resources/{collection}/{name}/yaml", actions.ResourceYAML)
 			apiRouter.PUT("/resources/{collection}/{name}/yaml", actions.ResourceYAML)
 			apiRouter.POST("/workloads/{kind}/{namespace}/{name}/restart", actions.Restart)
@@ -415,6 +416,8 @@ func resourceAllowedMethods(path string) (string, bool) {
 	switch {
 	case (len(parts) == 4 || len(parts) == 5) && parts[0] == "resources" && parts[len(parts)-1] == "yaml":
 		return "GET, HEAD", true
+	case len(parts) == 4 && parts[0] == "resources" && (parts[1] == "configmaps" || parts[1] == "secrets") && parts[3] != "yaml":
+		return "DELETE", true
 	case len(parts) == 4 && parts[0] == "workloads":
 		return "GET, HEAD", true
 	case len(parts) == 5 && parts[0] == "workloads" && parts[1] == "deployments" && parts[4] == "history":

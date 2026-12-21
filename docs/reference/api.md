@@ -938,8 +938,10 @@ Allowlist completa do MVP (`group=""` significa core):
 | `configmaps.list` | `""` | configmaps | list | namespace / vazio |
 | `configmaps.get` | `""` | configmaps | get | namespace / target |
 | `configmaps.watch` | `""` | configmaps | watch | namespace / vazio |
+| `configmaps.delete` | `""` | configmaps | delete | namespace / target |
 | `secrets.list` | `""` | secrets | list | namespace / vazio |
 | `secrets.get` | `""` | secrets | get | namespace / target |
+| `secrets.delete` | `""` | secrets | delete | namespace / target |
 | `nodes.list` | `""` | nodes | list | cluster / vazio |
 | `nodes.get` | `""` | nodes | get | cluster / target |
 | `metrics.pods.list` | `metrics.k8s.io` | pods | list | namespace / vazio |

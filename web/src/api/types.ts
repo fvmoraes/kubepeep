@@ -1351,7 +1351,7 @@ export interface ActionTarget {
   clusterProfileId: number
   context: string
   namespace: string
-  kind: ActionWorkloadKind | 'Pod' | 'Service'
+  kind: ActionWorkloadKind | 'Pod' | 'Service' | 'Secret' | 'ConfigMap'
   name: string
 }
 
@@ -1404,6 +1404,13 @@ export interface PodDeleteActionRequest extends ConfirmedAction {
 
 export interface WorkloadDeleteActionRequest extends ConfirmedAction {
   action: 'deleteWorkload'
+  consequenceCode: 'DELETE_RESOURCE'
+  expectedUid: string
+  expectedResourceVersion: string
+}
+
+export interface ResourceDeleteRequest extends ConfirmedAction {
+  action: 'deleteResource'
   consequenceCode: 'DELETE_RESOURCE'
   expectedUid: string
   expectedResourceVersion: string

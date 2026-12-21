@@ -7,6 +7,7 @@ import type { HelmRelease } from '../../api/types'
 import { useAutoRefreshQueryOptions } from '../resource/AutoRefreshProvider'
 import { LoadingState } from '../ui/LoadingState'
 import { DataEntries, SecretData, WorkloadEnvironment } from './WorkloadData'
+import { EditableDataEntries } from './DataValueEditor'
 import { relatedResources } from './relatedResources'
 import { PodMetrics, WorkloadMetrics } from './WorkloadMetrics'
 import { PodHistory } from './PodHistory'
@@ -722,7 +723,7 @@ export function ResourceWorkspacePanel() {
         </div>
       )
     }
-    if (tab === 'data' && activeEntry.collection === 'secrets' && generation && activeEntry.namespace) return <SecretData key={entryKey} namespace={activeEntry.namespace} name={activeEntry.name} generation={generation} />
+    if (tab === 'data' && activeEntry.collection === 'secrets' && generation && activeEntry.namespace) return <SecretData key={entryKey} namespace={activeEntry.namespace} name={activeEntry.name} generation={generation} selection={selection ?? undefined} />
     if (tab === 'overview') {
       if (detail.isPending || detail.isError || !detail.data) return detailFallback()
       const data = detail.data
@@ -825,8 +826,12 @@ export function ResourceWorkspacePanel() {
       if (detail.data?.type === 'pod') return <WorkloadEnvironment containers={[...detail.data.data.containers, ...detail.data.data.initContainers, ...detail.data.data.ephemeralContainers].map((container) => container.spec)} namespace={activeEntry.namespace!} onOpen={openRef} />
       if (detail.data?.type === 'workload') return <WorkloadEnvironment containers={detail.data.data.containers} namespace={activeEntry.namespace!} onOpen={openRef} />
       if (detail.data?.type === 'other') {
-        const data = detail.data.data as { entries?: Array<{ key: string; encoding: 'utf-8' | 'base64'; value: string; truncated: boolean }> }
-        return <DataEntries entries={data.entries ?? []} />
+        const data = detail.data.data as { entries?: Array<{ key: string; field?: 'data' | 'binaryData'; encoding: 'utf-8' | 'base64'; value: string; truncated: boolean }> }
+        const entries = data.entries ?? []
+        if (selection && activeEntry.namespace) {
+          return <EditableDataEntries entries={entries} collection={activeEntry.collection} namespace={activeEntry.namespace} name={activeEntry.name} selection={selection} onChanged={() => void detail.refetch()} />
+        }
+        return <DataEntries entries={entries} />
       }
       return detailFallback()
     }
