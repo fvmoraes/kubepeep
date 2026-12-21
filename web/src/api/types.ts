@@ -1523,3 +1523,21 @@ export interface HelmMutation {
  values?: string
  revision?: number
 }
+
+// AI investigation settings (5E). The credential state never reveals the key.
+export type AICredentialState = 'Unavailable' | 'SessionOnly' | 'Configured'
+export interface AIConsent {
+ provider: string
+ policyVersion: string
+ acceptedAt: string
+}
+export interface AISettingsStatus {
+ enabled: boolean
+ consent: AIConsent | null
+ credentialState: AICredentialState
+ pendingRemovals: number
+}
+export interface AICredentialResult {
+ state: AICredentialState
+ removalPending: boolean
+}

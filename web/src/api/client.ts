@@ -1,5 +1,7 @@
 import type {
 APIErrorPayload,
+AICredentialResult,
+AISettingsStatus,
 CapabilityMatrix,
 ClusterProfile,
 CollectionResult,
@@ -576,6 +578,41 @@ export function getInvestigationRun(id: string, signal?: AbortSignal): Promise<D
 // recovers bytes already sent.
 export function cancelInvestigation(id: string, csrfToken: string, signal?: AbortSignal): Promise<DiagnosticRun> {
 	return mutation<DiagnosticRun>(`/api/v1/investigations/${encodeURIComponent(id)}/cancel`, 'POST', {}, csrfToken, signal)
+}
+
+// AI investigation settings (5E). Responses carry states and consent metadata
+// only; a credential travels solely in the request body to the local core and
+// is never echoed, cached or stored by the client.
+export function getAISettings(signal?: AbortSignal): Promise<AISettingsStatus> {
+	return request<AISettingsStatus>('/api/v1/ai-settings', { method: 'GET', signal })
+}
+
+export function enableAISettings(provider: string, policyVersion: string, csrfToken: string, signal?: AbortSignal): Promise<AISettingsStatus> {
+	return mutation<AISettingsStatus>('/api/v1/ai-settings/enable', 'POST', { provider, policyVersion, accepted: true }, csrfToken, signal)
+}
+
+export function disableAISettings(csrfToken: string, signal?: AbortSignal): Promise<AISettingsStatus> {
+	return mutation<AISettingsStatus>('/api/v1/ai-settings/disable', 'POST', {}, csrfToken, signal)
+}
+
+export function consentAIMemoryOnly(accepted: boolean, csrfToken: string, signal?: AbortSignal): Promise<AISettingsStatus> {
+	return mutation<AISettingsStatus>('/api/v1/ai-settings/memory-consent', 'POST', { accepted }, csrfToken, signal)
+}
+
+export function storeAICredential(provider: string, secret: string, csrfToken: string, signal?: AbortSignal): Promise<AICredentialResult> {
+	return mutation<AICredentialResult>('/api/v1/ai-settings/credential', 'POST', { provider, secret }, csrfToken, signal)
+}
+
+export function rotateAICredential(provider: string, secret: string, csrfToken: string, signal?: AbortSignal): Promise<AICredentialResult> {
+	return mutation<AICredentialResult>('/api/v1/ai-settings/credential/rotate', 'POST', { provider, secret }, csrfToken, signal)
+}
+
+export function removeAICredentials(provider: string, csrfToken: string, signal?: AbortSignal): Promise<AICredentialResult> {
+	return mutation<AICredentialResult>('/api/v1/ai-settings/credential/remove', 'POST', { provider }, csrfToken, signal)
+}
+
+export function reconcileAIRemovals(csrfToken: string, signal?: AbortSignal): Promise<AISettingsStatus> {
+	return mutation<AISettingsStatus>('/api/v1/ai-settings/reconcile', 'POST', {}, csrfToken, signal)
 }
 
 export function getYAMLDiff(collection: string, namespace: string, name: string, signal?: AbortSignal, expectedGeneration?: string): Promise<YAMLDiff> {
