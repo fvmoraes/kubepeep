@@ -1541,3 +1541,32 @@ export interface AICredentialResult {
  state: AICredentialState
  removalPending: boolean
 }
+
+// AI analysis preview and result (5D/5F). The preview is alias-only; the result
+// separates local observations from AI inference and read-only recommendations.
+export interface AIPreviewReport {
+ preview: { findings: Array<{ rule: string; domain: string; subjectAlias: string; code: string; certainty: string; impact: string }> }
+ sha256: string
+ estimatedTokens: number
+ shared: string[]
+ notIncluded: string[]
+}
+export interface AIAnalysisEnvelope {
+ observed: string[]
+ inference: string[]
+ hypotheses: string[]
+ recommendations: string[]
+ confidence: string
+ limitations: string[]
+}
+export interface AIAnalysisResult {
+ envelope: AIAnalysisEnvelope
+ promptTokens: number
+ outputTokens: number
+}
+export interface AIAnalysisConsent {
+ provider: string
+ policyVersion: string
+ payloadSha256: string
+ accepted: boolean
+}

@@ -1,6 +1,9 @@
 import type {
 APIErrorPayload,
+AIAnalysisConsent,
+AIAnalysisResult,
 AICredentialResult,
+AIPreviewReport,
 AISettingsStatus,
 CapabilityMatrix,
 ClusterProfile,
@@ -613,6 +616,17 @@ export function removeAICredentials(provider: string, csrfToken: string, signal?
 
 export function reconcileAIRemovals(csrfToken: string, signal?: AbortSignal): Promise<AISettingsStatus> {
 	return mutation<AISettingsStatus>('/api/v1/ai-settings/reconcile', 'POST', {}, csrfToken, signal)
+}
+
+// getAIPreview returns the alias-only preview report for a run (local read; no
+// provider call). analyzeAI performs one consent-bound send; without a valid
+// payload-bound consent the server performs zero egress.
+export function getAIPreview(runId: string, signal?: AbortSignal): Promise<AIPreviewReport> {
+	return request<AIPreviewReport>(`/api/v1/investigations/${encodeURIComponent(runId)}/ai-preview`, { method: 'GET', signal })
+}
+
+export function analyzeAI(runId: string, consent: AIAnalysisConsent, csrfToken: string, signal?: AbortSignal): Promise<AIAnalysisResult> {
+	return mutation<AIAnalysisResult>(`/api/v1/investigations/${encodeURIComponent(runId)}/ai-analyze`, 'POST', consent, csrfToken, signal)
 }
 
 export function getYAMLDiff(collection: string, namespace: string, name: string, signal?: AbortSignal, expectedGeneration?: string): Promise<YAMLDiff> {

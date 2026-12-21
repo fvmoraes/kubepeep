@@ -1,7 +1,9 @@
 import { useMutation, useQuery } from '@tanstack/react-query'
 import { useState } from 'react'
-import { cancelInvestigation, getInvestigationRun, startEnvironmentCollection } from '../api/client'
+import { cancelInvestigation, getAISettings, getInvestigationRun, startEnvironmentCollection } from '../api/client'
 import type { DiagnosticRun, DiagnosticRunState } from '../api/types'
+import { AIAnalysisPanel } from './AIAnalysisPanel'
+import { AI_PROVIDERS } from './aiSettingsConstants'
 import { InvestigationFindings } from './InvestigationFindings'
 import { Button, ErrorBanner, InfoBanner } from './ui'
 
@@ -66,6 +68,12 @@ export function EnvironmentCollection({ generation, csrfToken }: EnvironmentColl
 		mutationFn: () => cancelInvestigation(runId!, csrfToken),
 		onSuccess: () => { void run.refetch() },
 	})
+	// AI Analysis (BETA) is offered only for a complete run when AI is enabled.
+	// Partial/cancelled runs keep a non-exportable local summary and are never sent.
+	const aiSettings = useQuery({ queryKey: ['ai-settings'], queryFn: ({ signal }) => getAISettings(signal), staleTime: 5_000, retry: false })
+	const aiEnabled = aiSettings.data?.enabled ?? false
+	const aiProvider = aiSettings.data?.consent?.provider ?? 'ollama'
+	const aiOption = AI_PROVIDERS.find(option => option.id === aiProvider)
 
 	const current = run.data
 	const collecting = current !== undefined && !isTerminal(current.state)
@@ -103,6 +111,9 @@ export function EnvironmentCollection({ generation, csrfToken }: EnvironmentColl
 						<InfoBanner title="Partial local summary">Only the already-validated local analysis is kept. It is not exportable.</InfoBanner>
 					) : null}
 					<InvestigationFindings findings={current.findings ?? []} emptyTitle={collecting ? 'Collecting evidence…' : 'No findings'} emptyDescription={collecting ? 'Findings appear as the collection progresses.' : 'Nothing needs attention in the analyzed scope.'} />
+					{current.state === 'complete' && aiEnabled ? (
+						<AIAnalysisPanel runId={current.id} csrfToken={csrfToken} provider={aiProvider} providerLabel={aiOption?.label ?? aiProvider} local={aiOption?.local} />
+					) : null}
 				</>
 			) : null}
 		</section>
