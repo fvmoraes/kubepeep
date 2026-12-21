@@ -808,20 +808,27 @@ func (e engine) storageInventory() []Finding {
 	}
 	var findings []Finding
 	pvCounts := make(map[string]int64)
-	pvNames := make(map[string]struct{})
+	pvByName := make(map[string]resources.PersistentVolumeDTO)
 	for _, pv := range e.input.Index.PVs {
 		pvCounts[pv.Status]++
-		pvNames[pv.Name] = struct{}{}
+		pvByName[pv.Name] = pv
 		if pv.Status == "Released" {
-			findings = append(findings, Finding{Rule: "S1", Subject: Subject{Kind: "PersistentVolume", Name: pv.Name}, Code: "VolumeReleased", Certainty: Potential, Impact: Info, Evidence: []string{"PhaseReleased"}, NextCheck: "GetPersistentVolume"})
+			findings = append(findings, Finding{Rule: "S1", Subject: Subject{Kind: "PersistentVolume", Name: pv.Name, UID: pv.UID}, Code: "VolumeReleased", Certainty: Potential, Impact: Info, Evidence: []string{"PhaseReleased"}, NextCheck: "GetPersistentVolume"})
 		}
 	}
 	pvcCounts := make(map[string]int64)
 	for _, pvc := range e.input.Index.PVCs {
 		pvcCounts[pvc.Status]++
 		if pvc.Status == "Bound" && pvc.VolumeName != "" && len(e.input.Index.PVs) > 0 {
-			if _, ok := pvNames[pvc.VolumeName]; !ok {
-				findings = append(findings, Finding{Rule: "S1", Subject: Subject{Kind: "PersistentVolumeClaim", Namespace: pvc.Namespace, Name: pvc.Name, UID: pvc.UID}, Code: "ClaimBindingDivergence", Certainty: Potential, Impact: Warning, Evidence: []string{"VolumeNameUnmatched"}, Gaps: []string{"StorageCollectionPartial"}, NextCheck: "GetPersistentVolume"})
+			pv, ok := pvByName[pvc.VolumeName]
+			subject := Subject{Kind: "PersistentVolumeClaim", Namespace: pvc.Namespace, Name: pvc.Name, UID: pvc.UID}
+			switch {
+			case !ok:
+				findings = append(findings, Finding{Rule: "S1", Subject: subject, Code: "ClaimBindingDivergence", Certainty: Potential, Impact: Warning, Evidence: []string{"VolumeNameUnmatched"}, Gaps: []string{"StorageCollectionPartial"}, NextCheck: "GetPersistentVolume"})
+			case pv.Claim != nil && pv.Claim.UID != "" && pvc.UID != "" && pv.Claim.UID != pvc.UID:
+				// The PV names this claim but points at a different UID: a recycled
+				// claim name, not a reciprocal binding. Never Confirmed from cache.
+				findings = append(findings, Finding{Rule: "S1", Subject: subject, Code: "ClaimBindingDivergence", Certainty: Potential, Impact: Warning, Evidence: []string{"ClaimUIDMismatch"}, Gaps: []string{"StorageCollectionPartial"}, NextCheck: "GetPersistentVolume"})
 			}
 		}
 	}

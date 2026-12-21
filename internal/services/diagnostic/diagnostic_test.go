@@ -1147,3 +1147,29 @@ func TestProbeRestartCorrelationIsPotential(t *testing.T) {
 		t.Fatal("readiness-only probe must not be flagged (liveness correlation)")
 	}
 }
+
+func TestStorageReciprocalMatchRejectsRecycledClaimUID(t *testing.T) {
+	t.Parallel()
+	index := resources.LocalIndexSnapshot{
+		Generation: "gen",
+		PVs: []resources.PersistentVolumeDTO{
+			{Name: "pv-recycled", UID: "pv-uid", Status: "Bound", Claim: &resources.VolumeClaimRefDTO{Namespace: "portal", Name: "data", UID: "pvc-old"}},
+			{Name: "pv-good", UID: "pv-uid2", Status: "Bound", Claim: &resources.VolumeClaimRefDTO{Namespace: "portal", Name: "good", UID: "pvc-good"}},
+		},
+		PVCs: []resources.PersistentVolumeClaimDTO{
+			{Namespace: "portal", Name: "data", UID: "pvc-new", Status: "Bound", VolumeName: "pv-recycled"},
+			{Namespace: "portal", Name: "good", UID: "pvc-good", Status: "Bound", VolumeName: "pv-good"},
+		},
+	}
+	got := Evaluate(Input{Index: index})
+	recycled := find(got, "S1", "data")
+	if recycled == nil || recycled.Certainty != Potential || recycled.Code != "ClaimBindingDivergence" {
+		t.Fatalf("recycled claim UID must be a Potential divergence: %#v", recycled)
+	}
+	if !reflect.DeepEqual(recycled.Evidence, []string{"ClaimUIDMismatch"}) {
+		t.Fatalf("recycled claim must carry ClaimUIDMismatch evidence: %#v", recycled.Evidence)
+	}
+	if find(got, "S1", "good") != nil {
+		t.Fatal("reciprocal UID match must not produce a divergence")
+	}
+}
