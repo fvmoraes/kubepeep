@@ -170,6 +170,7 @@ describe('application shell', () => {
       expect.stringContaining('ClusterRoles'),
       expect.stringContaining('ClusterRoleBindings'),
       expect.stringContaining('Permissions'),
+      expect.stringContaining('CVEs'),
       expect.stringContaining('Logs'),
       expect.stringContaining('CustomResourceDefinitions'),
       expect.stringContaining('PriorityClasses'),

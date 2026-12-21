@@ -125,6 +125,7 @@ func Register(applicationRouter *router.Router, dependencies Dependencies) {
 		apiRouter.GET("/pods/{namespace}/{name}/history", resourceHandler.PodHistory)
 		apiRouter.GET("/pods/{namespace}/{name}/yaml", resourceHandler.PodYAML)
 		apiRouter.GET("/pods/{namespace}/{name}/logs", resourceHandler.PodLogs)
+		apiRouter.GET("/image-vulnerabilities", resourceHandler.ImageVulnerabilities)
 		apiRouter.GET("/events", resourceHandler.Events)
 		apiRouter.GET("/services", resourceHandler.Services)
 		apiRouter.GET("/services/{namespace}/{name}", resourceHandler.ServiceDetail)
@@ -318,7 +319,7 @@ func allowedMethods(path string) (string, bool) {
 		apiPrefix + "/dashboard/summary", apiPrefix + "/dashboard/namespace-health",
 		apiPrefix + "/dashboard/problems",
 		apiPrefix + "/dashboard/restarts", apiPrefix + "/dashboard/events", apiPrefix + "/metrics",
-		apiPrefix + "/diagnostics", apiPrefix + "/local-index",
+		apiPrefix + "/diagnostics", apiPrefix + "/local-index", apiPrefix + "/image-vulnerabilities",
 		apiPrefix + "/port-forwards", apiPrefix + "/workloads", apiPrefix + "/pods",
 		apiPrefix + "/events", apiPrefix + "/services", apiPrefix + "/ingresses",
 		apiPrefix + "/endpoint-slices", apiPrefix + "/configmaps", apiPrefix + "/secrets",

@@ -1577,3 +1577,35 @@ export interface AIAnalysisConsent {
  payloadSha256: string
  accepted: boolean
 }
+
+// Image vulnerability scanning (trivy-operator). Only fixable HIGH/CRITICAL CVEs
+// are surfaced. state distinguishes coverage (notCollected/denied) from an
+// authoritative zero (available with no findings).
+export interface ImageVulnerability {
+  id: string
+  resource: string
+  installedVersion: string
+  fixedVersion: string
+  severity: 'HIGH' | 'CRITICAL'
+  title: string
+  primaryLink: string
+  score: number
+}
+export interface ImageVulnerabilityReport {
+  namespace: string
+  resourceKind: string
+  resourceName: string
+  containerName: string
+  image: string
+  registry: string
+  high: number
+  critical: number
+  vulnerabilities: ImageVulnerability[]
+  truncated: boolean
+}
+export type ImageVulnerabilityState = 'available' | 'notCollected' | 'denied'
+export interface ImageVulnerabilityResult {
+  state: ImageVulnerabilityState
+  reports: ImageVulnerabilityReport[]
+  deniedNamespaces: string[]
+}
