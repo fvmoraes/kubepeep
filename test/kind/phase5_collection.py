@@ -177,6 +177,32 @@ def exercise_collection(client: Client, status: dict) -> None:
     print("kind-phase5: ok: cancel retains a non-exportable partial and is idempotent (409 on terminal)")
 
 
+def verify_audit_readonly(audit_log: pathlib.Path, identity: str) -> None:
+    """Prove the collection performed zero Kubernetes writes for the identity.
+
+    The audit policy logs write verbs (create/update/patch/delete) at Metadata
+    level and drops reads. Any audit entry for the product identity therefore
+    indicates a mutation; finding none proves the collection is read-only.
+    """
+    if not audit_log.is_file():
+        raise E2EFailure(f"audit log not found: {audit_log}")
+    writes = 0
+    for line in audit_log.read_text().splitlines():
+        if not line.strip():
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        user = event.get("user", {}).get("username", "")
+        verb = event.get("verb", "")
+        if user == identity and verb in {"create", "update", "patch", "delete", "deletecollection"}:
+            writes += 1
+    if writes:
+        raise E2EFailure(f"collection performed {writes} Kubernetes writes for {identity}; it must be read-only")
+    print(f"kind-phase5: ok: audit log shows zero write verbs for {identity} (read-only proven)")
+
+
 def main() -> int:
     if len(sys.argv) != 2:
         print("usage: phase5_collection.py BINARY", file=sys.stderr)
@@ -208,6 +234,10 @@ def main() -> int:
     if before != after:
         raise E2EFailure("collection changed resource versions: it must be read-only")
     print(f"kind-phase5: ok: collection is read-only ({len(after)} allowed objects unchanged)")
+    audit_log = os.environ.get("KUBEPEEP_AUDIT_LOG", "")
+    if audit_log:
+        identity = os.environ.get("KUBEPEEP_AUDIT_IDENTITY", "system:serviceaccount:kp-harness:supplemental-viewer")
+        verify_audit_readonly(pathlib.Path(audit_log).expanduser().resolve(), identity)
     return 0
 
 
