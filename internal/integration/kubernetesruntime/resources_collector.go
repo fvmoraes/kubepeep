@@ -8,6 +8,7 @@ import (
 	"github.com/fvmoraes/kubepeep/internal/services/namespaces"
 	"github.com/fvmoraes/kubepeep/internal/services/resources"
 	"golang.org/x/time/rate"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -47,6 +48,9 @@ type environmentCollector struct {
 	// listGatewayTLS projects internal-only Gateway listener TLS certificateRefs
 	// (C1/C2). Injectable for tests; reads raw certificateRef names, never the DTO.
 	listGatewayTLS func(ctx context.Context) ([]resources.TLSSecretRef, bool, error)
+	// listNodes projects internal-only Node pressure conditions (E2), collected
+	// only when expressly authorized. Injectable for tests; reads raw conditions.
+	listNodes func(ctx context.Context) ([]resources.NodePressure, bool, error)
 }
 
 // EnvironmentCollector returns the async Environment collector bound to a fixed
@@ -77,6 +81,7 @@ func (backend *ResourceBackend) EnvironmentCollector(binding namespaces.Selectio
 	}
 	collector.listIngressTLS = collector.backendListIngressTLS
 	collector.listGatewayTLS = collector.backendListGatewayTLS
+	collector.listNodes = collector.backendListNodePressures
 	return collector
 }
 
@@ -149,6 +154,37 @@ func (c *environmentCollector) backendListGatewayTLS(ctx context.Context) ([]res
 		}
 	}
 	return refs, list.GetContinue() != "", nil
+}
+
+// backendListNodePressures projects internal-only Node pressure conditions. It
+// reads the raw Node status.conditions (MemoryPressure/DiskPressure/PIDPressure
+// =True) through the authorized unary client. Collected only when expressly
+// authorized; the projection stays in memory (never serialized to the API nor
+// cached). A cluster without nodes-list permission leaves pressures uncollected.
+func (c *environmentCollector) backendListNodePressures(ctx context.Context) ([]resources.NodePressure, bool, error) {
+	requestContext, cancel, clients, err := c.backend.unary(ctx, c.binding)
+	if err != nil {
+		return nil, false, err
+	}
+	defer cancel()
+	list, err := clients.kubernetes.CoreV1().Nodes().List(requestContext, metav1.ListOptions{Limit: 100})
+	if err != nil {
+		return nil, false, mapResourceError(err)
+	}
+	var pressures []resources.NodePressure
+	for i := range list.Items {
+		node := &list.Items[i]
+		for _, condition := range node.Status.Conditions {
+			if condition.Status != corev1.ConditionTrue {
+				continue
+			}
+			switch condition.Type {
+			case corev1.NodeMemoryPressure, corev1.NodeDiskPressure, corev1.NodePIDPressure:
+				pressures = append(pressures, resources.NodePressure{Name: node.Name, Condition: string(condition.Type)})
+			}
+		}
+	}
+	return pressures, list.Continue != "", nil
 }
 
 // backendListNamespaces lists cluster-scoped namespaces through the authorized
@@ -401,6 +437,26 @@ func (c *environmentCollector) Collect(ctx context.Context, request diagnostic.C
 			Operations: result.Operations, Domain: diagnostic.DomainConfig,
 		})
 	}
+	if request.CollectNodes && result.Operations < request.MaxOperations && ctx.Err() == nil {
+		if err := c.limiter.Wait(ctx); err != nil {
+			return result, err
+		}
+		result.Operations++
+		callCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		pressures, stop, err := c.collectNodes(callCtx)
+		cancel()
+		if err != nil {
+			return result, err
+		}
+		if stop {
+			result.Partial = true
+		}
+		result.NodePressures = append(result.NodePressures, pressures...)
+		progress(diagnostic.CollectProgress{
+			Collected: total, Pending: 0, Denied: denied,
+			Operations: result.Operations, Domain: diagnostic.DomainWorkload,
+		})
+	}
 	return result, nil
 }
 
@@ -592,6 +648,27 @@ func (c *environmentCollector) collectGatewayTLS(ctx context.Context) ([]resourc
 		}
 	}
 	return refs, truncated, nil
+}
+
+// collectNodes projects internal-only Node pressure conditions, collected only
+// when expressly authorized. Same error contract as the other supplemental
+// collections: 401 aborts, 429 or a truncated page stops (partial), 403 leaves
+// pressures uncollected so E2 stays silent rather than inferring absence.
+func (c *environmentCollector) collectNodes(ctx context.Context) ([]resources.NodePressure, bool, error) {
+	pressures, truncated, err := c.listNodes(ctx)
+	if err != nil {
+		switch resources.ErrorCodeOf(err) {
+		case resources.CodeAuthenticationUnavailable:
+			return nil, false, err
+		case resources.CodeRateLimited:
+			return nil, true, nil
+		case resources.CodeForbidden:
+			return nil, false, nil
+		default:
+			return nil, true, nil
+		}
+	}
+	return pressures, truncated, nil
 }
 
 // verify performs one authorized metadata-only GET and maps the outcome. The

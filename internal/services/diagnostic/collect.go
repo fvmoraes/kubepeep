@@ -87,6 +87,9 @@ type CollectRequest struct {
 	// CollectGatewayTLS requests internal-only Gateway listener TLS certificateRef
 	// projection for the C1/C2 secret inventory, within the same operation budget.
 	CollectGatewayTLS bool
+	// CollectNodes requests internal-only Node pressure projection for E2. Set
+	// only when expressly authorized (Budget.AuthorizeNodeCollection).
+	CollectNodes bool
 }
 
 // CollectResult carries verification outcomes and accounting. Denied lists
@@ -116,6 +119,9 @@ type CollectResult struct {
 	IngressTLSSecrets []resources.TLSSecretRef
 	// GatewayTLSSecrets holds internal-only Gateway listener TLS certificateRefs (C1/C2).
 	GatewayTLSSecrets []resources.TLSSecretRef
+	// NodePressures holds internal-only Node pressure conditions (E2), collected
+	// only when expressly authorized.
+	NodePressures []resources.NodePressure
 }
 
 // Collector performs bounded, authorized collection beyond the cached index. It
@@ -220,6 +226,7 @@ func (c *Coordinator) driveCollection(ctx context.Context, run *Run, index resou
 		CollectHTTPRoutes:        true,
 		CollectIngressTLS:        true,
 		CollectGatewayTLS:        true,
+		CollectNodes:             budget.AuthorizeNodeCollection,
 	}
 	progress := func(p CollectProgress) {
 		c.mu.Lock()
@@ -267,6 +274,9 @@ func (c *Coordinator) driveCollection(ctx context.Context, run *Run, index resou
 	}
 	if len(result.GatewayTLSSecrets) > 0 {
 		index.GatewayTLSSecrets = append(index.GatewayTLSSecrets, result.GatewayTLSSecrets...)
+	}
+	if len(result.NodePressures) > 0 {
+		index.NodePressures = append(index.NodePressures, result.NodePressures...)
 	}
 	findings := Evaluate(Input{Index: index, Now: c.now().UTC(), Denied: result.Denied})
 	findings = applyVerifications(findings, result.Verifications)

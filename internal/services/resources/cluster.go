@@ -68,6 +68,17 @@ type NodeDTO struct {
 
 func (NodeDTO) resourceListItem() {}
 
+// NodePressure is an internal-only projection of a Node pressure condition
+// (MemoryPressure/DiskPressure/PIDPressure=True). It is collected by the async
+// Environment collection ONLY when expressly authorized (Budget.
+// AuthorizeNodeCollection), held in memory (json:"-"), and never part of the
+// public Node list DTO. The diagnostic engine uses it for the E2 Node pressure
+// rule; Node data never leaves the process without express authorization.
+type NodePressure struct {
+	Name      string `json:"-"`
+	Condition string `json:"-"`
+}
+
 // NodeDetailDTO bounds conditions, capacity, allocatable and taints. Provider
 // IDs, annotations, arbitrary labels beyond the role set and pod CIDRs never
 // leave the cluster adapter.

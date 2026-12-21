@@ -814,3 +814,65 @@ func TestCollectorGatewayTLSSkippedWhenBudgetExhausted(t *testing.T) {
 		t.Fatalf("Gateway TLS collection must be skipped at the ceiling: calls=%d %#v err=%v", calls, result, err)
 	}
 }
+
+func nodeCollector(listNodes func(context.Context) ([]resources.NodePressure, bool, error)) *environmentCollector {
+	c := fastCollector(func(context.Context, diagnostic.PendingRef) error { return nil })
+	c.listNodes = listNodes
+	return c
+}
+
+func TestCollectorCollectsNodePressureWhenAuthorized(t *testing.T) {
+	t.Parallel()
+	c := nodeCollector(func(context.Context) ([]resources.NodePressure, bool, error) {
+		return []resources.NodePressure{{Name: "worker-1", Condition: "MemoryPressure"}}, false, nil
+	})
+	result, err := c.Collect(context.Background(), diagnostic.CollectRequest{MaxOperations: 120, CollectNodes: true}, func(diagnostic.CollectProgress) {})
+	if err != nil || len(result.NodePressures) != 1 || result.Operations != 1 || result.Partial {
+		t.Fatalf("Node pressure collection wrong: %#v err=%v", result, err)
+	}
+}
+
+func TestCollectorNodePressureSkippedWithoutAuthorization(t *testing.T) {
+	t.Parallel()
+	calls := 0
+	c := nodeCollector(func(context.Context) ([]resources.NodePressure, bool, error) {
+		calls++
+		return nil, false, nil
+	})
+	result, err := c.Collect(context.Background(), diagnostic.CollectRequest{MaxOperations: 120, CollectNodes: false}, func(diagnostic.CollectProgress) {})
+	if err != nil || calls != 0 || len(result.NodePressures) != 0 {
+		t.Fatalf("Node collection must be skipped without CollectNodes: calls=%d %#v err=%v", calls, result, err)
+	}
+}
+
+func TestCollectorNodePressureUnauthorizedAborts(t *testing.T) {
+	t.Parallel()
+	c := nodeCollector(func(context.Context) ([]resources.NodePressure, bool, error) {
+		return nil, false, unauthorizedErr()
+	})
+	if _, err := c.Collect(context.Background(), diagnostic.CollectRequest{MaxOperations: 120, CollectNodes: true}, func(diagnostic.CollectProgress) {}); err == nil {
+		t.Fatal("401 on Node collection must abort")
+	}
+}
+
+func TestCollectorNodePressureForbiddenLeavesUncollected(t *testing.T) {
+	t.Parallel()
+	c := nodeCollector(func(context.Context) ([]resources.NodePressure, bool, error) {
+		return nil, false, forbiddenErr()
+	})
+	result, err := c.Collect(context.Background(), diagnostic.CollectRequest{MaxOperations: 120, CollectNodes: true}, func(diagnostic.CollectProgress) {})
+	if err != nil || len(result.NodePressures) != 0 || result.Partial {
+		t.Fatalf("403 must leave Node pressures uncollected: %#v err=%v", result, err)
+	}
+}
+
+func TestCollectorNodePressureTruncatedIsPartial(t *testing.T) {
+	t.Parallel()
+	c := nodeCollector(func(context.Context) ([]resources.NodePressure, bool, error) {
+		return []resources.NodePressure{{Name: "worker-1", Condition: "DiskPressure"}}, true, nil
+	})
+	result, err := c.Collect(context.Background(), diagnostic.CollectRequest{MaxOperations: 120, CollectNodes: true}, func(diagnostic.CollectProgress) {})
+	if err != nil || !result.Partial || len(result.NodePressures) != 1 {
+		t.Fatalf("truncated Node page must be partial: %#v err=%v", result, err)
+	}
+}

@@ -1227,3 +1227,19 @@ func TestGatewayTLSSecretRefsFeedSecretInventoryAndPending(t *testing.T) {
 		t.Fatalf("Gateway TLS secret must surface as Unknown SecretPending: %#v", pending)
 	}
 }
+
+func TestNodePressureIsPotential(t *testing.T) {
+	t.Parallel()
+	index := resources.LocalIndexSnapshot{
+		Generation:    "gen",
+		NodePressures: []resources.NodePressure{{Name: "worker-1", Condition: "MemoryPressure"}},
+	}
+	got := Evaluate(Input{Index: index})
+	finding := find(got, "E2", "worker-1")
+	if finding == nil || finding.Certainty != Potential || finding.Impact != Warning || finding.Code != "NodePressure" || finding.Domain != DomainWorkload {
+		t.Fatalf("node pressure must be Potential/Warning/Workload (may be transient): %#v", finding)
+	}
+	if !reflect.DeepEqual(finding.Evidence, []string{"MemoryPressure"}) {
+		t.Fatalf("node pressure evidence must be the condition: %#v", finding.Evidence)
+	}
+}

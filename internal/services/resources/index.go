@@ -76,6 +76,9 @@ type LocalIndexSnapshot struct {
 	// GatewayTLSSecrets holds internal-only Gateway listener TLS certificateRefs
 	// collected by the async Environment collection (C1/C2). In-memory only.
 	GatewayTLSSecrets []TLSSecretRef `json:"-"`
+	// NodePressures holds internal-only Node pressure conditions collected ONLY
+	// when expressly authorized (E2). In-memory only; never in the public DTO.
+	NodePressures []NodePressure `json:"-"`
 }
 
 type Investigation struct {

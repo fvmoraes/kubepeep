@@ -409,3 +409,44 @@ func TestAsyncCollectionMergesGatewayTLSSecretsIntoInventory(t *testing.T) {
 		t.Fatalf("collected Gateway TLS secret must produce a C2 SecretPending finding: %#v", done.Findings)
 	}
 }
+
+type nodeGateCollector struct{ called bool }
+
+func (c *nodeGateCollector) Collect(_ context.Context, request CollectRequest, _ func(CollectProgress)) (CollectResult, error) {
+	if request.CollectNodes {
+		c.called = true
+		return CollectResult{Operations: 1, NodePressures: []resources.NodePressure{{Name: "worker-1", Condition: "MemoryPressure"}}}, nil
+	}
+	return CollectResult{}, nil
+}
+
+func TestAsyncCollectionNodePressureRequiresExpressAuthorization(t *testing.T) {
+	// Default budget: Node collection is NOT authorized, so no Node pressure.
+	gated := &nodeGateCollector{}
+	c := NewCoordinator("gen", time.Now, nil)
+	run, err := c.StartEnvironmentAsync(context.Background(), "dev", 1, resources.LocalIndexSnapshot{Generation: "gen"}, gated, Budget{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := waitForDone(t, c, run.ID)
+	if gated.called {
+		t.Fatal("Node collection must not run without express authorization")
+	}
+	if find(done.Findings, "E2", "worker-1") != nil {
+		t.Fatalf("no Node pressure finding without authorization: %#v", done.Findings)
+	}
+	// Express authorization: Node pressure is collected and projected.
+	authorized := &nodeGateCollector{}
+	c2 := NewCoordinator("gen", time.Now, nil)
+	run2, err := c2.StartEnvironmentAsync(context.Background(), "dev", 1, resources.LocalIndexSnapshot{Generation: "gen"}, authorized, Budget{AuthorizeNodeCollection: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done2 := waitForDone(t, c2, run2.ID)
+	if !authorized.called {
+		t.Fatal("Node collection must run with express authorization")
+	}
+	if find(done2.Findings, "E2", "worker-1") == nil {
+		t.Fatalf("authorized Node pressure must produce an E2 finding: %#v", done2.Findings)
+	}
+}

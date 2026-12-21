@@ -64,6 +64,10 @@ type Budget struct {
 	MaxFindings   int
 	MaxOperations int
 	Timeout       time.Duration
+	// AuthorizeNodeCollection gates supplemental Node pressure collection (E2).
+	// Node data is collected only when expressly authorized; the default false
+	// keeps Node pressure out of the collection unless the operator consents.
+	AuthorizeNodeCollection bool
 }
 
 // Run is one investigation. Its ID is opaque high entropy and never authorizes

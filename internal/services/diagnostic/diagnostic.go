@@ -173,6 +173,7 @@ func Evaluate(input Input) []Finding {
 	findings = append(findings, engine.namedPorts()...)
 	findings = append(findings, engine.namespaceLifecycle()...)
 	findings = append(findings, engine.probeRestarts()...)
+	findings = append(findings, engine.nodePressure()...)
 	for i := range findings {
 		findings[i].Domain = ruleDomain(findings[i].Rule)
 	}
@@ -1178,6 +1179,18 @@ func (e engine) probeRestarts() []Finding {
 		if liveness {
 			findings = append(findings, Finding{Rule: "W4", Subject: Subject{Kind: "Pod", Namespace: pod.Namespace, Name: pod.Name, UID: pod.UID}, Code: "ProbeRestartCorrelation", Certainty: Potential, Impact: Warning, Evidence: []string{"LivenessProbeWithRestarts"}, Gaps: []string{"ProbeCausationUnverified"}, NextCheck: "GetPod"})
 		}
+	}
+	return findings
+}
+
+// nodePressure projects E2 from supplemental Node collection, gathered only when
+// expressly authorized. A Node reporting MemoryPressure/DiskPressure/PIDPressure
+// =True is a Potential resilience risk (pressure may be transient or workload
+// driven), never Confirmed. Without collected Node pressures nothing is inferred.
+func (e engine) nodePressure() []Finding {
+	var findings []Finding
+	for _, pressure := range e.input.Index.NodePressures {
+		findings = append(findings, Finding{Rule: "E2", Subject: Subject{Kind: "Node", Name: pressure.Name}, Code: "NodePressure", Certainty: Potential, Impact: Warning, Evidence: []string{pressure.Condition}, NextCheck: "GetNode"})
 	}
 	return findings
 }
