@@ -43,6 +43,7 @@ const navCatalog = [
   ['/access/cluster-roles', 'ClusterRoles', 'Access Control'],
   ['/access/cluster-role-bindings', 'ClusterRoleBindings', 'Access Control'],
   ['/permissions', 'Permissions', 'Permission matrix'],
+  ['/security/cves', 'CVEs', 'CVEs'],
   ['/logs', 'Logs', 'Logs'],
   ['/administration/customresourcedefinitions', 'CustomResourceDefinitions', 'Administration'],
   ['/administration/priority-classes', 'PriorityClasses', 'Administration'],

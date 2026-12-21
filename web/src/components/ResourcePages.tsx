@@ -5,6 +5,7 @@ import { WorkloadProgress } from './resource/QuantityUsage'
 import { useAutoRefreshQueryOptions } from './resource/AutoRefreshProvider'
 import { ResourceUsage } from './resource/ResourceUsage'
 import { matchesPodMetric, useRowMetrics, useResourceHPAs, podHPA, podResourceUsage } from './resource/resourceMetrics'
+import { VulnerabilityCounter, podVulnerabilitySummary } from './resource/imageVulnerabilities'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useParams, useSearchParams } from 'react-router'
@@ -23,6 +24,7 @@ import {
   getNodes,
   getPod,
   getPods,
+  getImageVulnerabilities,
   getPortForwards,
   getServices,
   getSession,
@@ -459,6 +461,14 @@ export function PodsPage() {
   const [aggregateTargets, setAggregateTargets] = useState<{ generation: string; pods: Pod[] } | null>(null)
   const generation = selection?.generation
   const bulkRequests = useGenerationRequests(generation)
+  const imageVulnerabilities = useQuery({
+    queryKey: ['image-vulnerabilities', generation, globalNamespace.value],
+    queryFn: ({ signal }) => getImageVulnerabilities(signal),
+    enabled: Boolean(selection),
+    staleTime: 30_000,
+    retry: false,
+  })
+  const vulnReports = imageVulnerabilities.data?.reports ?? []
   const [draft, setDraft] = useState<PodListState>(() => podsStateFromParams(params))
   const [applied, setApplied] = useState<PodListState>(() => podsStateFromParams(params))
   const queryClient = useQueryClient()
@@ -543,6 +553,7 @@ export function PodsPage() {
     { key: 'owner', header: 'Owner', cell: (item) => item.owner ? <span className="text-content">{item.owner.kind}/{item.owner.name}</span> : 'standalone' },
     { key: 'ip', header: 'IP', cell: (item) => item.ip ?? '—' },
     { key: 'age', sortKey: 'ageSeconds', header: 'Age', cell: (item) => age(item.ageSeconds) },
+    { key: 'cves', header: 'CVEs', cell: (item) => <VulnerabilityCounter pod={item} summary={podVulnerabilitySummary(item, vulnReports)} /> },
   ]
 
   const bulkPodAction = useMutation({

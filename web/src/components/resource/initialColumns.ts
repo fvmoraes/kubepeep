@@ -2,10 +2,10 @@
 export interface InitialColumn { key: string; initialRole?: string; defaultHidden?: boolean }
 const slots = [
   ['namespace'], ['name', 'object'], ['status', 'phase', 'attached'],
-  ['ready', 'healthy', 'replicas', 'available'], ['restarts'], ['cpu'], ['memory'],
+  ['ready', 'healthy', 'replicas', 'available'], ['restarts'], ['cves'], ['cpu'], ['memory'],
   ['type', 'kind', 'types', 'class'], ['age', 'created', 'created-at', 'time'],
 ]
-const secondary = ['capacity', 'usage', 'summary', 'target', 'allowed', 'minmax', 'count', 'message', 'rules', 'subjects', 'holder', 'duration', 'renew', 'provisioner', 'binding', 'drivers', 'attach', 'group', 'scope', 'versions', 'value', 'preemption', 'handler', 'chart', 'revision', 'version', 'hosts', 'listeners', 'local', 'remote-port', 'actions', 'items']
+const secondary = ['capacity', 'usage', 'summary', 'target', 'allowed', 'minmax', 'count', 'message', 'rules', 'subjects', 'holder', 'duration', 'renew', 'provisioner', 'binding', 'drivers', 'attach', 'group', 'scope', 'versions', 'value', 'preemption', 'handler', 'chart', 'revision', 'version', 'hosts', 'listeners', 'local', 'remote-port', 'actions', 'items', 'cves']
 const labelCollator = new Intl.Collator('en', { numeric: true, sensitivity: 'base' })
 export function initialColumns<T extends InitialColumn>(columns: readonly T[], maximumVisible = 9, label: (column: T) => string = column => column.key): { order: string[]; hidden: string[] } {
   const role = (column: InitialColumn) => column.initialRole ?? column.key
@@ -15,6 +15,9 @@ export function initialColumns<T extends InitialColumn>(columns: readonly T[], m
     const column = slot.flatMap(key => columns.filter(column => role(column) === key && !column.defaultHidden))[0]
     if (column) chosen.add(column.key)
   }
+  // Security: the image CVE column is always surfaced by default when present.
+  const cvesColumn = columns.find(column => column.key === 'cves' && !column.defaultHidden)
+  if (cvesColumn) chosen.add(cvesColumn.key)
   const hasMetrics = columns.some(column => role(column) === 'cpu' || role(column) === 'memory')
   // Inventory types without pod metrics use a few useful, bounded equivalents.
   if (!hasMetrics) for (const key of secondary) {

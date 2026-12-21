@@ -51,6 +51,7 @@ const LeasesPage = lazy(() => import('./components/FamilyPages').then((module) =
 const NamespaceObjectPage = lazy(() => import('./components/FamilyPages').then((module) => ({ default: module.NamespaceObjectPage })))
 const StoragePage = lazy(() => import('./components/FamilyPages').then((module) => ({ default: module.StoragePage })))
 const ConfigurationPage = lazy(() => import('./components/ConfigurationPages').then((module) => ({ default: module.ConfigurationPage })))
+const CVEsPage = lazy(() => import('./components/SecurityPages').then((module) => ({ default: module.CVEsPage })))
 const GatewayPage = lazy(() => import('./components/GatewayPage').then((module) => ({ default: module.GatewayPage })))
 const DynamicResourcePage = lazy(() => import('./components/DynamicResourcePage').then((module) => ({ default: module.DynamicResourcePage })))
 const HelmPage = lazy(() => import('./components/HelmPage').then((module) => ({ default: module.HelmPage })))
@@ -458,6 +459,7 @@ function WorkspaceRoutes() {
           <Route path="network/gateway-api/:tab/:namespace/:name" element={<GatewayPage />} />
           <Route path="configuration/:tab" element={<ConfigurationPage />} />
           <Route path="configuration/:tab/:namespace/:name" element={<ConfigurationPage />} />
+          <Route path="security/cves" element={<CVEsPage />} />
           <Route path="service-accounts" element={<ServiceAccountsPage />} />
           <Route path="service-accounts/:namespace/:name" element={<ServiceAccountsPage />} />
           <Route path="access/:tab" element={<AccessControlPage />} />

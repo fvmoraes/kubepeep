@@ -23,6 +23,7 @@ import {
   ScrollText,
   Server,
   Settings,
+  ShieldAlert,
   Ship,
   ShieldCheck,
   Split,
@@ -147,6 +148,13 @@ export const navGroups: NavGroup[] = [
     ],
   },
   {
+    id: 'security',
+    label: 'Security',
+    items: [
+      { id: 'cves', label: 'CVEs', path: '/security/cves', icon: ShieldAlert, tip: 'Image CVEs', keywords: ['vulnerability', 'cve', 'trivy', 'image', 'security'] },
+    ],
+  },
+  {
     id: 'observability',
     label: 'Observability',
     items: [
@@ -177,7 +185,7 @@ export const settingsNavItem: NavItem = {
 }
 
 export function activeNavItem(pathname: string): NavItem | undefined {
-  const defaultRoutes: Record<string, string> = { '/network': '/network/services', '/config': '/config/configmaps', '/storage': '/storage/persistent-volumes', '/configuration': '/configuration/resource-quotas', '/administration': '/administration/customresourcedefinitions' }
+  const defaultRoutes: Record<string, string> = { '/network': '/network/services', '/config': '/config/configmaps', '/storage': '/storage/persistent-volumes', '/configuration': '/configuration/resource-quotas', '/administration': '/administration/customresourcedefinitions', '/security': '/security/cves' }
   const workloadDetail = pathname.match(/^\/workloads\/(deployments|statefulsets|daemonsets|replicasets|jobs|cronjobs)\//)
   const path = workloadDetail ? `/workloads/kind/${workloadDetail[1]}` : pathname.replace(/^\/workloads\/custom(?=\/|$)/, '/custom-resources').split('?')[0]
   const resolved = defaultRoutes[path] ?? path

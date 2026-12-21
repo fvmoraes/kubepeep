@@ -1027,6 +1027,12 @@ export function getSecretData(namespace: string, name: string, signal?: AbortSig
   return resourceRequest<ConfigMapDetail>(`/api/v1/secrets/${resourcePath(namespace)}/${resourcePath(name)}/data`, signal, expectedGeneration)
 }
 
+// getImageVulnerabilities reads the scope's trivy-operator image CVEs (fixable
+// HIGH/CRITICAL only). Read-only; an absent trivy-operator is state notCollected.
+export function getImageVulnerabilities(signal?: AbortSignal): Promise<import('./types').ImageVulnerabilityResult> {
+  return request<import('./types').ImageVulnerabilityResult>('/api/v1/image-vulnerabilities', { method: 'GET', signal })
+}
+
 export interface ResourceYAMLDocument {
   yaml: string
   kind: string

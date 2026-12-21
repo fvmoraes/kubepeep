@@ -103,7 +103,7 @@ export function DataTable<T>({
     : undefined
   const hasUsageColumns = columns.some(column => column.key === 'cpu' || column.key === 'memory')
   const initialWidth = (key: string): string | undefined => hasUsageColumns
-    ? ({ namespace: '12%', name: '22%', status: '9%', ready: '5%', restarts: '6%', cpu: '14%', memory: '16%', type: '6%', age: '5%' } as Record<string, string>)[key]
+    ? ({ namespace: '12%', name: '20%', status: '9%', ready: '5%', restarts: '6%', cves: '8%', cpu: '12%', memory: '14%', type: '6%', age: '5%' } as Record<string, string>)[key]
     : key === identifier ? initialColumnCount === 3 ? '42%' : '25%' : key === 'namespace' ? initialColumnCount === 3 ? '20%' : '14%' : undefined
   function moveColumn(index: number, offset: number) {
     const next = orderedColumns.map((column) => column.key)
