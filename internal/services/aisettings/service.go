@@ -234,11 +234,16 @@ func (service *Service) StoreCredential(ctx context.Context, provider string, se
 		service.handles[provider] = handle
 	}
 	if service.vault != nil {
-		if err := service.vault.Put(ctx, handle, secret); err != nil {
+		err := service.vault.Put(ctx, handle, secret)
+		if err == nil {
+			service.states[provider] = Configured
+			return Configured, nil
+		}
+		// An unavailable vault falls back to consented memory; any other vault
+		// error is reported without storing.
+		if !(errors.Is(err, ErrVaultUnavailable) && service.memoryConsent) {
 			return Unavailable, fmt.Errorf("aisettings: vault put: %w", err)
 		}
-		service.states[provider] = Configured
-		return Configured, nil
 	}
 	if service.memoryConsent {
 		if service.memory == nil {
@@ -421,6 +426,94 @@ func (service *Service) PendingRemovals() int {
 	service.mu.Lock()
 	defer service.mu.Unlock()
 	return len(service.pending)
+}
+
+// ResolveVault probes vault availability and returns the vault when usable, or
+// nil when it is unavailable or locked so the caller can offer the consented
+// memory-only fallback. The probe is a local read-only Status with a random
+// handle; it never unlocks, prompts or transmits.
+func ResolveVault(ctx context.Context, vault Vault) Vault {
+	if vault == nil {
+		return nil
+	}
+	handle, err := newHandle()
+	if err != nil {
+		return nil
+	}
+	if _, err := vault.Status(ctx, handle); err != nil {
+		return nil
+	}
+	return vault
+}
+
+// LazyVault defers vault resolution to the first credential operation so a
+// disabled AI performs no vault reads at startup (zero recurring cost). The
+// probe builds the native adapter; ResolveVault then checks availability. When
+// unavailable it reports ErrVaultUnavailable so the core can offer the consented
+// memory-only fallback. Resolution is cached for the process lifetime.
+type LazyVault struct {
+	mu       sync.Mutex
+	probe    func(ctx context.Context) Vault
+	resolved Vault
+	done     bool
+}
+
+// NewLazyVault wraps a vault probe for deferred resolution.
+func NewLazyVault(probe func(ctx context.Context) Vault) *LazyVault {
+	return &LazyVault{probe: probe}
+}
+
+func (vault *LazyVault) resolve(ctx context.Context) (Vault, error) {
+	vault.mu.Lock()
+	defer vault.mu.Unlock()
+	if !vault.done {
+		var candidate Vault
+		if vault.probe != nil {
+			candidate = vault.probe(ctx)
+		}
+		vault.resolved = ResolveVault(ctx, candidate)
+		vault.done = true
+	}
+	if vault.resolved == nil {
+		return nil, ErrVaultUnavailable
+	}
+	return vault.resolved, nil
+}
+
+// Put delegates to the resolved vault.
+func (vault *LazyVault) Put(ctx context.Context, handle string, secret []byte) error {
+	resolved, err := vault.resolve(ctx)
+	if err != nil {
+		return err
+	}
+	return resolved.Put(ctx, handle, secret)
+}
+
+// Use delegates to the resolved vault.
+func (vault *LazyVault) Use(ctx context.Context, handle string, consume func([]byte) error) error {
+	resolved, err := vault.resolve(ctx)
+	if err != nil {
+		return err
+	}
+	return resolved.Use(ctx, handle, consume)
+}
+
+// Delete delegates to the resolved vault.
+func (vault *LazyVault) Delete(ctx context.Context, handle string) error {
+	resolved, err := vault.resolve(ctx)
+	if err != nil {
+		return err
+	}
+	return resolved.Delete(ctx, handle)
+}
+
+// Status delegates to the resolved vault.
+func (vault *LazyVault) Status(ctx context.Context, handle string) (bool, error) {
+	resolved, err := vault.resolve(ctx)
+	if err != nil {
+		return false, err
+	}
+	return resolved.Status(ctx, handle)
 }
 
 // newHandle generates a random opaque handle per installation/user/provider.

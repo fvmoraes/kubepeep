@@ -18,6 +18,7 @@ type fakeVault struct {
 	putCalls  int
 	delCalls  int
 	delErr    error
+	statusErr error
 	tamperUse bool // deliver wrong bytes to fail rotation read-back validation
 }
 
@@ -61,6 +62,9 @@ func (vault *fakeVault) Delete(_ context.Context, handle string) error {
 func (vault *fakeVault) Status(_ context.Context, handle string) (bool, error) {
 	vault.mu.Lock()
 	defer vault.mu.Unlock()
+	if vault.statusErr != nil {
+		return false, vault.statusErr
+	}
 	_, ok := vault.items[handle]
 	return ok, nil
 }

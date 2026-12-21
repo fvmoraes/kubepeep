@@ -241,3 +241,59 @@ func TestRotationSessionOnlyFallback(t *testing.T) {
 		t.Fatal("session rotation must stay SessionOnly with no pending removals")
 	}
 }
+
+func TestResolveVaultProbesAvailabilityWithoutUnlocking(t *testing.T) {
+	t.Parallel()
+	if ResolveVault(context.Background(), nil) != nil {
+		t.Fatal("a nil vault must resolve to nil")
+	}
+	available := newFakeVault()
+	if ResolveVault(context.Background(), available) != available {
+		t.Fatal("an available vault must be returned")
+	}
+	locked := newFakeVault()
+	locked.statusErr = errors.New("collection locked")
+	if ResolveVault(context.Background(), locked) != nil {
+		t.Fatal("an unavailable/locked vault must resolve to nil so memory fallback can be offered")
+	}
+}
+
+func TestLazyVaultDefersResolutionAndCachesIt(t *testing.T) {
+	t.Parallel()
+	probeCalls := 0
+	vault := newFakeVault()
+	lazy := NewLazyVault(func(context.Context) Vault { probeCalls++; return vault })
+	service := NewService(lazy, fixedNow)
+	if probeCalls != 0 {
+		t.Fatal("a disabled AI must perform no vault reads at startup")
+	}
+	if err := service.Enable("openai", "policy-1", true); err != nil {
+		t.Fatal(err)
+	}
+	state, err := service.StoreCredential(context.Background(), "openai", []byte("sk-canary-secret"))
+	if err != nil || state != Configured || probeCalls != 1 {
+		t.Fatalf("first store must resolve the vault once: %v %v calls=%d", state, err, probeCalls)
+	}
+	if _, err := service.StoreCredential(context.Background(), "openai", []byte("sk-canary-secret")); err != nil || probeCalls != 1 {
+		t.Fatalf("resolution must be cached: %v calls=%d", err, probeCalls)
+	}
+}
+
+func TestLazyVaultUnavailableFallsBackToConsentedMemory(t *testing.T) {
+	t.Parallel()
+	lazy := NewLazyVault(func(context.Context) Vault { return nil })
+	service := NewService(lazy, fixedNow)
+	if err := service.Enable("openai", "policy-1", true); err != nil {
+		t.Fatal(err)
+	}
+	// Without memory consent, an unavailable vault keeps AI off.
+	if _, err := service.StoreCredential(context.Background(), "openai", []byte("sk-canary-secret")); !errors.Is(err, ErrVaultUnavailable) {
+		t.Fatalf("unavailable vault without consent must stay off: %v", err)
+	}
+	// With explicit memory consent, the credential becomes SessionOnly.
+	service.ConsentMemoryOnly(true)
+	state, err := service.StoreCredential(context.Background(), "openai", []byte("sk-canary-secret"))
+	if err != nil || state != SessionOnly {
+		t.Fatalf("consented memory fallback must be SessionOnly: %v %v", state, err)
+	}
+}

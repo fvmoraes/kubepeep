@@ -26,6 +26,7 @@ type Dependencies struct {
 	Dashboard     DashboardService
 	Resources     ResourceService
 	Investigation InvestigationService
+	AISettings    AISettingsService
 	Diagnostics   DiagnosticsService
 	Preferences   PreferenceService
 	Actions       actionservice.ActionService
@@ -205,6 +206,17 @@ func Register(applicationRouter *router.Router, dependencies Dependencies) {
 		apiRouter.GET("/investigations/{id}", investigation.RunProgress)
 		apiRouter.POST("/investigations/{id}/cancel", investigation.Cancel)
 	}
+	if dependencies.AISettings != nil {
+		aiSettings := NewAISettings(dependencies.AISettings)
+		apiRouter.GET("/ai-settings", aiSettings.Status)
+		apiRouter.POST("/ai-settings/enable", aiSettings.Enable)
+		apiRouter.POST("/ai-settings/disable", aiSettings.Disable)
+		apiRouter.POST("/ai-settings/memory-consent", aiSettings.MemoryConsent)
+		apiRouter.POST("/ai-settings/credential", aiSettings.StoreCredential)
+		apiRouter.POST("/ai-settings/credential/rotate", aiSettings.RotateCredential)
+		apiRouter.POST("/ai-settings/credential/remove", aiSettings.RemoveCredentials)
+		apiRouter.POST("/ai-settings/reconcile", aiSettings.Reconcile)
+	}
 	if dependencies.Preferences != nil {
 		preferenceHandler := NewResources(nil, dependencies.Preferences, dependencies.Selection, dependencies.Cursors)
 		apiRouter.GET("/preferences", preferenceHandler.PreferencesGet)
@@ -316,6 +328,12 @@ func allowedMethods(path string) (string, bool) {
 	case apiPrefix + "/stream":
 		return "GET", true
 	case apiPrefix + "/cluster/profiles/import", apiPrefix + "/contexts/select", apiPrefix + "/namespace-scopes/validate", apiPrefix + "/dashboard/log-scan":
+		return "POST", true
+	case apiPrefix + "/ai-settings":
+		return "GET, HEAD", true
+	case apiPrefix + "/ai-settings/enable", apiPrefix + "/ai-settings/disable", apiPrefix + "/ai-settings/memory-consent",
+		apiPrefix + "/ai-settings/credential", apiPrefix + "/ai-settings/credential/rotate",
+		apiPrefix + "/ai-settings/credential/remove", apiPrefix + "/ai-settings/reconcile":
 		return "POST", true
 	case apiPrefix + "/namespace-scopes":
 		return "GET, HEAD, POST", true
