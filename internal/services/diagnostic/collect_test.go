@@ -377,3 +377,19 @@ func TestAsyncCollectionMergesCollectedHTTPRoutesIntoConditions(t *testing.T) {
 		t.Fatalf("collected unresolved HTTPRoute must produce an N3 Potential finding: %#v", done.Findings)
 	}
 }
+
+func TestAsyncCollectionMergesIngressTLSSecretsIntoInventory(t *testing.T) {
+	collector := &fakeCollector{result: CollectResult{
+		Operations:        1,
+		IngressTLSSecrets: []resources.TLSSecretRef{{Namespace: "portal", Name: "tls-cert", IngressName: "web"}},
+	}}
+	c := NewCoordinator("gen", time.Now, nil)
+	run, err := c.StartEnvironmentAsync(context.Background(), "dev", 1, resources.LocalIndexSnapshot{Generation: "gen"}, collector, Budget{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := waitForDone(t, c, run.ID)
+	if find(done.Findings, "C2", "tls-cert") == nil {
+		t.Fatalf("collected Ingress TLS secret must produce a C2 SecretPending finding: %#v", done.Findings)
+	}
+}

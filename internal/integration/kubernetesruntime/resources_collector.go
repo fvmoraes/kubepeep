@@ -40,6 +40,9 @@ type environmentCollector struct {
 	listNamespaces func(ctx context.Context) ([]resources.NamespaceDTO, bool, error)
 	// listHTTPRoutes performs the authorized bounded HTTPRoute list for N3. Injectable for tests.
 	listHTTPRoutes func(ctx context.Context) (resources.ListResult[resources.GatewayDTO], error)
+	// listIngressTLS projects internal-only Ingress TLS secret references (C1/C2).
+	// Injectable for tests; reads raw spec.tls secret names, never the public DTO.
+	listIngressTLS func(ctx context.Context) ([]resources.TLSSecretRef, bool, error)
 }
 
 // EnvironmentCollector returns the async Environment collector bound to a fixed
@@ -68,7 +71,36 @@ func (backend *ResourceBackend) EnvironmentCollector(binding namespaces.Selectio
 	collector.listHTTPRoutes = func(ctx context.Context) (resources.ListResult[resources.GatewayDTO], error) {
 		return backend.ListGatewayResources(ctx, binding, resolution, "http-routes", resources.ListOptions{Limit: 100}, nil)
 	}
+	collector.listIngressTLS = collector.backendListIngressTLS
 	return collector
+}
+
+// backendListIngressTLS projects internal-only Ingress TLS secret references. It
+// reads the raw Ingress spec.tls secret names (names only, never certificate data)
+// through the authorized unary client. The references stay in memory (collected
+// into the index, never serialized to the API nor cached), respecting
+// DoNotExposeTLSSecret. A cluster without ingresses-list permission returns
+// Forbidden, which the caller treats as uncollected.
+func (c *environmentCollector) backendListIngressTLS(ctx context.Context) ([]resources.TLSSecretRef, bool, error) {
+	requestContext, cancel, clients, err := c.backend.unary(ctx, c.binding)
+	if err != nil {
+		return nil, false, err
+	}
+	defer cancel()
+	list, err := clients.kubernetes.NetworkingV1().Ingresses("").List(requestContext, metav1.ListOptions{Limit: 100})
+	if err != nil {
+		return nil, false, mapResourceError(err)
+	}
+	var refs []resources.TLSSecretRef
+	for i := range list.Items {
+		ingress := &list.Items[i]
+		for _, tls := range ingress.Spec.TLS {
+			if tls.SecretName != "" {
+				refs = append(refs, resources.TLSSecretRef{Namespace: ingress.Namespace, Name: tls.SecretName, IngressName: ingress.Name})
+			}
+		}
+	}
+	return refs, list.Continue != "", nil
 }
 
 // backendListNamespaces lists cluster-scoped namespaces through the authorized
@@ -281,6 +313,26 @@ func (c *environmentCollector) Collect(ctx context.Context, request diagnostic.C
 			Operations: result.Operations, Domain: diagnostic.DomainNetwork,
 		})
 	}
+	if request.CollectIngressTLS && result.Operations < request.MaxOperations && ctx.Err() == nil {
+		if err := c.limiter.Wait(ctx); err != nil {
+			return result, err
+		}
+		result.Operations++
+		callCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		refs, stop, err := c.collectIngressTLS(callCtx)
+		cancel()
+		if err != nil {
+			return result, err
+		}
+		if stop {
+			result.Partial = true
+		}
+		result.IngressTLSSecrets = append(result.IngressTLSSecrets, refs...)
+		progress(diagnostic.CollectProgress{
+			Collected: total, Pending: 0, Denied: denied,
+			Operations: result.Operations, Domain: diagnostic.DomainConfig,
+		})
+	}
 	return result, nil
 }
 
@@ -431,6 +483,27 @@ func (c *environmentCollector) collectHTTPRoutes(ctx context.Context) ([]resourc
 		}
 	}
 	return result.Items, !result.Page.Complete || result.Page.Truncated, nil
+}
+
+// collectIngressTLS projects internal-only Ingress TLS secret references. Same
+// error contract as the other supplemental collections: 401 aborts, 429 or a
+// truncated page stops (partial), 403 leaves refs uncollected so the secret
+// inventory stays incomplete rather than inferring absence.
+func (c *environmentCollector) collectIngressTLS(ctx context.Context) ([]resources.TLSSecretRef, bool, error) {
+	refs, truncated, err := c.listIngressTLS(ctx)
+	if err != nil {
+		switch resources.ErrorCodeOf(err) {
+		case resources.CodeAuthenticationUnavailable:
+			return nil, false, err
+		case resources.CodeRateLimited:
+			return nil, true, nil
+		case resources.CodeForbidden:
+			return nil, false, nil
+		default:
+			return nil, true, nil
+		}
+	}
+	return refs, truncated, nil
 }
 
 // verify performs one authorized metadata-only GET and maps the outcome. The

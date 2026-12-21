@@ -69,6 +69,10 @@ type LocalIndexSnapshot struct {
 	// HTTPRoutes holds supplemental HTTPRoutes collected for N3. Empty for
 	// synchronous local runs.
 	HTTPRoutes []GatewayDTO `json:"-"`
+	// IngressTLSSecrets holds internal-only Ingress TLS secret references collected
+	// by the async Environment collection (C1/C2). In-memory only: never serialized
+	// to the API nor carried through the cache JSON clone (DoNotExposeTLSSecret).
+	IngressTLSSecrets []TLSSecretRef `json:"-"`
 }
 
 type Investigation struct {

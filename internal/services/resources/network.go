@@ -118,6 +118,18 @@ type IngressBackendDTO struct {
 	ServiceName string        `json:"serviceName"`
 	ServicePort TypedValueDTO `json:"servicePort"`
 }
+
+// TLSSecretRef is an internal-only structural reference to a Secret used by an
+// Ingress/Gateway TLS block. It carries names only (never certificate data) and
+// is deliberately NOT part of any public DTO: it is collected by the async
+// Environment collection into the in-memory index (json:"-"), so it never crosses
+// the cache JSON clone nor the API (DoNotExposeTLSSecret). The diagnostic engine
+// uses it for the C1/C2 secret inventory; the AI never sees the spec.
+type TLSSecretRef struct {
+	Namespace   string `json:"-"`
+	Name        string `json:"-"`
+	IngressName string `json:"-"`
+}
 type IngressPathDTO struct {
 	Host     string            `json:"host"`
 	Path     string            `json:"path"`

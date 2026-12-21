@@ -768,7 +768,7 @@ func TestSecretInventoryAggregatesProjectedRefsAndDeclaresIndirectGaps(t *testin
 	if inventory.Certainty != Incomplete || inventory.Impact != Info || inventory.Domain != DomainConfig || inventory.Subject.Kind != "Secret" {
 		t.Fatalf("SecretInventory must be Incomplete/Info/Config/Secret: %#v", inventory)
 	}
-	wantGaps := []string{"SecretsNotLoaded", "ServiceAccountRefsUnprojected", "IngressTLSRefsUnprojected", "GatewayRefsUnprojected"}
+	wantGaps := []string{"SecretsNotLoaded", "ServiceAccountRefsUnprojected", "GatewayRefsUnprojected"}
 	if !reflect.DeepEqual(inventory.Gaps, wantGaps) {
 		t.Fatalf("gaps = %#v want %#v", inventory.Gaps, wantGaps)
 	}
@@ -1171,5 +1171,32 @@ func TestStorageReciprocalMatchRejectsRecycledClaimUID(t *testing.T) {
 	}
 	if find(got, "S1", "good") != nil {
 		t.Fatal("reciprocal UID match must not produce a divergence")
+	}
+}
+
+func TestIngressTLSSecretRefsFeedSecretInventoryAndPending(t *testing.T) {
+	t.Parallel()
+	index := resources.LocalIndexSnapshot{
+		Generation:        "gen",
+		IngressTLSSecrets: []resources.TLSSecretRef{{Namespace: "portal", Name: "tls-cert", IngressName: "web"}},
+	}
+	got := Evaluate(Input{Index: index})
+	var inventory *Finding
+	for i := range got {
+		if got[i].Rule == "C1" && got[i].Code == "SecretInventory" && got[i].Subject.Namespace == "portal" {
+			inventory = &got[i]
+		}
+	}
+	if inventory == nil || inventory.Counts["required"] != 1 || inventory.Counts["referenced"] != 1 {
+		t.Fatalf("Ingress TLS ref must count as a required secret reference: %#v", inventory)
+	}
+	for _, gap := range inventory.Gaps {
+		if gap == "IngressTLSRefsUnprojected" {
+			t.Fatalf("Ingress TLS refs are now projected; gap must be removed: %#v", inventory.Gaps)
+		}
+	}
+	pending := find(got, "C2", "tls-cert")
+	if pending == nil || pending.Subject.Kind != "Secret" || pending.Certainty != Unknown || pending.Code != "SecretPending" {
+		t.Fatalf("Ingress TLS secret must surface as Unknown SecretPending: %#v", pending)
 	}
 }

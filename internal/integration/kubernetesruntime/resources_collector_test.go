@@ -679,3 +679,76 @@ func TestCollectorHTTPRouteSkippedWhenBudgetExhausted(t *testing.T) {
 		t.Fatalf("HTTPRoute collection must be skipped at the ceiling: calls=%d %#v err=%v", calls, result, err)
 	}
 }
+
+func tlsCollector(listIngressTLS func(context.Context) ([]resources.TLSSecretRef, bool, error)) *environmentCollector {
+	c := fastCollector(func(context.Context, diagnostic.PendingRef) error { return nil })
+	c.listIngressTLS = listIngressTLS
+	return c
+}
+
+func TestCollectorCollectsIngressTLSWithinBudget(t *testing.T) {
+	t.Parallel()
+	c := tlsCollector(func(context.Context) ([]resources.TLSSecretRef, bool, error) {
+		return []resources.TLSSecretRef{{Namespace: "portal", Name: "tls-cert", IngressName: "web"}}, false, nil
+	})
+	result, err := c.Collect(context.Background(), diagnostic.CollectRequest{MaxOperations: 120, CollectIngressTLS: true}, func(diagnostic.CollectProgress) {})
+	if err != nil || len(result.IngressTLSSecrets) != 1 || result.Operations != 1 || result.Partial {
+		t.Fatalf("Ingress TLS collection wrong: %#v err=%v", result, err)
+	}
+}
+
+func TestCollectorIngressTLSUnauthorizedAborts(t *testing.T) {
+	t.Parallel()
+	c := tlsCollector(func(context.Context) ([]resources.TLSSecretRef, bool, error) {
+		return nil, false, unauthorizedErr()
+	})
+	if _, err := c.Collect(context.Background(), diagnostic.CollectRequest{MaxOperations: 120, CollectIngressTLS: true}, func(diagnostic.CollectProgress) {}); err == nil {
+		t.Fatal("401 on Ingress TLS collection must abort")
+	}
+}
+
+func TestCollectorIngressTLSRateLimitStopsPartial(t *testing.T) {
+	t.Parallel()
+	c := tlsCollector(func(context.Context) ([]resources.TLSSecretRef, bool, error) {
+		return nil, false, resources.NewRateLimitedError(5*time.Second, nil)
+	})
+	result, err := c.Collect(context.Background(), diagnostic.CollectRequest{MaxOperations: 120, CollectIngressTLS: true}, func(diagnostic.CollectProgress) {})
+	if err != nil || !result.Partial || len(result.IngressTLSSecrets) != 0 {
+		t.Fatalf("429 must stop partial: %#v err=%v", result, err)
+	}
+}
+
+func TestCollectorIngressTLSForbiddenLeavesUncollected(t *testing.T) {
+	t.Parallel()
+	c := tlsCollector(func(context.Context) ([]resources.TLSSecretRef, bool, error) {
+		return nil, false, forbiddenErr()
+	})
+	result, err := c.Collect(context.Background(), diagnostic.CollectRequest{MaxOperations: 120, CollectIngressTLS: true}, func(diagnostic.CollectProgress) {})
+	if err != nil || len(result.IngressTLSSecrets) != 0 || result.Partial {
+		t.Fatalf("403 must leave Ingress TLS refs uncollected: %#v err=%v", result, err)
+	}
+}
+
+func TestCollectorIngressTLSTruncatedIsPartial(t *testing.T) {
+	t.Parallel()
+	c := tlsCollector(func(context.Context) ([]resources.TLSSecretRef, bool, error) {
+		return []resources.TLSSecretRef{{Namespace: "portal", Name: "tls-cert"}}, true, nil
+	})
+	result, err := c.Collect(context.Background(), diagnostic.CollectRequest{MaxOperations: 120, CollectIngressTLS: true}, func(diagnostic.CollectProgress) {})
+	if err != nil || !result.Partial || len(result.IngressTLSSecrets) != 1 {
+		t.Fatalf("truncated Ingress TLS page must be partial: %#v err=%v", result, err)
+	}
+}
+
+func TestCollectorIngressTLSSkippedWhenBudgetExhausted(t *testing.T) {
+	t.Parallel()
+	calls := 0
+	c := tlsCollector(func(context.Context) ([]resources.TLSSecretRef, bool, error) {
+		calls++
+		return nil, false, nil
+	})
+	result, err := c.Collect(context.Background(), diagnostic.CollectRequest{MaxOperations: 1, CollectIngressTLS: true, PendingRefs: []diagnostic.PendingRef{ref("ConfigMap", "a")}}, func(diagnostic.CollectProgress) {})
+	if err != nil || calls != 0 || len(result.IngressTLSSecrets) != 0 {
+		t.Fatalf("Ingress TLS collection must be skipped at the ceiling: calls=%d %#v err=%v", calls, result, err)
+	}
+}

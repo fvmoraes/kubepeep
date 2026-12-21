@@ -589,6 +589,11 @@ func (e engine) secretInventory() []Finding {
 			add(workload.Namespace, ref.Name, ref.Optional)
 		}
 	}
+	// Internal-only Ingress TLS secret references (collected in memory, never via
+	// the public DTO). A TLS secretName is a required reference.
+	for _, ref := range e.input.Index.IngressTLSSecrets {
+		add(ref.Namespace, ref.Name, false)
+	}
 	var findings []Finding
 	for namespace, stat := range refs {
 		findings = append(findings, Finding{
@@ -599,7 +604,7 @@ func (e engine) secretInventory() []Finding {
 				"required":   int64(len(stat.required)),
 				"optional":   int64(len(stat.optional)),
 			},
-			Gaps: []string{"SecretsNotLoaded", "ServiceAccountRefsUnprojected", "IngressTLSRefsUnprojected", "GatewayRefsUnprojected"},
+			Gaps: []string{"SecretsNotLoaded", "ServiceAccountRefsUnprojected", "GatewayRefsUnprojected"},
 		})
 	}
 	return findings
@@ -645,6 +650,14 @@ func (e engine) configPending() []Finding {
 	}
 	for _, workload := range e.input.Index.Workloads {
 		collect(workload.Namespace, workload.ConfigMapRefs, workload.SecretRefs)
+	}
+	// Internal-only Ingress TLS secret references are required references; Secrets
+	// are not retained in the index, so they surface as Unknown SecretPending.
+	for _, ref := range e.input.Index.IngressTLSSecrets {
+		if requiredSecret[ref.Namespace] == nil {
+			requiredSecret[ref.Namespace] = make(map[string]struct{})
+		}
+		requiredSecret[ref.Namespace][ref.Name] = struct{}{}
 	}
 	var findings []Finding
 	for namespace, names := range requiredConfig {

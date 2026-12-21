@@ -81,6 +81,9 @@ type CollectRequest struct {
 	// CollectHTTPRoutes requests supplemental HTTPRoute collection for the N3
 	// route rules, within the same operation budget.
 	CollectHTTPRoutes bool
+	// CollectIngressTLS requests internal-only Ingress TLS secret reference
+	// projection for the C1/C2 secret inventory, within the same operation budget.
+	CollectIngressTLS bool
 }
 
 // CollectResult carries verification outcomes and accounting. Denied lists
@@ -106,6 +109,8 @@ type CollectResult struct {
 	Namespaces []resources.NamespaceDTO
 	// HTTPRoutes holds supplemental HTTPRoutes collected for N3.
 	HTTPRoutes []resources.GatewayDTO
+	// IngressTLSSecrets holds internal-only Ingress TLS secret references (C1/C2).
+	IngressTLSSecrets []resources.TLSSecretRef
 }
 
 // Collector performs bounded, authorized collection beyond the cached index. It
@@ -208,6 +213,7 @@ func (c *Coordinator) driveCollection(ctx context.Context, run *Run, index resou
 		CollectResourceQuotas:    true,
 		CollectNamespaces:        true,
 		CollectHTTPRoutes:        true,
+		CollectIngressTLS:        true,
 	}
 	progress := func(p CollectProgress) {
 		c.mu.Lock()
@@ -249,6 +255,9 @@ func (c *Coordinator) driveCollection(ctx context.Context, run *Run, index resou
 	}
 	if len(result.HTTPRoutes) > 0 {
 		index.HTTPRoutes = append(index.HTTPRoutes, result.HTTPRoutes...)
+	}
+	if len(result.IngressTLSSecrets) > 0 {
+		index.IngressTLSSecrets = append(index.IngressTLSSecrets, result.IngressTLSSecrets...)
 	}
 	findings := Evaluate(Input{Index: index, Now: c.now().UTC(), Denied: result.Denied})
 	findings = applyVerifications(findings, result.Verifications)
