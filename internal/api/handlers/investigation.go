@@ -27,7 +27,13 @@ type InvestigationHandler struct {
 }
 
 func NewInvestigation(service InvestigationService, selection SelectionReader) *InvestigationHandler {
-	return &InvestigationHandler{service: service, selection: selection, coordinator: diagnostic.NewCoordinator("", time.Now, nil)}
+	return NewInvestigationWithCoordinator(service, selection, diagnostic.NewCoordinator("", time.Now, nil))
+}
+
+// NewInvestigationWithCoordinator builds the handler over a shared coordinator so
+// the AI analysis flow can read the same local runs.
+func NewInvestigationWithCoordinator(service InvestigationService, selection SelectionReader, coordinator *diagnostic.Coordinator) *InvestigationHandler {
+	return &InvestigationHandler{service: service, selection: selection, coordinator: coordinator}
 }
 
 func (handler *InvestigationHandler) Get(w http.ResponseWriter, r *http.Request) {

@@ -25,6 +25,8 @@ import (
 	httpapp "github.com/fvmoraes/kubepeep/internal/app"
 	"github.com/fvmoraes/kubepeep/internal/buildinfo"
 	productconfig "github.com/fvmoraes/kubepeep/internal/config"
+	"github.com/fvmoraes/kubepeep/internal/integration/aigateway"
+	"github.com/fvmoraes/kubepeep/internal/integration/aiollama"
 	"github.com/fvmoraes/kubepeep/internal/integration/kubeconfigimport"
 	kuberuntime "github.com/fvmoraes/kubepeep/internal/integration/kubernetesruntime"
 	"github.com/fvmoraes/kubepeep/internal/integration/secretservice"
@@ -323,6 +325,13 @@ func Compose(ctx context.Context, options Options) (*Platform, error) {
 		return vault
 	}), time.Now)
 
+	// AI egress gateway (5D/5F): the single network boundary. Ollama is local
+	// loopback-only; the transport refuses any non-loopback destination. The
+	// adapter exposes the handler-facing preview/analyze contract.
+	aiEndpoint, _ := aiollama.ParseEndpoint("http://127.0.0.1:11434")
+	aiGateway := aigateway.NewGateway(aigateway.NewHTTPTransport(30*time.Second), aiollama.DefaultDescriptor, aiEndpoint, aigateway.CostBudget{MaxTokens: 16384})
+	aiAnalysis := newAIAnalysisAdapter(aiGateway)
+
 	gingerConfig := options.Config.ToGinger(options.Layout.Database)
 	application, err := httpapp.New(httpapp.Options{
 		Config: &gingerConfig,
@@ -343,6 +352,7 @@ func Compose(ctx context.Context, options Options) (*Platform, error) {
 		Resources:     resourceBackend,
 		Investigation: resourceBackend,
 		AISettings:    aiSettings,
+		AIAnalysis:    aiAnalysis,
 		Diagnostics:   dashboardBackend,
 		Streams:       resourceBackend,
 		Preferences:   preferenceService,

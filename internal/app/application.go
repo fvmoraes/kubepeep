@@ -40,6 +40,7 @@ type Options struct {
 	Resources     handlers.ResourceService
 	Investigation handlers.InvestigationService
 	AISettings    handlers.AISettingsService
+	AIAnalysis    handlers.AIAnalysisService
 	Diagnostics   handlers.DiagnosticsService
 	Streams       handlers.ResourceStreamService
 	Preferences   handlers.PreferenceService
@@ -158,6 +159,7 @@ func New(options Options) (*Application, error) {
 		Resources:     options.Resources,
 		Investigation: options.Investigation,
 		AISettings:    options.AISettings,
+		AIAnalysis:    options.AIAnalysis,
 		Diagnostics:   options.Diagnostics,
 		Preferences:   options.Preferences,
 		Actions:       options.Actions,
