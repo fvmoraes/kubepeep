@@ -61,14 +61,10 @@ type Result struct {
 }
 
 // PayloadHash returns the hex SHA-256 of the marshaled alias-only preview. The
-// consent must be bound to this exact value.
+// consent must be bound to this exact value. It delegates to aiexport so the
+// preview UI and the gateway bind to the identical hash.
 func PayloadHash(preview aiexport.Preview) (string, error) {
-	payload, err := json.Marshal(preview)
-	if err != nil {
-		return "", fmt.Errorf("aigateway: marshal preview: %w", err)
-	}
-	sum := sha256.Sum256(payload)
-	return hex.EncodeToString(sum[:]), nil
+	return aiexport.PreviewHash(preview)
 }
 
 // Send validates, authorizes and performs one alias-only analysis send. Every
