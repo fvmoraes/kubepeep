@@ -7,6 +7,100 @@ versions follow [Semantic Versioning](https://semver.org/) **without the `v`
 prefix** (official tags: `1.4.2`, `1.4.3`, …), and entries are generated
 automatically from Conventional Commits by `.github/workflows/release.yml`.
 
+## [0.14.1] - 2026-12-21
+
+## Changed
+- Merge pull request #63 from fvmoraes/plan/product-evolution-0.14.0
+- Fix workflow shellcheck findings (array index expansion and mkdir mode)
+- Add inline data decode/edit/rollback and bulk delete for ConfigMaps and Secrets
+- Add an architectural dependency test keeping AI adapters and gateway free of Kubernetes clients and actions
+- Document the AI Investigation BETA architecture, security boundaries and send flow
+- Add visual and accessibility E2E for the AI analysis preview panel across widths and keyboard
+- Add the explicit AI analysis preview panel with send-once consent and keep-local, gated to complete runs
+- Expose the alias-only AI preview and consent-bound analysis over the local API with a shared run coordinator
+- Add gateway orchestration caching the exact consented preview by hash with session discard
+- Add the alias-only preview report with consent-binding hash, cost estimate and shared/not-included categories
+- Add the loopback-only HTTP egress transport with timeout and an end-to-end simulated Ollama path
+- Add the AI egress gateway with payload-bound send consent, cost ceiling and zero egress before consent
+- Add pure Ollama request builders, response decoding and a simulated loopback server contract
+- Add the Ollama loopback-only endpoint guard, immutable descriptor and typed error categories
+- Add the AI Investigation BETA settings card with an accessible enablement dialog and credential lifecycle
+- Wire the AI settings core into the local API with lazy vault resolution and consented memory fallback
+- Add the Linux Secret Service vault adapter with a protected DH session and offline fake-bus tests
+- Add lazy 15-minute idle expiry and transactional credential rotation with local reconciliation
+- Add the aisettings core: vault contract, enablement consent, credential lifecycle and immediate revocation
+- Add pure alias-only investigation tools with prompt-injection and replay canaries
+- Add aiexport architectural isolation test and disconnected-transport preview validation
+- Add E2 Node pressure rule gated by express authorization
+- Project Gateway listener TLS certificateRefs via the internal-only layer for C1/C2
+- Add the aiexport leaf: minimized alias-only export DTO, classification and ephemeral preview
+- Project Ingress TLS secret refs via an internal-only layer for the C1/C2 secret inventory
+- Refine S1 reciprocal binding match by claim UID to reject recycled names
+- Add accessibility E2E for the investigation: keyboard, live status, text badges, widths, reduced motion
+- Exclude authorization reviews (SSAR) from the audit read-only proof
+- Extend the Kind collection probe with optional audit-log read-only verification
+- Add W4 rule correlating liveness probes with container restarts
+- Document the entrypoint layout and the Wails root-main requirement
+- Add N3 HTTPRoute condition rules from supplemental HTTPRoute collection
+- Add E2 rule for namespaces stuck terminating from supplemental namespace collection
+- Add W4 rule for named Service targetPorts unresolved by backing pods
+- Add opt-in real-Kind probe validating async collection read-only, RBAC and cancel
+- Add E2 rule for ResourceQuota usage near the hard limit
+- Add N3 Gateway condition rules from supplemental Gateway API collection
+- Add E2 rule for replica concentration on a single node
+- Add N3 rule for Ingress backends whose Service is not visible in scope
+- Add W4 rule for regular containers with neither requests nor limits
+- Add W5 HPA scaling rules from supplemental HorizontalPodAutoscaler collection
+- Add E2 resilience rule for PodDisruptionBudgets with no disruption margin
+- Extend async collection to supplemental domains and add the S1 storage inventory rule
+- Add visual E2E tests for the Environment collection flow in the overview
+- Add Escape-to-cancel keyboard support and an Investigation tab visual E2E test
+- Add the Resource investigation panel to the workspace Investigation tab
+- Embed the Environment investigation in the cluster overview
+- Add Environment collection flow component with bounded polling, cancel and partial summary
+- Add investigation findings presentation component and complete the collection client surface
+- Expose async Environment collection over HTTP with progress polling and cancellation
+- Add async Environment collection contract and authorized metadata-only verification adapter
+- Add C1 secret inventory aggregate with explicit indirect-reference gaps
+- Expand the local rule catalog with W3 batch states, N2 endpoint readiness and S3 claim consumers
+- Add C1 config inventory and C2 pending references with structural ConfigMap/Secret refs (G1)
+- Expand the local rule catalog with W1 pod attention, E1 warning events and S2 PVC phase
+- Add Environment domain aggregation and the N1 service-selector rule with six-state fixtures
+- Add a local Run contract with two-hop neighborhood scoping, budget and idempotent cancel
+- Expose the local six-state investigation under a CSRF-protected POST with cached-index cost parity
+- Project deterministic local findings with six certainty states separated from coverage and impact
+- Carry object UID through the local index and match owners and events by UID
+- Keep interactive-first admission active without the metrics endpoint
+- Replay shared watch snapshots once without overflowing the live delta queue
+- Check SSE bounds per event and reuse a fresh confirmed Pod revision on navigation
+- Stop warm cycles on throttling or hidden tabs and signal incomplete metrics coverage
+- Restrict RBAC hints to explicit denials for the selected target
+- Flush deltas after snapshot delivery, bound previews by bytes and release cancelled admissions safely
+- Isolate manual CLI provenance pilot and pin offline verifier identity (12)
+- Preview a bounded, local support report from cached diagnostics (11)
+- Count active metrics collections in the local traffic report
+- Prove the session lifecycle end to end and name every denial (10)
+- Budget background refreshes under 429 pressure (09)
+- Close the stream and collection incidents of phase 0 (08)
+- Suggest the next permitted read in Investigation (07)
+- Name the denied capability at the point of failure (06)
+- Make the known-namespace path primary when listing is denied (05)
+- Run the restored 50x10 browser probes on every push (T2)
+- Derive source-build identity from VCS metadata (04)
+- Restore keyboard focus after Escape in the kubeconfig dialog (03)
+- Accept every sidebar navigation group in preferences (03B)
+- Report zero-acceptance bulk outcomes as failures (02)
+- Stop treating failed metric collections as pending (01)
+- Keep authorized PVCs visible when Nodes reads are denied (01A)
+- Restore opt-in Kind browser probes with explicit All-scope contract
+
+## Download
+
+Permanently-updated links: https://github.com/fvmoraes/kubepeep/blob/main/docs/download.md
+
+## Full Changelog
+**Full Changelog**: https://github.com/fvmoraes/kubepeep/compare/0.14.0...0.14.1
+
 ## [0.14.0] - 2026-12-19
 
 ## Added
@@ -900,3 +994,4 @@ Permanently-updated links: https://github.com/fvmoraes/kubepeep/blob/main/docs/d
 [0.13.1]: https://github.com/fvmoraes/kubepeep/releases/tag/0.13.1
 [0.13.2]: https://github.com/fvmoraes/kubepeep/releases/tag/0.13.2
 [0.14.0]: https://github.com/fvmoraes/kubepeep/releases/tag/0.14.0
+[0.14.1]: https://github.com/fvmoraes/kubepeep/releases/tag/0.14.1
