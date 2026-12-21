@@ -594,6 +594,10 @@ func (e engine) secretInventory() []Finding {
 	for _, ref := range e.input.Index.IngressTLSSecrets {
 		add(ref.Namespace, ref.Name, false)
 	}
+	// Internal-only Gateway listener TLS certificateRefs (Secret kind only).
+	for _, ref := range e.input.Index.GatewayTLSSecrets {
+		add(ref.Namespace, ref.Name, false)
+	}
 	var findings []Finding
 	for namespace, stat := range refs {
 		findings = append(findings, Finding{
@@ -604,7 +608,7 @@ func (e engine) secretInventory() []Finding {
 				"required":   int64(len(stat.required)),
 				"optional":   int64(len(stat.optional)),
 			},
-			Gaps: []string{"SecretsNotLoaded", "ServiceAccountRefsUnprojected", "GatewayRefsUnprojected"},
+			Gaps: []string{"SecretsNotLoaded", "ServiceAccountRefsUnprojected"},
 		})
 	}
 	return findings
@@ -654,6 +658,12 @@ func (e engine) configPending() []Finding {
 	// Internal-only Ingress TLS secret references are required references; Secrets
 	// are not retained in the index, so they surface as Unknown SecretPending.
 	for _, ref := range e.input.Index.IngressTLSSecrets {
+		if requiredSecret[ref.Namespace] == nil {
+			requiredSecret[ref.Namespace] = make(map[string]struct{})
+		}
+		requiredSecret[ref.Namespace][ref.Name] = struct{}{}
+	}
+	for _, ref := range e.input.Index.GatewayTLSSecrets {
 		if requiredSecret[ref.Namespace] == nil {
 			requiredSecret[ref.Namespace] = make(map[string]struct{})
 		}

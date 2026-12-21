@@ -73,6 +73,9 @@ type LocalIndexSnapshot struct {
 	// by the async Environment collection (C1/C2). In-memory only: never serialized
 	// to the API nor carried through the cache JSON clone (DoNotExposeTLSSecret).
 	IngressTLSSecrets []TLSSecretRef `json:"-"`
+	// GatewayTLSSecrets holds internal-only Gateway listener TLS certificateRefs
+	// collected by the async Environment collection (C1/C2). In-memory only.
+	GatewayTLSSecrets []TLSSecretRef `json:"-"`
 }
 
 type Investigation struct {

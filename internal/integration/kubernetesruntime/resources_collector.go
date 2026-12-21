@@ -9,6 +9,7 @@ import (
 	"github.com/fvmoraes/kubepeep/internal/services/resources"
 	"golang.org/x/time/rate"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 )
 
@@ -43,6 +44,9 @@ type environmentCollector struct {
 	// listIngressTLS projects internal-only Ingress TLS secret references (C1/C2).
 	// Injectable for tests; reads raw spec.tls secret names, never the public DTO.
 	listIngressTLS func(ctx context.Context) ([]resources.TLSSecretRef, bool, error)
+	// listGatewayTLS projects internal-only Gateway listener TLS certificateRefs
+	// (C1/C2). Injectable for tests; reads raw certificateRef names, never the DTO.
+	listGatewayTLS func(ctx context.Context) ([]resources.TLSSecretRef, bool, error)
 }
 
 // EnvironmentCollector returns the async Environment collector bound to a fixed
@@ -72,6 +76,7 @@ func (backend *ResourceBackend) EnvironmentCollector(binding namespaces.Selectio
 		return backend.ListGatewayResources(ctx, binding, resolution, "http-routes", resources.ListOptions{Limit: 100}, nil)
 	}
 	collector.listIngressTLS = collector.backendListIngressTLS
+	collector.listGatewayTLS = collector.backendListGatewayTLS
 	return collector
 }
 
@@ -96,11 +101,54 @@ func (c *environmentCollector) backendListIngressTLS(ctx context.Context) ([]res
 		ingress := &list.Items[i]
 		for _, tls := range ingress.Spec.TLS {
 			if tls.SecretName != "" {
-				refs = append(refs, resources.TLSSecretRef{Namespace: ingress.Namespace, Name: tls.SecretName, IngressName: ingress.Name})
+				refs = append(refs, resources.TLSSecretRef{Namespace: ingress.Namespace, Name: tls.SecretName, SourceKind: "Ingress", SourceName: ingress.Name})
 			}
 		}
 	}
 	return refs, list.Continue != "", nil
+}
+
+// backendListGatewayTLS projects internal-only Gateway listener TLS certificate
+// references. It reads the raw Gateway spec.listeners[].tls.certificateRefs names
+// (Secret kind only, never certificate data) through the authorized dynamic client.
+// The references stay in memory (collected into the index, never serialized to the
+// API nor cached), respecting DoNotExposeTLSSecret. An unserved Gateway API CRD or
+// a cluster without gateways-list permission leaves refs uncollected.
+func (c *environmentCollector) backendListGatewayTLS(ctx context.Context) ([]resources.TLSSecretRef, bool, error) {
+	requestContext, cancel, clients, err := c.backend.unary(ctx, c.binding)
+	if err != nil {
+		return nil, false, err
+	}
+	defer cancel()
+	gvr := schema.GroupVersionResource{Group: "gateway.networking.k8s.io", Version: "v1", Resource: "gateways"}
+	list, err := clients.dynamic.Resource(gvr).Namespace("").List(requestContext, metav1.ListOptions{Limit: 100})
+	if err != nil {
+		return nil, false, mapResourceError(err)
+	}
+	var refs []resources.TLSSecretRef
+	for i := range list.Items {
+		gateway := &list.Items[i]
+		listeners, _, _ := unstructured.NestedSlice(gateway.Object, "spec", "listeners")
+		for _, listener := range listeners {
+			listenerMap, ok := listener.(map[string]any)
+			if !ok {
+				continue
+			}
+			certRefs, _, _ := unstructured.NestedSlice(listenerMap, "tls", "certificateRefs")
+			for _, certRef := range certRefs {
+				refMap, ok := certRef.(map[string]any)
+				if !ok {
+					continue
+				}
+				name, _, _ := unstructured.NestedString(refMap, "name")
+				kind, _, _ := unstructured.NestedString(refMap, "kind")
+				if name != "" && (kind == "" || kind == "Secret") {
+					refs = append(refs, resources.TLSSecretRef{Namespace: gateway.GetNamespace(), Name: name, SourceKind: "Gateway", SourceName: gateway.GetName()})
+				}
+			}
+		}
+	}
+	return refs, list.GetContinue() != "", nil
 }
 
 // backendListNamespaces lists cluster-scoped namespaces through the authorized
@@ -333,6 +381,26 @@ func (c *environmentCollector) Collect(ctx context.Context, request diagnostic.C
 			Operations: result.Operations, Domain: diagnostic.DomainConfig,
 		})
 	}
+	if request.CollectGatewayTLS && result.Operations < request.MaxOperations && ctx.Err() == nil {
+		if err := c.limiter.Wait(ctx); err != nil {
+			return result, err
+		}
+		result.Operations++
+		callCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		gatewayRefs, stop, err := c.collectGatewayTLS(callCtx)
+		cancel()
+		if err != nil {
+			return result, err
+		}
+		if stop {
+			result.Partial = true
+		}
+		result.GatewayTLSSecrets = append(result.GatewayTLSSecrets, gatewayRefs...)
+		progress(diagnostic.CollectProgress{
+			Collected: total, Pending: 0, Denied: denied,
+			Operations: result.Operations, Domain: diagnostic.DomainConfig,
+		})
+	}
 	return result, nil
 }
 
@@ -498,6 +566,26 @@ func (c *environmentCollector) collectIngressTLS(ctx context.Context) ([]resourc
 		case resources.CodeRateLimited:
 			return nil, true, nil
 		case resources.CodeForbidden:
+			return nil, false, nil
+		default:
+			return nil, true, nil
+		}
+	}
+	return refs, truncated, nil
+}
+
+// collectGatewayTLS projects internal-only Gateway listener TLS certificateRefs.
+// Same error contract as collectIngressTLS; an unserved Gateway API CRD
+// (FeatureUnavailable) leaves refs uncollected rather than erroring.
+func (c *environmentCollector) collectGatewayTLS(ctx context.Context) ([]resources.TLSSecretRef, bool, error) {
+	refs, truncated, err := c.listGatewayTLS(ctx)
+	if err != nil {
+		switch resources.ErrorCodeOf(err) {
+		case resources.CodeAuthenticationUnavailable:
+			return nil, false, err
+		case resources.CodeRateLimited:
+			return nil, true, nil
+		case resources.CodeForbidden, resources.CodeFeatureUnavailable:
 			return nil, false, nil
 		default:
 			return nil, true, nil

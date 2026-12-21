@@ -381,7 +381,7 @@ func TestAsyncCollectionMergesCollectedHTTPRoutesIntoConditions(t *testing.T) {
 func TestAsyncCollectionMergesIngressTLSSecretsIntoInventory(t *testing.T) {
 	collector := &fakeCollector{result: CollectResult{
 		Operations:        1,
-		IngressTLSSecrets: []resources.TLSSecretRef{{Namespace: "portal", Name: "tls-cert", IngressName: "web"}},
+		IngressTLSSecrets: []resources.TLSSecretRef{{Namespace: "portal", Name: "tls-cert", SourceKind: "Ingress", SourceName: "web"}},
 	}}
 	c := NewCoordinator("gen", time.Now, nil)
 	run, err := c.StartEnvironmentAsync(context.Background(), "dev", 1, resources.LocalIndexSnapshot{Generation: "gen"}, collector, Budget{})
@@ -391,5 +391,21 @@ func TestAsyncCollectionMergesIngressTLSSecretsIntoInventory(t *testing.T) {
 	done := waitForDone(t, c, run.ID)
 	if find(done.Findings, "C2", "tls-cert") == nil {
 		t.Fatalf("collected Ingress TLS secret must produce a C2 SecretPending finding: %#v", done.Findings)
+	}
+}
+
+func TestAsyncCollectionMergesGatewayTLSSecretsIntoInventory(t *testing.T) {
+	collector := &fakeCollector{result: CollectResult{
+		Operations:        1,
+		GatewayTLSSecrets: []resources.TLSSecretRef{{Namespace: "portal", Name: "gw-cert", SourceKind: "Gateway", SourceName: "gw"}},
+	}}
+	c := NewCoordinator("gen", time.Now, nil)
+	run, err := c.StartEnvironmentAsync(context.Background(), "dev", 1, resources.LocalIndexSnapshot{Generation: "gen"}, collector, Budget{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := waitForDone(t, c, run.ID)
+	if find(done.Findings, "C2", "gw-cert") == nil {
+		t.Fatalf("collected Gateway TLS secret must produce a C2 SecretPending finding: %#v", done.Findings)
 	}
 }

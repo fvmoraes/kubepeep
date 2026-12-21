@@ -689,7 +689,7 @@ func tlsCollector(listIngressTLS func(context.Context) ([]resources.TLSSecretRef
 func TestCollectorCollectsIngressTLSWithinBudget(t *testing.T) {
 	t.Parallel()
 	c := tlsCollector(func(context.Context) ([]resources.TLSSecretRef, bool, error) {
-		return []resources.TLSSecretRef{{Namespace: "portal", Name: "tls-cert", IngressName: "web"}}, false, nil
+		return []resources.TLSSecretRef{{Namespace: "portal", Name: "tls-cert", SourceKind: "Ingress", SourceName: "web"}}, false, nil
 	})
 	result, err := c.Collect(context.Background(), diagnostic.CollectRequest{MaxOperations: 120, CollectIngressTLS: true}, func(diagnostic.CollectProgress) {})
 	if err != nil || len(result.IngressTLSSecrets) != 1 || result.Operations != 1 || result.Partial {
@@ -750,5 +750,67 @@ func TestCollectorIngressTLSSkippedWhenBudgetExhausted(t *testing.T) {
 	result, err := c.Collect(context.Background(), diagnostic.CollectRequest{MaxOperations: 1, CollectIngressTLS: true, PendingRefs: []diagnostic.PendingRef{ref("ConfigMap", "a")}}, func(diagnostic.CollectProgress) {})
 	if err != nil || calls != 0 || len(result.IngressTLSSecrets) != 0 {
 		t.Fatalf("Ingress TLS collection must be skipped at the ceiling: calls=%d %#v err=%v", calls, result, err)
+	}
+}
+
+func gatewayTLSCollector(listGatewayTLS func(context.Context) ([]resources.TLSSecretRef, bool, error)) *environmentCollector {
+	c := fastCollector(func(context.Context, diagnostic.PendingRef) error { return nil })
+	c.listGatewayTLS = listGatewayTLS
+	return c
+}
+
+func TestCollectorCollectsGatewayTLSWithinBudget(t *testing.T) {
+	t.Parallel()
+	c := gatewayTLSCollector(func(context.Context) ([]resources.TLSSecretRef, bool, error) {
+		return []resources.TLSSecretRef{{Namespace: "portal", Name: "gw-cert", SourceKind: "Gateway", SourceName: "gw"}}, false, nil
+	})
+	result, err := c.Collect(context.Background(), diagnostic.CollectRequest{MaxOperations: 120, CollectGatewayTLS: true}, func(diagnostic.CollectProgress) {})
+	if err != nil || len(result.GatewayTLSSecrets) != 1 || result.Operations != 1 || result.Partial {
+		t.Fatalf("Gateway TLS collection wrong: %#v err=%v", result, err)
+	}
+}
+
+func TestCollectorGatewayTLSUnauthorizedAborts(t *testing.T) {
+	t.Parallel()
+	c := gatewayTLSCollector(func(context.Context) ([]resources.TLSSecretRef, bool, error) {
+		return nil, false, unauthorizedErr()
+	})
+	if _, err := c.Collect(context.Background(), diagnostic.CollectRequest{MaxOperations: 120, CollectGatewayTLS: true}, func(diagnostic.CollectProgress) {}); err == nil {
+		t.Fatal("401 on Gateway TLS collection must abort")
+	}
+}
+
+func TestCollectorGatewayTLSUnservedCRDLeavesUncollected(t *testing.T) {
+	t.Parallel()
+	c := gatewayTLSCollector(func(context.Context) ([]resources.TLSSecretRef, bool, error) {
+		return nil, false, resourceDomain(resources.CodeFeatureUnavailable, "Gateway API not served", nil)
+	})
+	result, err := c.Collect(context.Background(), diagnostic.CollectRequest{MaxOperations: 120, CollectGatewayTLS: true}, func(diagnostic.CollectProgress) {})
+	if err != nil || len(result.GatewayTLSSecrets) != 0 || result.Partial {
+		t.Fatalf("unserved Gateway CRD must leave refs uncollected: %#v err=%v", result, err)
+	}
+}
+
+func TestCollectorGatewayTLSTruncatedIsPartial(t *testing.T) {
+	t.Parallel()
+	c := gatewayTLSCollector(func(context.Context) ([]resources.TLSSecretRef, bool, error) {
+		return []resources.TLSSecretRef{{Namespace: "portal", Name: "gw-cert"}}, true, nil
+	})
+	result, err := c.Collect(context.Background(), diagnostic.CollectRequest{MaxOperations: 120, CollectGatewayTLS: true}, func(diagnostic.CollectProgress) {})
+	if err != nil || !result.Partial || len(result.GatewayTLSSecrets) != 1 {
+		t.Fatalf("truncated Gateway TLS page must be partial: %#v err=%v", result, err)
+	}
+}
+
+func TestCollectorGatewayTLSSkippedWhenBudgetExhausted(t *testing.T) {
+	t.Parallel()
+	calls := 0
+	c := gatewayTLSCollector(func(context.Context) ([]resources.TLSSecretRef, bool, error) {
+		calls++
+		return nil, false, nil
+	})
+	result, err := c.Collect(context.Background(), diagnostic.CollectRequest{MaxOperations: 1, CollectGatewayTLS: true, PendingRefs: []diagnostic.PendingRef{ref("ConfigMap", "a")}}, func(diagnostic.CollectProgress) {})
+	if err != nil || calls != 0 || len(result.GatewayTLSSecrets) != 0 {
+		t.Fatalf("Gateway TLS collection must be skipped at the ceiling: calls=%d %#v err=%v", calls, result, err)
 	}
 }

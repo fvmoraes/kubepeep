@@ -84,6 +84,9 @@ type CollectRequest struct {
 	// CollectIngressTLS requests internal-only Ingress TLS secret reference
 	// projection for the C1/C2 secret inventory, within the same operation budget.
 	CollectIngressTLS bool
+	// CollectGatewayTLS requests internal-only Gateway listener TLS certificateRef
+	// projection for the C1/C2 secret inventory, within the same operation budget.
+	CollectGatewayTLS bool
 }
 
 // CollectResult carries verification outcomes and accounting. Denied lists
@@ -111,6 +114,8 @@ type CollectResult struct {
 	HTTPRoutes []resources.GatewayDTO
 	// IngressTLSSecrets holds internal-only Ingress TLS secret references (C1/C2).
 	IngressTLSSecrets []resources.TLSSecretRef
+	// GatewayTLSSecrets holds internal-only Gateway listener TLS certificateRefs (C1/C2).
+	GatewayTLSSecrets []resources.TLSSecretRef
 }
 
 // Collector performs bounded, authorized collection beyond the cached index. It
@@ -214,6 +219,7 @@ func (c *Coordinator) driveCollection(ctx context.Context, run *Run, index resou
 		CollectNamespaces:        true,
 		CollectHTTPRoutes:        true,
 		CollectIngressTLS:        true,
+		CollectGatewayTLS:        true,
 	}
 	progress := func(p CollectProgress) {
 		c.mu.Lock()
@@ -258,6 +264,9 @@ func (c *Coordinator) driveCollection(ctx context.Context, run *Run, index resou
 	}
 	if len(result.IngressTLSSecrets) > 0 {
 		index.IngressTLSSecrets = append(index.IngressTLSSecrets, result.IngressTLSSecrets...)
+	}
+	if len(result.GatewayTLSSecrets) > 0 {
+		index.GatewayTLSSecrets = append(index.GatewayTLSSecrets, result.GatewayTLSSecrets...)
 	}
 	findings := Evaluate(Input{Index: index, Now: c.now().UTC(), Denied: result.Denied})
 	findings = applyVerifications(findings, result.Verifications)

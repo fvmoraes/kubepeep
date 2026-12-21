@@ -768,7 +768,7 @@ func TestSecretInventoryAggregatesProjectedRefsAndDeclaresIndirectGaps(t *testin
 	if inventory.Certainty != Incomplete || inventory.Impact != Info || inventory.Domain != DomainConfig || inventory.Subject.Kind != "Secret" {
 		t.Fatalf("SecretInventory must be Incomplete/Info/Config/Secret: %#v", inventory)
 	}
-	wantGaps := []string{"SecretsNotLoaded", "ServiceAccountRefsUnprojected", "GatewayRefsUnprojected"}
+	wantGaps := []string{"SecretsNotLoaded", "ServiceAccountRefsUnprojected"}
 	if !reflect.DeepEqual(inventory.Gaps, wantGaps) {
 		t.Fatalf("gaps = %#v want %#v", inventory.Gaps, wantGaps)
 	}
@@ -1178,7 +1178,7 @@ func TestIngressTLSSecretRefsFeedSecretInventoryAndPending(t *testing.T) {
 	t.Parallel()
 	index := resources.LocalIndexSnapshot{
 		Generation:        "gen",
-		IngressTLSSecrets: []resources.TLSSecretRef{{Namespace: "portal", Name: "tls-cert", IngressName: "web"}},
+		IngressTLSSecrets: []resources.TLSSecretRef{{Namespace: "portal", Name: "tls-cert", SourceKind: "Ingress", SourceName: "web"}},
 	}
 	got := Evaluate(Input{Index: index})
 	var inventory *Finding
@@ -1198,5 +1198,32 @@ func TestIngressTLSSecretRefsFeedSecretInventoryAndPending(t *testing.T) {
 	pending := find(got, "C2", "tls-cert")
 	if pending == nil || pending.Subject.Kind != "Secret" || pending.Certainty != Unknown || pending.Code != "SecretPending" {
 		t.Fatalf("Ingress TLS secret must surface as Unknown SecretPending: %#v", pending)
+	}
+}
+
+func TestGatewayTLSSecretRefsFeedSecretInventoryAndPending(t *testing.T) {
+	t.Parallel()
+	index := resources.LocalIndexSnapshot{
+		Generation:        "gen",
+		GatewayTLSSecrets: []resources.TLSSecretRef{{Namespace: "portal", Name: "gw-cert", SourceKind: "Gateway", SourceName: "gw"}},
+	}
+	got := Evaluate(Input{Index: index})
+	var inventory *Finding
+	for i := range got {
+		if got[i].Rule == "C1" && got[i].Code == "SecretInventory" && got[i].Subject.Namespace == "portal" {
+			inventory = &got[i]
+		}
+	}
+	if inventory == nil || inventory.Counts["required"] != 1 {
+		t.Fatalf("Gateway TLS ref must count as a required secret reference: %#v", inventory)
+	}
+	for _, gap := range inventory.Gaps {
+		if gap == "GatewayRefsUnprojected" {
+			t.Fatalf("Gateway TLS refs are now projected; gap must be removed: %#v", inventory.Gaps)
+		}
+	}
+	pending := find(got, "C2", "gw-cert")
+	if pending == nil || pending.Subject.Kind != "Secret" || pending.Certainty != Unknown || pending.Code != "SecretPending" {
+		t.Fatalf("Gateway TLS secret must surface as Unknown SecretPending: %#v", pending)
 	}
 }
