@@ -309,7 +309,8 @@ jobs:
         env:
           PROBE_DIR: ${{ runner.temp }}/kind-browser
         run: |
-          mkdir -m 0700 -p "$PROBE_DIR"
+          mkdir -p "$PROBE_DIR"
+          chmod 0700 "$PROBE_DIR"
           kind create cluster --name kubepeep-browser \
             --kubeconfig "$PROBE_DIR/kubeconfig" \
             --image kindest/node:v1.35.0@sha256:4613778f3cfcd10e615029370f5786704559103cf27bef934597ba562b269661 \

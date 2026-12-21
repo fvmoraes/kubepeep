@@ -85,15 +85,15 @@ jobs:
           verify() {
             sh scripts/release/verify-pilot.sh "$1" evidence/bundle.json "$GITHUB_SHA" root.jsonl
           }
-          verify "$package"
-          if gh attestation verify "$package" --bundle evidence/bundle.json --custom-trusted-root root.jsonl \
+          verify "${package[0]}"
+          if gh attestation verify "${package[0]}" --bundle evidence/bundle.json --custom-trusted-root root.jsonl \
               --repo fvmoraes/kubepeep --source-digest "$GITHUB_SHA" --deny-self-hosted-runners \
               --signer-workflow fvmoraes/kubepeep/.github/workflows/release.yml; then
             echo 'Wrong workflow accepted' >&2
             exit 1
           fi
-          printf x >> "$package"
-          if verify "$package"; then
+          printf x >> "${package[0]}"
+          if verify "${package[0]}"; then
             echo 'Modified package accepted' >&2
             exit 1
           fi
