@@ -1,4 +1,5 @@
-import { createContext, useCallback, useContext, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useContext, useMemo, useRef, useState, type ReactNode } from 'react'
+import { ToastContext, type ToastContextValue } from './toastContext'
 import { CheckCircle2, Info, TriangleAlert, XCircle, X } from 'lucide-react'
 
 export type ToastTone = 'success' | 'error' | 'info' | 'warning'
@@ -10,15 +11,6 @@ export interface Toast {
   detail?: string
 }
 
-interface ToastContextValue {
-  push: (toast: Omit<Toast, 'id'>) => void
-  success: (title: string, detail?: string) => void
-  error: (title: string, detail?: string) => void
-  info: (title: string, detail?: string) => void
-  warning: (title: string, detail?: string) => void
-}
-
-const ToastContext = createContext<ToastContextValue | null>(null)
 
 const maximumToasts = 5
 const toastDuration = { success: 5000, info: 5000, warning: 7000, error: 9000 } as const

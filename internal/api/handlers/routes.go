@@ -249,6 +249,10 @@ func Register(applicationRouter *router.Router, dependencies Dependencies) {
 			apiRouter.POST("/workloads/{kind}/{namespace}/{name}/trigger", actions.TriggerCronJob)
 			apiRouter.DELETE("/workloads/{kind}/{namespace}/{name}", actions.DeleteWorkload)
 			apiRouter.DELETE("/pods/{namespace}/{name}", actions.DeletePod)
+			apiRouter.POST("/bulk-delete/preview", actions.BulkDeletePreview)
+			apiRouter.POST("/bulk-delete", actions.BulkDeleteStart)
+			apiRouter.GET("/bulk-delete/{id}", actions.BulkDeleteStatus)
+			apiRouter.POST("/bulk-delete/{id}/cancel", actions.BulkDeleteCancel)
 		}
 		if dependencies.PortForwards != nil {
 			apiRouter.POST("/pods/{namespace}/{name}/port-forward", actions.CreatePortForward)
@@ -348,6 +352,18 @@ func allowedMethods(path string) (string, bool) {
 		return "POST", true
 	case apiPrefix + "/namespace-scopes":
 		return "GET, HEAD, POST", true
+	case apiPrefix + "/bulk-delete", apiPrefix + "/bulk-delete/preview":
+		return "POST", true
+	}
+	if rest, ok := strings.CutPrefix(path, apiPrefix+"/bulk-delete/"); ok {
+		parts := strings.Split(rest, "/")
+		switch {
+		case len(parts) == 1 && parts[0] != "":
+			return "GET, HEAD", true
+		case len(parts) == 2 && parts[0] != "" && parts[1] == "cancel":
+			return "POST", true
+		}
+		return "", false
 	}
 	if id, ok := strings.CutPrefix(path, profilesPath+"/"); ok {
 		return "DELETE", id != "" && !strings.Contains(id, "/")
@@ -417,7 +433,7 @@ func resourceAllowedMethods(path string) (string, bool) {
 	switch {
 	case (len(parts) == 4 || len(parts) == 5) && parts[0] == "resources" && parts[len(parts)-1] == "yaml":
 		return "GET, HEAD", true
-	case len(parts) == 4 && parts[0] == "resources" && (parts[1] == "configmaps" || parts[1] == "secrets") && parts[3] != "yaml":
+	case len(parts) == 4 && parts[0] == "resources" && parts[3] != "yaml":
 		return "DELETE", true
 	case len(parts) == 4 && parts[0] == "workloads":
 		return "GET, HEAD", true

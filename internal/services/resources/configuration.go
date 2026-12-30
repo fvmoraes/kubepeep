@@ -136,6 +136,7 @@ type HorizontalPodAutoscalerDTO struct {
 	ResourceTargets []HPAResourceTargetDTO `json:"resourceTargets"`
 	Namespace       string                 `json:"namespace"`
 	Name            string                 `json:"name"`
+	UID             string                 `json:"uid,omitempty"`
 	TargetKind      string                 `json:"targetKind"`
 	TargetName      string                 `json:"targetName"`
 	MinReplicas     *int32                 `json:"minReplicas"`
@@ -169,7 +170,7 @@ func ConvertHorizontalPodAutoscaler(value *autoscalingv2.HorizontalPodAutoscaler
 		metricNames = append(metricNames, hpaMetricName(metric))
 	}
 	return HorizontalPodAutoscalerDTO{
-		Namespace: value.Namespace, Name: value.Name,
+		Namespace: value.Namespace, Name: value.Name, UID: string(value.UID),
 		TargetKind: value.Spec.ScaleTargetRef.Kind, TargetName: value.Spec.ScaleTargetRef.Name,
 		MinReplicas: value.Spec.MinReplicas, MaxReplicas: value.Spec.MaxReplicas,
 		CurrentReplicas: value.Status.CurrentReplicas, DesiredReplicas: value.Status.DesiredReplicas,

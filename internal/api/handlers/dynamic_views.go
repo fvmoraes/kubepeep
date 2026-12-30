@@ -37,28 +37,50 @@ func dynamicTarget(r *http.Request) (resourcecore.DynamicResource, error) {
 	}
 	return target, nil
 }
+
+// cachedDiscoveryService is the non-blocking read path of the catalog. It
+// answers from memory or disk and starts a background revalidation.
+type cachedDiscoveryService interface {
+	CachedDiscovery(context.Context, namespaces.SelectionBinding) resourcecore.ResourceDiscoveryDTO
+}
+
+// ResourceDiscovery serves the API resource catalog.
+//
+//	GET /resource-discovery            cached catalog, never waits for the cluster
+//	GET /resource-discovery?wait=true  waits only when nothing is cached yet
+//	GET /resource-discovery?refresh=true  forces a sync and waits for it
+//
+// The response always says how old the catalog is (syncedAt, fresh, origin) and
+// whether a sync is running, so stale data is never presented as current.
 func (handler *Resources) ResourceDiscovery(w http.ResponseWriter, r *http.Request) {
 	service, ok := handler.dynamicService(w, r)
 	if !ok {
 		return
 	}
 	values := r.URL.Query()
-	if len(values) > 1 || (len(values) > 0 && (len(values["refresh"]) != 1 || values.Get("refresh") != "true")) {
-		api.WriteError(w, r, validationHTTPError("Only refresh=true is supported.", nil))
-		return
+	for key, list := range values {
+		if (key != "refresh" && key != "wait") || len(list) != 1 || list[0] != "true" {
+			api.WriteError(w, r, validationHTTPError("Only refresh=true and wait=true are supported.", nil))
+			return
+		}
 	}
 	binding, _, err := handler.clusterSelection()
 	if err != nil {
 		api.WriteError(w, r, err)
 		return
 	}
-	result, err := service.DiscoverResources(r.Context(), binding, values.Get("refresh") == "true")
-	if err != nil {
+	refresh, wait := values.Get("refresh") == "true", values.Get("wait") == "true"
+	var result resourcecore.ResourceDiscoveryDTO
+	if cached, ok := service.(cachedDiscoveryService); ok && !refresh && !wait {
+		result = cached.CachedDiscovery(r.Context(), binding)
+	} else if result, err = service.DiscoverResources(r.Context(), binding, refresh); err != nil {
 		api.WriteError(w, r, resourceHTTPError(err))
 		return
 	}
+	noStore(w)
 	handler.writeJSONIfCurrent(w, r, binding, map[string]any{"data": result, "meta": map[string]any{"generation": binding.Generation}})
 }
+
 func (handler *Resources) DynamicList(w http.ResponseWriter, r *http.Request) {
 	service, ok := handler.dynamicService(w, r)
 	if !ok {

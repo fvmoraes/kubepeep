@@ -99,6 +99,7 @@ type ScaleRequest struct {
 
 type PodDeleteRequest struct {
 	Confirmation
+	DeleteConfirmation
 	ExpectedUID             string `json:"expectedUid"`
 	ExpectedResourceVersion string `json:"expectedResourceVersion"`
 }
@@ -107,6 +108,7 @@ type PodDeleteRequest struct {
 // DaemonSet, ReplicaSet, Job or CronJob) with optimistic preconditions.
 type WorkloadDeleteRequest struct {
 	Confirmation
+	DeleteConfirmation
 	ExpectedUID             string `json:"expectedUid"`
 	ExpectedResourceVersion string `json:"expectedResourceVersion"`
 }

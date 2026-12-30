@@ -24,7 +24,7 @@ var viewFixture = resources.DynamicResource{Group: "example.test", Version: "v1"
 var viewBinding = namespaces.SelectionBinding{ClusterProfileID: 1, Context: "dev", Cluster: "cluster", Generation: "view-gen"}
 var viewScope = namespaces.ScopeResolution{ScopeName: "web", Namespaces: []string{"web"}}
 
-func viewBackend(t *testing.T, serve http.HandlerFunc) *ResourceBackend {
+func viewBackend(t testing.TB, serve http.HandlerFunc) *ResourceBackend {
 	t.Helper()
 	server := httptest.NewServer(serve)
 	t.Cleanup(server.Close)
@@ -130,11 +130,19 @@ func TestDynamicViewsDiscoveryPaginationDetailAndExplicitDocument(t *testing.T) 
 	if err != nil || !strings.Contains(document.YAML, "9007199254740993") || !strings.Contains(document.YAML, "c2VjcmV0") || !strings.Contains(document.YAML, "olá") || strings.Contains(document.YAML, "managedFields") {
 		t.Fatalf("document lost fields: %q / %v", document.YAML, err)
 	}
+	// The served API surface does not depend on the namespace scope, so a new
+	// selection generation of the same cluster reuses the catalog.
 	changed := viewBinding
 	changed.Generation = "new-generation"
-	_, err = backend.DiscoverResources(t.Context(), changed, false)
-	if err != nil || discovered.Load() != 8 {
-		t.Fatal("catalog leaked across selection generation")
+	reused, err := backend.DiscoverResources(t.Context(), changed, false)
+	if err != nil || discovered.Load() != 4 || len(reused.Resources) != 3 {
+		t.Fatalf("catalog was fetched again for the same cluster: %d requests / %v", discovered.Load(), err)
+	}
+	// A different context is a different environment and never shares it.
+	otherContext := viewBinding
+	otherContext.Context = "another-context"
+	if _, err = backend.DiscoverResources(t.Context(), otherContext, false); err != nil || discovered.Load() != 8 {
+		t.Fatalf("catalog leaked across contexts: %d requests / %v", discovered.Load(), err)
 	}
 }
 

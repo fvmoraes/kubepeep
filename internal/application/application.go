@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"path/filepath"
 	"runtime"
 	"time"
 
@@ -200,6 +201,7 @@ func Compose(ctx context.Context, options Options) (*Platform, error) {
 		IntelligentPrefetch: protocol.IntelligentPrefetch,
 		CursorMemory:        cursorStore,
 		PodHistory:          sqlite.NewPodHistoryRepository(store),
+		DiscoveryCacheDir:   filepath.Join(options.Layout.Cache, "discovery"),
 	})
 	if err != nil {
 		return nil, err
@@ -218,6 +220,9 @@ func Compose(ctx context.Context, options Options) (*Platform, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Custom resources are resolved from the cached API catalog, so the bulk
+	// delete never waits for discovery.
+	actions.SetDeleteCatalog(resourceBackend)
 	portForwards, err := actionservice.NewPortForwardService(ctx, authorizationService, kubernetesRuntime, actionBackends.PortForward, actionAudit)
 	if err != nil {
 		actions.Shutdown()

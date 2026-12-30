@@ -355,6 +355,9 @@ table th { font-size: var(--text-column); line-height: var(--text-column--line-h
 .table-sort:disabled { cursor: default; }
 .table-menu-trigger { display: inline-grid; place-items: center; width: var(--control-height); height: var(--control-height); border-radius: var(--control-radius); cursor: pointer; }
 .table-menu-trigger:hover, .table-sort:hover { color: var(--color-kp-text); background: var(--color-kp-surface-2); }
+.table-menu-trigger--text { width: auto; min-width: var(--control-height); padding-inline: 6px; font-size: var(--text-column); color: var(--color-kp-sky); }
+.table-menu-values-list { margin: 0; padding: 0; list-style: none; display: grid; gap: 2px; max-height: 260px; overflow: auto; user-select: text; }
+.table-menu-values-list li { padding: 2px 6px; overflow-wrap: anywhere; font-family: var(--font-mono, inherit); }
 .table-menu { position: fixed; z-index: calc(var(--z-workspace) + 10); width: min(264px, calc(100vw - 16px)); max-height: min(480px, calc(100dvh - 32px)); overflow: auto; display: grid; gap: 4px; padding: 8px; border: 1px solid var(--color-kp-overlay-1); border-radius: 8px; background: var(--color-kp-surface-1); color: var(--color-kp-subtext); font-size: var(--text-content); }
 .table-menu button, .table-menu label { display: flex; align-items: center; gap: 8px; height: var(--control-height); padding: 0 6px; text-align: left; border-radius: var(--control-radius); cursor: pointer; }
 .table-menu button:hover, .table-menu label:hover { background: var(--color-kp-surface-3); color: var(--color-kp-text); }

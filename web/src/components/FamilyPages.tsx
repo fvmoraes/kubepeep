@@ -3,6 +3,7 @@ import { effectiveNamespaces, useGlobalNamespace } from '../context/GlobalNamesp
 import { bindListInteraction, listInteractionFor } from '../observability/uxMetrics'
 import { useInfiniteCollection } from './resource/useInfiniteCollection'
 import { ResourceCollectionTable } from './resource/ResourceCollectionTable'
+import { deleteRowFor } from './resource/bulkDelete/plan'
 import { useQuery } from '@tanstack/react-query'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Link, useParams } from 'react-router'
@@ -66,6 +67,8 @@ interface FamilyListProps<T> {
   rowKey: (row: T) => string
   columns: DataTableColumn<T>[]
   columnVisibility?: import('./resource/columns').ColumnVisibilityState
+  /** Registered collection id; makes the list deletable. */
+  deleteCollection?: string
   gatePending: boolean
   gateError: unknown
   gateSelected: boolean
@@ -86,7 +89,7 @@ function FamilyList<T>(props: FamilyListProps<T>) {
     <>
       <ResourceListControls search={draft.search} appliedSearch={applied.search} onSearchChange={(value) => props.onDraft({ ...draft, search: value })} onApply={props.onApply} />
       <SelectionGate pending={props.gatePending} error={props.gateError} selected={props.gateSelected}>
-        <ResourceCollectionTable key={props.caption} collection={props.collection} caption={props.caption} columns={props.columns} getRowKey={props.rowKey} columnVisibility={props.columnVisibility} />
+        <ResourceCollectionTable key={props.caption} collection={props.collection} caption={props.caption} columns={props.columns} getRowKey={props.rowKey} columnVisibility={props.columnVisibility} deleteRow={props.deleteCollection ? deleteRowFor<T>(props.deleteCollection) : undefined} />
       </SelectionGate>
     </>
   )
@@ -131,6 +134,7 @@ export function LeasesPage() {
     <ResourcePage title="Leases" description="coordination.k8s.io leases with holders and renewal timing in the active scope.">
 
       <FamilyList<Lease>
+        deleteCollection="leases"
         caption="Authorized lease page"
         collection={collection} rowKey={(item) => `${item.namespace}/${item.name}`}
         columns={columns} columnVisibility={leaseColumnState}
@@ -214,6 +218,7 @@ export function StoragePage() {
 	>
 
       <FamilyList<StorageRow>
+        deleteCollection={tab}
         caption={`Authorized ${tab} page`}
         collection={collection}
         rowKey={(item) => `${(item as { namespace?: string }).namespace ?? ''}/${item.name}`}

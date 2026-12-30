@@ -43,6 +43,7 @@ type SubjectDTO struct {
 type RoleDTO struct {
 	Namespace  string `json:"namespace"`
 	Name       string `json:"name"`
+	UID        string `json:"uid,omitempty"`
 	RuleCount  int    `json:"ruleCount"`
 	AgeSeconds int64  `json:"ageSeconds"`
 }
@@ -62,7 +63,7 @@ func (RoleDetailDTO) resourceDetailItem() {}
 // ConvertRole projects one Role onto the bounded list DTO.
 func ConvertRole(value *rbacv1.Role, now time.Time) RoleDTO {
 	return RoleDTO{
-		Namespace: value.Namespace, Name: value.Name, RuleCount: len(value.Rules),
+		Namespace: value.Namespace, Name: value.Name, UID: string(value.UID), RuleCount: len(value.Rules),
 		AgeSeconds: int64(now.Sub(value.CreationTimestamp.Time) / time.Second),
 	}
 }
@@ -78,7 +79,7 @@ func ConvertRoleDetail(value *rbacv1.Role) RoleDetailDTO {
 // ConvertClusterRole projects one ClusterRole onto the bounded list DTO
 // (namespace stays empty).
 func ConvertClusterRole(value *rbacv1.ClusterRole, now time.Time) RoleDTO {
-	return RoleDTO{Name: value.Name, RuleCount: len(value.Rules), AgeSeconds: int64(now.Sub(value.CreationTimestamp.Time) / time.Second)}
+	return RoleDTO{Name: value.Name, UID: string(value.UID), RuleCount: len(value.Rules), AgeSeconds: int64(now.Sub(value.CreationTimestamp.Time) / time.Second)}
 }
 
 // ConvertClusterRoleDetail projects one ClusterRole onto the bounded detail DTO.
@@ -115,6 +116,7 @@ func boundedStrings(values []string) []string {
 type BindingDTO struct {
 	Namespace   string       `json:"namespace"`
 	Name        string       `json:"name"`
+	UID         string       `json:"uid,omitempty"`
 	RoleRefKind string       `json:"roleRefKind"`
 	RoleRefName string       `json:"roleRefName"`
 	Subjects    []SubjectDTO `json:"subjects"`
@@ -141,7 +143,7 @@ func bindingSubjects(subjects []rbacv1.Subject) ([]SubjectDTO, bool) {
 func ConvertRoleBinding(value *rbacv1.RoleBinding, now time.Time) BindingDTO {
 	subjects, truncated := bindingSubjects(value.Subjects)
 	return BindingDTO{
-		Namespace: value.Namespace, Name: value.Name,
+		Namespace: value.Namespace, Name: value.Name, UID: string(value.UID),
 		RoleRefKind: value.RoleRef.Kind, RoleRefName: value.RoleRef.Name,
 		Subjects: subjects, Truncated: truncated,
 		AgeSeconds: int64(now.Sub(value.CreationTimestamp.Time) / time.Second),
@@ -152,7 +154,7 @@ func ConvertRoleBinding(value *rbacv1.RoleBinding, now time.Time) BindingDTO {
 func ConvertClusterRoleBinding(value *rbacv1.ClusterRoleBinding, now time.Time) BindingDTO {
 	subjects, truncated := bindingSubjects(value.Subjects)
 	return BindingDTO{
-		Name: value.Name, RoleRefKind: value.RoleRef.Kind, RoleRefName: value.RoleRef.Name,
+		Name: value.Name, UID: string(value.UID), RoleRefKind: value.RoleRef.Kind, RoleRefName: value.RoleRef.Name,
 		Subjects: subjects, Truncated: truncated,
 		AgeSeconds: int64(now.Sub(value.CreationTimestamp.Time) / time.Second),
 	}
@@ -162,6 +164,7 @@ func ConvertClusterRoleBinding(value *rbacv1.ClusterRoleBinding, now time.Time) 
 // Schemas, defaults and examples never enter the DTO (V4-03).
 type CustomResourceDefinitionDTO struct {
 	Name       string          `json:"name"`
+	UID        string          `json:"uid,omitempty"`
 	Group      string          `json:"group"`
 	Kind       string          `json:"kind"`
 	Scope      string          `json:"scope"`
@@ -196,7 +199,7 @@ func ConvertCustomResourceDefinition(value *apiextensionsv1.CustomResourceDefini
 		conditions = append(conditions, conditionDTO(string(condition.Type), string(condition.Status), condition.Reason, condition.Message, condition.LastTransitionTime))
 	}
 	return CustomResourceDefinitionDTO{
-		Name: value.Name, Group: value.Spec.Group,
+		Name: value.Name, UID: string(value.UID), Group: value.Spec.Group,
 		Kind: value.Spec.Names.Kind, Scope: string(value.Spec.Scope),
 		Versions: versions, Conditions: conditions,
 		Truncated:  len(value.Spec.Versions) > maximumCRDVersions,
@@ -353,6 +356,7 @@ func ConvertValidatingWebhookConfiguration(value *admissionregistrationv1.Valida
 // IngressClassDTO is the bounded cluster-scoped class view.
 type IngressClassDTO struct {
 	Name       string  `json:"name"`
+	UID        string  `json:"uid,omitempty"`
 	Controller string  `json:"controller"`
 	Default    bool    `json:"default"`
 	Parameters *string `json:"parameters"`
@@ -374,7 +378,7 @@ func ConvertIngressClass(value *networkingv1.IngressClass, now time.Time) Ingres
 		parameters = &label
 	}
 	return IngressClassDTO{
-		Name: value.Name, Controller: value.Spec.Controller,
+		Name: value.Name, UID: string(value.UID), Controller: value.Spec.Controller,
 		Default:    value.Annotations["ingressclass.kubernetes.io/is-default-class"] == "true",
 		Parameters: parameters,
 		AgeSeconds: int64(now.Sub(value.CreationTimestamp.Time) / time.Second),
@@ -385,6 +389,7 @@ func ConvertIngressClass(value *networkingv1.IngressClass, now time.Time) Ingres
 type NetworkPolicyDTO struct {
 	Namespace   string   `json:"namespace"`
 	Name        string   `json:"name"`
+	UID         string   `json:"uid,omitempty"`
 	PodSelector string   `json:"podSelector"`
 	PolicyTypes []string `json:"policyTypes"`
 	RuleSummary []string `json:"ruleSummary"`
@@ -423,34 +428,54 @@ func ConvertNetworkPolicy(value *networkingv1.NetworkPolicy, now time.Time) Netw
 		types = append(types, string(policyType))
 	}
 	return NetworkPolicyDTO{
-		Namespace: value.Namespace, Name: value.Name,
+		Namespace: value.Namespace, Name: value.Name, UID: string(value.UID),
 		PodSelector: labelSelectorString(value.Spec.PodSelector),
 		PolicyTypes: types, RuleSummary: summary,
 		AgeSeconds: int64(now.Sub(value.CreationTimestamp.Time) / time.Second),
 	}
 }
 
-// EndpointsDTO is the bounded legacy Endpoints view with a visible
-// truncation signal (V4-07).
-type EndpointsDTO struct {
-	Namespace     string   `json:"namespace"`
-	Name          string   `json:"name"`
-	ReadyCount    int      `json:"readyCount"`
-	NotReadyCount int      `json:"notReadyCount"`
-	Ports         []string `json:"ports"`
-	Truncated     bool     `json:"truncated"`
-	AgeSeconds    int64    `json:"ageSeconds"`
+// maximumEndpointListEntries bounds the address:port pairs one Endpoints row
+// carries. Counts stay exact; the entries are the displayable sample.
+const maximumEndpointListEntries = 64
+
+// EndpointEntryDTO is one address:port pair of a legacy Endpoints object, with
+// the availability Kubernetes recorded for that address.
+type EndpointEntryDTO struct {
+	Address  string `json:"address"`
+	Port     int32  `json:"port,omitempty"`
+	Protocol string `json:"protocol,omitempty"`
+	// Ready is false for addresses listed under notReadyAddresses.
+	Ready bool `json:"ready"`
 }
 
-func (EndpointsDTO) resourceListItem() {}
+// EndpointsDTO is the bounded legacy Endpoints view with a visible
+// truncation signal (V4-07). The v1 Endpoints API is deprecated in favour of
+// EndpointSlices, but every supported cluster still serves it, so it stays the
+// list source and EndpointSlices remain available as their own collection.
+type EndpointsDTO struct {
+	Namespace     string             `json:"namespace"`
+	Name          string             `json:"name"`
+	UID           string             `json:"uid,omitempty"`
+	CreatedAt     string             `json:"createdAt,omitempty"`
+	ReadyCount    int                `json:"readyCount"`
+	NotReadyCount int                `json:"notReadyCount"`
+	Ports         []string           `json:"ports"`
+	Endpoints     []EndpointEntryDTO `json:"endpoints"`
+	Truncated     bool               `json:"truncated"`
+	AgeSeconds    int64              `json:"ageSeconds"`
+}
 
+func (EndpointsDTO) resourceListItem()   {}
 func (EndpointsDTO) resourceDetailItem() {}
 
 // ConvertEndpoints projects one Endpoints object onto the bounded DTO.
 func ConvertEndpoints(value *corev1.Endpoints, now time.Time) EndpointsDTO {
 	ready, notReady := 0, 0
 	ports := make([]string, 0, 8)
+	entries := make([]EndpointEntryDTO, 0, 8)
 	addressTotal := 0
+	entriesTruncated := false
 	for _, subset := range value.Subsets {
 		for _, port := range subset.Ports {
 			if len(ports) < 8 {
@@ -460,11 +485,31 @@ func ConvertEndpoints(value *corev1.Endpoints, now time.Time) EndpointsDTO {
 		ready += len(subset.Addresses)
 		notReady += len(subset.NotReadyAddresses)
 		addressTotal += len(subset.Addresses) + len(subset.NotReadyAddresses)
+		add := func(address string, isReady bool) {
+			// A subset without ports still lists its addresses.
+			pairs := subset.Ports
+			if len(pairs) == 0 {
+				pairs = []corev1.EndpointPort{{}}
+			}
+			for _, port := range pairs {
+				if len(entries) >= maximumEndpointListEntries {
+					entriesTruncated = true
+					return
+				}
+				entries = append(entries, EndpointEntryDTO{Address: address, Port: port.Port, Protocol: string(port.Protocol), Ready: isReady})
+			}
+		}
+		for _, address := range subset.Addresses {
+			add(address.IP, true)
+		}
+		for _, address := range subset.NotReadyAddresses {
+			add(address.IP, false)
+		}
 	}
 	return EndpointsDTO{
-		Namespace: value.Namespace, Name: value.Name,
-		ReadyCount: ready, NotReadyCount: notReady, Ports: ports,
-		Truncated:  addressTotal > maximumEndpointAddresses || len(value.Subsets) > maximumSubsets,
+		Namespace: value.Namespace, Name: value.Name, UID: string(value.UID), CreatedAt: creationTimestamp(value.CreationTimestamp),
+		ReadyCount: ready, NotReadyCount: notReady, Ports: ports, Endpoints: entries,
+		Truncated:  entriesTruncated || addressTotal > maximumEndpointAddresses || len(value.Subsets) > maximumSubsets,
 		AgeSeconds: int64(now.Sub(value.CreationTimestamp.Time) / time.Second),
 	}
 }

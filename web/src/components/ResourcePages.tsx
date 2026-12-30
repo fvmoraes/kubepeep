@@ -4,13 +4,17 @@ import { eventOccurrence, useEventAcknowledgements } from './resource/eventAckno
 import { WorkloadProgress } from './resource/QuantityUsage'
 import { useAutoRefreshQueryOptions } from './resource/AutoRefreshProvider'
 import { ResourceUsage } from './resource/ResourceUsage'
+import { networkTableColumns, type NetworkItem } from './resource/networkTableColumns'
+import { deleteRowFor } from './resource/bulkDelete/plan'
+import { BulkDeleteButton } from './resource/bulkDelete/BulkDeleteButton'
+import { useBulkDelete } from './resource/bulkDelete/useBulkDelete'
+import { useDeleteSelection } from './resource/bulkDelete/useDeleteSelection'
 import { matchesPodMetric, useRowMetrics, useResourceHPAs, podHPA, podResourceUsage } from './resource/resourceMetrics'
 import { VulnerabilityCounter, podVulnerabilitySummary } from './resource/imageVulnerabilities'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useParams, useSearchParams } from 'react-router'
-import { RotateCcw, ScrollText, Trash2 } from 'lucide-react'
-import { parseDocument } from 'yaml'
+import { RotateCcw, ScrollText } from 'lucide-react'
 
 import {
   closePortForward,
@@ -32,18 +36,13 @@ import {
   getWorkload,
   getWorkloads,
   deletePod,
-  deleteResource,
-  getResourceYAML,
   restartWorkload,
   APIError,
 } from '../api/client'
 import type {
   EndpointSliceResource,
-  Endpoints,
   EventResource,
   ConfigMapResource,
-  IngressClass,
-  NetworkPolicy,
   IngressResource,
   Pod,
   ServiceResource,
@@ -101,6 +100,17 @@ function useGenerationRequests(generation: string | undefined) {
   }, [])
   return { run, abortAll }
 }
+
+// A workload row names its kind; the delete flow addresses it by collection.
+const workloadCollections: Record<Workload['kind'], string> = {
+  Deployment: 'deployments',
+  StatefulSet: 'statefulsets',
+  DaemonSet: 'daemonsets',
+  ReplicaSet: 'replicasets',
+  Job: 'jobs',
+  CronJob: 'cronjobs',
+}
+const workloadDeleteRow = deleteRowFor<Workload>((item) => workloadCollections[item.kind] ?? null)
 
 const workloadKindTitles: Record<string, Workload['kind']> = {
   deployments: 'Deployment',
@@ -342,6 +352,7 @@ export function WorkloadsPage() {
     return Boolean(capability && allows(bulkPermissions.data, capability, item.namespace, item.name))
   })
 
+  const bulkDelete = useBulkDelete(useDeleteSelection(), { onFinished: (operation) => { if (operation.succeeded > 0) setSelectedKeys(new Set()) } })
   const bulkRestart = useMutation({
     mutationFn: (): Promise<BulkOutcome> => bulkRequests.run(async (signal) => {
       if (!canBulkRestart) throw new Error('Restart is unavailable for this selection.')
@@ -402,8 +413,9 @@ export function WorkloadsPage() {
       <SelectionGate pending={status.isPending} error={status.error} selected={Boolean(selection)}>
         <QueryState pending={list.isPending && !previewActive} error={!list.data || collection.authorizationFailed ? list.error : null} empty={visibleItems.length === 0 && !list.hasNextPage}>
           {selectedItems.length > 0 ? (
-            <BulkSelectionToolbar names={selectedItems.map(rowKey)} onClear={() => setSelectedKeys(new Set())}>
+            <BulkSelectionToolbar names={selectedItems.map(rowKey)} onClear={() => setSelectedKeys(new Set())} scope={{ loaded: collection.items.length, hasMore: Boolean(list.hasNextPage) }}>
               <Button variant="warning" disabled={!canBulkRestart || bulkPermissions.isPending} disabledReason="Every selected workload must support rollout restart and be authorized." onClick={() => setBulkAction('restart')}><RotateCcw size={12} aria-hidden="true" /> Restart selected</Button>
+              <BulkDeleteButton bulk={bulkDelete} rows={selectedItems.flatMap((item) => { const target = workloadDeleteRow(item); return target ? [target] : [] })} scope={{ loaded: collection.items.length, hasMore: Boolean(list.hasNextPage) }} />
             </BulkSelectionToolbar>
           ) : null}
           <div className="resource-collection min-w-0 rounded-xl border border-kp-overlay-0 bg-kp-surface-0">
@@ -434,6 +446,7 @@ export function WorkloadsPage() {
           </div>
         </QueryState>
       </SelectionGate>
+      {bulkDelete.flow}
       <ConfirmDialog
         open={bulkAction === 'restart' && selectedItems.length > 0}
         severity="warning"
@@ -473,7 +486,7 @@ export function PodsPage() {
   const [applied, setApplied] = useState<PodListState>(() => podsStateFromParams(params))
   const queryClient = useQueryClient()
   const [selectedKeys, setSelectedKeys] = useSelectionBoundKeys([selection?.clusterProfileId, selection?.context, selection?.scopeId, generation, globalNamespace.value, applied])
-  const [bulkAction, setBulkAction] = useSelectionBoundState<'delete' | 'restart' | null>([generation, globalNamespace.value, applied], null)
+  const [bulkAction, setBulkAction] = useSelectionBoundState<'restart' | null>([generation, globalNamespace.value, applied], null)
   const preview = useResourceStreamPreview<Pod>({ identity: [selection?.clusterProfileId, selection?.context, selection?.scopeId, generation, globalNamespace.value], topic: 'pods', namespace: globalNamespace.value, isItem: isPodPreview, itemKey: namedPreviewKey })
   const previewNamespace = globalNamespace.value || globalNamespace.options[0] || ''
   const seedPreview = useQuery({
@@ -556,15 +569,15 @@ export function PodsPage() {
     { key: 'cves', header: 'CVEs', cell: (item) => <VulnerabilityCounter pod={item} summary={podVulnerabilitySummary(item, vulnReports)} /> },
   ]
 
+  const bulkDelete = useBulkDelete(useDeleteSelection(), { onFinished: (operation) => { if (operation.succeeded > 0) setSelectedKeys(new Set()) } })
   const bulkPodAction = useMutation({
     mutationFn: (): Promise<BulkOutcome> => bulkRequests.run(async (signal) => {
-      if (!canBulkDelete || bulkAction === 'restart' && !canBulkRestart) throw new Error('The action is unavailable for this selection.')
+      if (!canBulkRestart) throw new Error('The action is unavailable for this selection.')
       const csrfToken = await csrfForGeneration(generation!)
       const outcome: BulkOutcome = { succeeded: 0, failed: [] }
-      const restarting = bulkAction === 'restart'
       for (const item of selectedItems) {
         signal.throwIfAborted()
-        if (restarting && !item.owner) {
+        if (!item.owner) {
           outcome.failed.push({ name: `${item.namespace}/${item.name}`, reason: 'Standalone Pods cannot be restarted because no controller will recreate them.' })
           continue
         }
@@ -588,22 +601,20 @@ export function PodsPage() {
       return outcome
     }),
     onSuccess: (outcome) => {
-      const restarted = bulkAction === 'restart'
-      const verb = restarted ? 'restarted' : 'deleted'
       const failureDetail = outcome.failed.length ? `${outcome.failed.length} failed: ${outcome.failed.map((item) => item.name).join(', ')}` : undefined
       // Honest bulk outcome (defect 02): zero accepted actions is a failure,
       // never a success notification. The selection is preserved for retry.
       if (outcome.succeeded === 0) {
-        toast.error(`No selected Pod was ${verb}`, failureDetail ?? 'The selection changed before the action.')
+        toast.error('No selected Pod was restarted', failureDetail ?? 'The selection changed before the action.')
         return
       }
-      toast.success(`${restarted ? 'Restarted' : 'Deleted'} ${outcome.succeeded} Pod${outcome.succeeded === 1 ? '' : 's'}`, failureDetail ?? (restarted ? 'Every selected Pod will be recreated by its controller.' : 'The selected Pods were removed.'))
+      toast.success(`Restarted ${outcome.succeeded} Pod${outcome.succeeded === 1 ? '' : 's'}`, failureDetail ?? 'Every selected Pod will be recreated by its controller.')
       setBulkAction(null)
       setSelectedKeys(new Set())
       void queryClient.invalidateQueries({ queryKey: ['resources', 'pods'] })
     },
     onError: (error) => {
-      toast.error(`Bulk ${bulkAction === 'restart' ? 'restart' : 'delete'} failed`, mutationError(error))
+      toast.error('Bulk restart failed', mutationError(error))
       setBulkAction(null)
     },
   })
@@ -619,13 +630,13 @@ export function PodsPage() {
       <SelectionGate pending={status.isPending} error={status.error} selected={Boolean(selection)}>
         <QueryState pending={list.isPending && visibleItems.length === 0} error={!list.data || authorizationFailed ? list.error : null} empty={visibleItems.length === 0 && !list.hasNextPage}>
           {selectedItems.length > 0 ? (
-            <BulkSelectionToolbar names={selectedItems.map(rowKey)} onClear={() => setSelectedKeys(new Set())}>
+            <BulkSelectionToolbar names={selectedItems.map(rowKey)} onClear={() => setSelectedKeys(new Set())} scope={{ loaded: listItems.length, hasMore: Boolean(list.hasNextPage) }}>
               <Button variant="secondary" onClick={() => {
                 if (selectedItems.length === 1) { setAggregateTargets(null); workspace.openResource({ collection: 'pods', namespace: selectedItems[0].namespace, name: selectedItems[0].name }, 'logs') }
                 else { workspace.reset(); setAggregateTargets({ generation: generation!, pods: selectedItems }) }
               }}><ScrollText size={12} aria-hidden="true" />{selectedItems.length === 1 ? 'View logs' : 'Aggregate logs'}</Button>
               <Button variant="warning" disabled={!canBulkRestart || bulkPermissions.isPending} disabledReason="Every selected Pod must have a running workload controller and delete permission." onClick={() => setBulkAction('restart')}><RotateCcw size={12} aria-hidden="true" /> Restart selected</Button>
-              <Button variant="danger" disabled={!canBulkDelete || bulkPermissions.isPending} disabledReason="Delete must be authorized for every selected Pod." onClick={() => setBulkAction('delete')}><Trash2 size={12} aria-hidden="true" /> Delete selected</Button>
+              <BulkDeleteButton bulk={bulkDelete} rows={selectedItems.map((item) => ({ collection: 'pods', namespace: item.namespace, name: item.name, uid: item.uid }))} scope={{ loaded: listItems.length, hasMore: Boolean(list.hasNextPage) }} />
             </BulkSelectionToolbar>
           ) : null}
           <div className="resource-collection min-w-0 rounded-xl border border-kp-overlay-0 bg-kp-surface-0">
@@ -683,17 +694,18 @@ export function PodsPage() {
           <Suspense fallback={<p role="status">Opening logs…</p>}><PodLogsPanel key={`${generation}/${aggregateTargets.pods.map(rowKey).join('|')}`} pods={aggregateTargets.pods} selection={selection} /></Suspense>
         </div></div>
       </section></ResourceDetailPortal> : null}
+      {bulkDelete.flow}
       <ConfirmDialog
-        open={bulkAction !== null && selectedItems.length > 0}
-        severity={bulkAction === 'restart' ? 'warning' : 'danger'}
-        title={`${bulkAction === 'restart' ? 'Restart' : 'Delete'} ${selectedItems.length} Pod${selectedItems.length === 1 ? '' : 's'}`}
-        description={`Each Pod deletion is authorized and re-validated by Kubernetes individually before it executes.`}
+        open={bulkAction === 'restart' && selectedItems.length > 0}
+        severity="warning"
+        title={`Restart ${selectedItems.length} Pod${selectedItems.length === 1 ? '' : 's'}`}
+        description="Each Pod deletion is authorized and re-validated by Kubernetes individually before it executes."
         resources={selectedItems.map((item) => ({ kind: 'Pod', namespace: item.namespace, name: item.name }))}
-        consequenceNote={bulkAction === 'restart' ? 'Every selected Pod has an owner. Kubernetes removes each Pod and its controller creates a replacement; ephemeral local state is lost.' : 'Owned Pods may be recreated by their controllers; standalone Pods are gone for good. This action cannot be undone.'}
-        confirmLabel={bulkAction === 'restart' ? 'Restart selected' : 'Delete selected'}
-        pendingLabel={bulkAction === 'restart' ? 'Restarting…' : 'Deleting…'}
+        consequenceNote="Every selected Pod has an owner. Kubernetes removes each Pod and its controller creates a replacement; ephemeral local state is lost."
+        confirmLabel="Restart selected"
+        pendingLabel="Restarting…"
         pending={bulkPodAction.isPending}
-        onConfirm={() => { if (canBulkDelete && !bulkPodAction.isPending && (bulkAction !== 'restart' || canBulkRestart)) bulkPodAction.mutate() }}
+        onConfirm={() => { if (canBulkRestart && !bulkPodAction.isPending) bulkPodAction.mutate() }}
         onCancel={() => setBulkAction(null)}
       />
     </ResourcePage>
@@ -713,7 +725,7 @@ export function EventsPage() {
   const eventColumns: DataTableColumn<EventResource>[] = [
     { key: 'time', header: 'Time', value: (item) => item.timestamp, cell: (item) => dateTime(item.timestamp) },
     { key: 'namespace', header: 'Namespace', cell: (item) => item.namespace },
-    { key: 'object', header: 'Object', value: item => `${item.objectKind}/${item.objectName}`, cell: item => <EventObjectLink event={item} generation={generation} /> },
+    { key: 'object', header: 'Object', value: item => `${item.objectKind}/${item.objectName}`, cell: item => <EventObjectLink event={item} selection={selection} /> },
     { key: 'type', header: 'Type / reason', cell: (item) => <><Badge variant={eventBadgeVariant(item.type)}>{item.type}</Badge><small className="mt-0.5 block text-content text-kp-overlay-text">{item.reason}</small></> },
     { key: 'count', header: 'Count', cell: (item) => item.count },
     { key: 'message', header: 'Message', cell: (item) => <span className="block max-w-[480px] break-words text-content leading-snug">{item.message}</span> },
@@ -751,6 +763,8 @@ export function EventsPage() {
               rows={visibleItems}
               onScrollProgress={collection.onScrollProgress}
               getRowKey={eventOccurrence}
+              deleteRow={(event: EventResource) => event.name ? { collection: 'dynamic:_:v1:events:n', namespace: event.namespace, name: event.name, uid: event.uid } : null}
+              hasMore={Boolean(list.hasNextPage)}
               bulkActions={(rows, clear) => <Button variant="secondary" onClick={() => { acknowledgements.acknowledge(rows); clear() }}>Acknowledge selected</Button>}
               columns={eventColumns} columnVisibility={eventColumnState}
               stickyHeader
@@ -765,7 +779,6 @@ export function EventsPage() {
 
 type NetworkTab = 'services' | 'endpoints' | 'ingresses' | 'ingress-classes' | 'endpoint-slices' | 'network-policies' | 'port-forwards'
 type NetworkResourceTab = Exclude<NetworkTab, 'port-forwards'>
-type NetworkItem = ServiceResource | IngressResource | EndpointSliceResource | Endpoints | IngressClass | NetworkPolicy
 type NetworkPreviewItem = ServiceResource | IngressResource | EndpointSliceResource
 
 interface SimpleListState {
@@ -871,12 +884,11 @@ export function NetworkPage() {
 
   const networkColumnState = usePreferenceColumnVisibility(resourceTab)
   const forwardColumnState = usePreferenceColumnVisibility('port-forwards')
-  const networkColumns: DataTableColumn<NetworkItem>[] = [
-    ...(resourceTab === 'ingress-classes' ? [] : [{ key: 'namespace', header: 'Namespace', cell: (item: NetworkItem) => 'namespace' in item ? item.namespace : '—' }]),
-    { key: 'name', header: 'Name', cell: (item) => <TableLink aria-label={`Open ${tab} ${item.name}${'namespace' in item ? ` in ${item.namespace}` : ''}`} onClick={() => workspace.openResource({ collection: networkCollections[resourceTab], namespace: 'namespace' in item ? item.namespace : null, name: item.name })} primary={item.name} /> },
-    { key: 'type', header: 'Type', cell: (item) => ('type' in item ? item.type : 'className' in item ? (item.className ?? 'Ingress') : 'addressType' in item ? item.addressType : 'podSelector' in item ? item.podSelector || 'none' : 'controller' in item ? item.controller : '—') },
-    { key: 'summary', header: 'Summary', cell: (item) => ('clusterIPs' in item ? item.clusterIPs.join(', ') : 'hosts' in item ? item.hosts.join(', ') : 'addressType' in item ? `${item.endpoints.length} endpoints` : 'readyCount' in item ? `${item.readyCount} ready / ${item.notReadyCount} not ready${item.truncated ? ' (truncated)' : ''}` : 'ruleSummary' in item ? item.ruleSummary.length + ' rules' : item.default ? 'default class' : '—') },
-  ]
+  const { columns: networkColumns, layout: networkLayout } = networkTableColumns({
+    tab: resourceTab,
+    multiNamespace: globalNamespace.value === '',
+    open: (item) => workspace.openResource({ collection: networkCollections[resourceTab], namespace: 'namespace' in item ? item.namespace : null, name: item.name }),
+  })
 
   return (
     <ResourcePage title="Network" description="Services, Ingresses, EndpointSlices and loopback-only port-forward sessions." actions={selection && (tab === 'services' || tab === 'ingresses' || tab === 'endpoint-slices') ? <ResourceLiveUpdates key={`${tab}/${generation}`} generation={generation!} topics={[tab]} queryKeys={[["resources", tab]]} autoStart onProgress={preview.onProgress} onPreviewReset={preview.onReset} /> : null}>
@@ -922,7 +934,8 @@ export function NetworkPage() {
                 rows={visibleItems}
                 onScrollProgress={collection.onScrollProgress}
                 getRowKey={(item) => `${'namespace' in item ? `${item.namespace}/` : ''}${item.name}`}
-                key={resourceTab} columns={networkColumns} columnVisibility={networkColumnState}
+                key={resourceTab} columns={networkColumns} defaultLayout={networkLayout} columnVisibility={networkColumnState}
+                deleteRow={deleteRowFor<NetworkItem>(networkCollections[resourceTab])} hasMore={Boolean(activeQuery.hasNextPage)}
                 stickyHeader
               />
               {collection.lastPage ? <InfiniteCollectionFooter result={collection.lastPage} itemCount={collection.items.length} pageCount={activeQuery.data?.pages.length ?? 0} firstPage={activeQuery.data?.pageParams[0] === '' && activeQuery.data.pages.length === 1} hasNextPage={Boolean(activeQuery.hasNextPage)} loading={activeQuery.isFetching} refreshing={activeQuery.isPlaceholderData} nextPageError={collection.nextPageError} onNext={() => void collection.loadNextPage()} onRestart={() => void queryClient.resetQueries({ queryKey: collection.queryKey })} /> : null}
@@ -988,76 +1001,14 @@ export function ConfigPage() {
   const previewActive = !collection.focused && tab === 'configmaps' && activeQuery.isPending && !collection.authorizationFailed && sameListState(applied, defaultSimpleList) && Boolean(preview.preview?.items.length)
   const visibleItems: ConfigItem[] = previewActive ? preview.preview!.items : collection.items
 
-  // Bulk delete of the selected ConfigMaps/Secrets, mirroring the Pods pattern:
-  // per-item delete authorization, a confirmation dialog listing every target,
-  // and an honest bulk outcome (zero accepted is a failure). Each delete loads
-  // the current object for optimistic UID/resourceVersion preconditions.
+  // Deleting ConfigMaps and Secrets uses the shared flow: the server previews,
+  // decides the confirmation level (both are reinforced) and runs the delete.
+  // A Secret's content is never read by it.
   const configMeta = (item: ConfigItem) => ('metadata' in item ? item.metadata : item)
   const configRowKey = (item: ConfigItem) => { const value = configMeta(item); return `${value.namespace}/${value.name}` }
-  const configKind = tab === 'secrets' ? 'Secret' : 'ConfigMap'
-  const deleteCapability = `${tab}.delete`
-  const toast = useToast()
-  const bulkRequests = useGenerationRequests(generation)
-  const [selectedKeys, setSelectedKeys] = useState<Set<string>>(new Set())
-  const [prevSelectionScope, setPrevSelectionScope] = useState(`${tab}/${generation}`)
-  if (prevSelectionScope !== `${tab}/${generation}`) {
-    setPrevSelectionScope(`${tab}/${generation}`)
-    setSelectedKeys(new Set())
-  }
+  const [selectedKeys, setSelectedKeys] = useSelectionBoundKeys([selection?.clusterProfileId, selection?.context, selection?.scopeId, generation, globalNamespace.value, tab])
   const selectedItems = useMemo(() => visibleItems.filter((item) => selectedKeys.has(configRowKey(item))), [visibleItems, selectedKeys])
-  const [deleteTargets, setDeleteTargets] = useState<ConfigItem[] | null>(null)
-  const bulkPermissions = useQuery({
-    queryKey: ['bulk-action-permissions', generation, deleteCapability, selectedItems.map(configRowKey).join('|')],
-    queryFn: ({ signal }) => getBulkPermissions(selectedItems.map((item) => { const value = configMeta(item); return { capabilityId: deleteCapability, namespace: value.namespace, name: value.name } }), generation!, signal),
-    enabled: Boolean(generation && selectedItems.length),
-    staleTime: 15_000,
-  })
-  const canBulkDelete = selectedItems.length > 0 && selectedItems.every((item) => { const value = configMeta(item); return allows(bulkPermissions.data, deleteCapability, value.namespace, value.name) })
-  const bulkDelete = useMutation({
-    mutationFn: (): Promise<BulkOutcome> => bulkRequests.run(async (signal) => {
-      if (!canBulkDelete || !deleteTargets) throw new Error('The action is unavailable for this selection.')
-      const csrfToken = await csrfForGeneration(generation!)
-      const outcome: BulkOutcome = { succeeded: 0, failed: [] }
-      for (const item of deleteTargets) {
-        signal.throwIfAborted()
-        const value = configMeta(item)
-        try {
-          const document = await getResourceYAML(tab, value.namespace, value.name, generation!, signal)
-          const parsed = parseDocument(document.yaml, { uniqueKeys: true })
-          const data = parsed.toJS({ maxAliasCount: 50 }) as { metadata: { uid: string; resourceVersion: string } }
-          await deleteResource(tab, value.namespace, value.name, {
-            confirmed: true,
-            action: 'deleteResource',
-            consequenceCode: 'DELETE_RESOURCE',
-            target: { clusterProfileId: selection!.clusterProfileId, context: selection!.context, namespace: value.namespace, kind: configKind, name: value.name },
-            expectedGeneration: generation!,
-            expectedUid: data.metadata.uid,
-            expectedResourceVersion: data.metadata.resourceVersion,
-          }, csrfToken, signal)
-          outcome.succeeded += 1
-        } catch (error) {
-          outcome.failed.push({ name: `${value.namespace}/${value.name}`, reason: mutationError(error) })
-        }
-      }
-      signal.throwIfAborted()
-      return outcome
-    }),
-    onSuccess: (outcome) => {
-      const failureDetail = outcome.failed.length ? `${outcome.failed.length} failed: ${outcome.failed.map((item) => item.name).join(', ')}` : undefined
-      if (outcome.succeeded === 0) {
-        toast.error(`No selected ${configKind} was deleted`, failureDetail ?? 'The selection changed before the action.')
-        return
-      }
-      toast.success(`Deleted ${outcome.succeeded} ${configKind}${outcome.succeeded === 1 ? '' : 's'}`, failureDetail ?? 'The selected objects were removed.')
-      setDeleteTargets(null)
-      setSelectedKeys(new Set())
-      void queryClient.invalidateQueries({ queryKey: ['resources', tab] })
-    },
-    onError: (error) => {
-      toast.error('Bulk delete failed', mutationError(error))
-      setDeleteTargets(null)
-    },
-  })
+  const bulkDelete = useBulkDelete(useDeleteSelection(), { onFinished: (operation) => { if (operation.succeeded > 0) setSelectedKeys(new Set()) } })
 
   return (
     <ResourcePage title="Configuration" description="ConfigMaps and Secrets in the active scope. Open a resource to inspect its data." actions={selection && tab === 'configmaps' ? <ResourceLiveUpdates key={`configmaps/${generation}`} generation={generation!} topics={['configmaps']} queryKeys={[["resources", "configmaps"]]} autoStart onProgress={preview.onProgress} onPreviewReset={preview.onReset} /> : null}>
@@ -1070,8 +1021,8 @@ export function ConfigPage() {
               {previewActive ? <p className="px-3 py-1.5 text-content text-kp-sky" role="status">Receiving ConfigMaps · ✓ {preview.preview!.completed}/{preview.preview!.requested} namespaces · partial preview</p> : null}
               {activeQuery.isPlaceholderData || activeQuery.isFetching && !activeQuery.isFetchingNextPage ? <p className="sr-only" role="status">Refreshing {tab}…</p> : null}
               {selectedItems.length > 0 && !previewActive ? (
-                <BulkSelectionToolbar names={selectedItems.map(configRowKey)} onClear={() => setSelectedKeys(new Set())}>
-                  <Button variant="danger" disabled={!canBulkDelete || bulkPermissions.isPending} disabledReason="Delete must be authorized for every selected object." onClick={() => setDeleteTargets(selectedItems)}><Trash2 size={12} aria-hidden="true" /> Delete selected</Button>
+                <BulkSelectionToolbar names={selectedItems.map(configRowKey)} onClear={() => setSelectedKeys(new Set())} scope={{ loaded: visibleItems.length, hasMore: Boolean(activeQuery.hasNextPage) }}>
+                  <BulkDeleteButton bulk={bulkDelete} rows={selectedItems.map((item) => { const value = configMeta(item); return { collection: tab, namespace: value.namespace, name: value.name, uid: value.uid } })} scope={{ loaded: visibleItems.length, hasMore: Boolean(activeQuery.hasNextPage) }} />
                 </BulkSelectionToolbar>
               ) : null}
               <DataTable
@@ -1091,19 +1042,7 @@ export function ConfigPage() {
           </QueryState>
         </SelectionGate>
       </div>
-      <ConfirmDialog
-        open={deleteTargets !== null && deleteTargets.length > 0}
-        severity="danger"
-        title={`Delete ${deleteTargets?.length ?? 0} ${configKind}${(deleteTargets?.length ?? 0) === 1 ? '' : 's'}`}
-        description={`Each ${configKind} deletion is authorized and re-validated by Kubernetes individually before it executes.`}
-        resources={(deleteTargets ?? []).map((item) => { const value = configMeta(item); return { kind: configKind, namespace: value.namespace, name: value.name } })}
-        consequenceNote={`Deleted ${configKind}s are gone for good; workloads that reference them may fail to start or mount. This action cannot be undone.`}
-        confirmLabel="Delete selected"
-        pendingLabel="Deleting…"
-        pending={bulkDelete.isPending}
-        onConfirm={() => { if (canBulkDelete && !bulkDelete.isPending) bulkDelete.mutate() }}
-        onCancel={() => setDeleteTargets(null)}
-      />
+      {bulkDelete.flow}
     </ResourcePage>
   )
 }
@@ -1180,6 +1119,7 @@ export function NodesPage() {
               rows={collection.items}
               onScrollProgress={collection.onScrollProgress}
               getRowKey={(item) => item.name}
+              deleteRow={deleteRowFor('nodes')} hasMore={Boolean(list.hasNextPage)}
               columns={[
                 { key: 'name', header: 'Node', cell: (item) => <TableLink aria-label={`Open Node ${item.name}`} onClick={() => workspace.openResource({ collection: 'nodes', name: item.name })} primary={item.name} secondary={item.roles.join(', ') || 'no role'} /> },
                 { key: 'status', header: 'Status', cell: (item) => <StatusBadge variant={statusBadgeVariant(item.status)}>{item.status}</StatusBadge> },

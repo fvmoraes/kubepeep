@@ -44,6 +44,14 @@ export interface DataTableProps<T> {
   /** Opt out for a table whose rows cannot be measured in a scroll viewport. */
   virtualize?: boolean
   onScrollProgress?: (fraction: number) => void
+  /**
+   * First-use layout for a table whose primary columns have a fixed, meaningful
+   * order (for example Name, Class, Hosts, Address, Age). It applies only until
+   * the user saves their own order or visibility, and never changes a table that
+   * does not pass it. Columns missing from `visible` start hidden but stay
+   * available in the column chooser.
+   */
+  defaultLayout?: { order: readonly string[]; visible: readonly string[] }
 }
 
 export function DataTable<T>({
@@ -64,6 +72,7 @@ export function DataTable<T>({
   onScrollProgress,
   columnVisibility,
   rowGroup,
+  defaultLayout,
 }: DataTableProps<T>) {
   const [sort, setSort] = useState<{ key: string; descending: boolean } | null>(null)
   const [excluded, setExcluded] = useState<Record<string, string[]>>({})
@@ -85,7 +94,7 @@ export function DataTable<T>({
   }, [])
   const identifier = allColumns.find((column) => column.key === 'name')?.key ?? allColumns.find((column) => column.key === 'object')?.key ?? allColumns[0]?.key
   const initial = Boolean(columnVisibility?.useInitialVisibility)
-  const defaults = initialColumns(allColumns, initial ? initialColumnCount : 9, column => textContent(column.header) || column.key)
+  const defaults = defaultLayout ? explicitDefaults(allColumns, defaultLayout, initial ? initialColumnCount : 9) : initialColumns(allColumns, initial ? initialColumnCount : 9, column => textContent(column.header) || column.key)
   const baseVisibility = columnVisibility ?? { hidden, toggle: (key: string) => setHidden((current) => current.includes(key) ? current.filter((item) => item !== key) : [...current, key]), reset: () => setHidden([]) }
   const effectiveHidden = initial ? defaults.hidden : baseVisibility.hidden
   const visibility = { ...baseVisibility, hidden: effectiveHidden, toggle: (key: string) => columnVisibility?.setHidden ? columnVisibility.setHidden(effectiveHidden.includes(key) ? effectiveHidden.filter(item => item !== key) : [...effectiveHidden, key]) : baseVisibility.toggle(key) }
@@ -104,7 +113,7 @@ export function DataTable<T>({
   const hasUsageColumns = columns.some(column => column.key === 'cpu' || column.key === 'memory')
   const initialWidth = (key: string): string | undefined => hasUsageColumns
     ? ({ namespace: '12%', name: '20%', status: '9%', ready: '5%', restarts: '6%', cves: '8%', cpu: '12%', memory: '14%', type: '6%', age: '5%' } as Record<string, string>)[key]
-    : key === identifier ? initialColumnCount === 3 ? '42%' : '25%' : key === 'namespace' ? initialColumnCount === 3 ? '20%' : '14%' : undefined
+    : key === identifier ? initialColumnCount === 3 ? '42%' : '25%' : key === 'namespace' ? initialColumnCount === 3 ? '20%' : '14%' : allColumns.find(column => column.key === key)?.width
   function moveColumn(index: number, offset: number) {
     const next = orderedColumns.map((column) => column.key)
     ;[next[index], next[index + offset]] = [next[index + offset], next[index]]
@@ -381,4 +390,12 @@ function ColumnValues({ values, excluded, onChange }: { values: string[]; exclud
     <div className="flex gap-2"><button type="button" onClick={() => onChange([])}>Show all</button><button type="button" onClick={() => onChange(values)}>Hide all</button></div>
     <div className="table-menu-values">{matches.map((value) => <label key={value} title={value}><input type="checkbox" checked={!excluded.includes(value)} onChange={() => onChange(excluded.includes(value) ? excluded.filter((item) => item !== value) : [...excluded, value])} /><span className="truncate">{value}</span></label>)}</div>
   </>
+}
+
+/** Applies an explicit first-use layout; the identifier column is kept even when it does not fit. */
+function explicitDefaults<T>(columns: readonly DataTableColumn<T>[], layout: { order: readonly string[]; visible: readonly string[] }, maximumVisible: number): { order: string[]; hidden: string[] } {
+  const keys = columns.map(column => column.key)
+  const order = [...layout.order.filter(key => keys.includes(key)), ...keys.filter(key => !layout.order.includes(key))]
+  const visible = layout.visible.filter(key => keys.includes(key)).slice(0, maximumVisible)
+  return { order, hidden: keys.filter(key => !visible.includes(key)) }
 }

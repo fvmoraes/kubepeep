@@ -33,6 +33,13 @@ const (
 	CodeExecTargetGone            ErrorCode = "EXEC_TARGET_GONE"
 	CodeExecUpstreamError         ErrorCode = "EXEC_UPSTREAM_ERROR"
 	CodeInternal                  ErrorCode = "INTERNAL"
+	// CodeConfirmationRequired: the server computed a risk level whose
+	// confirmation the request does not satisfy.
+	CodeConfirmationRequired ErrorCode = "CONFIRMATION_REQUIRED"
+	// CodeNotDeletable: the API server does not offer delete for the resource.
+	CodeNotDeletable ErrorCode = "NOT_DELETABLE"
+	// CodeBusy: too many bulk operations are already running.
+	CodeBusy ErrorCode = "BUSY"
 )
 
 var messages = map[ErrorCode]string{
@@ -56,6 +63,9 @@ var messages = map[ErrorCode]string{
 	CodeExecTargetGone:            "The exec target is no longer available.",
 	CodeExecUpstreamError:         "The remote exec stream failed.",
 	CodeInternal:                  "The action failed internally.",
+	CodeConfirmationRequired:      "The confirmation does not satisfy the risk of this delete.",
+	CodeNotDeletable:              "The API server does not offer delete for this resource.",
+	CodeBusy:                      "Too many bulk operations are running. Wait for one to finish.",
 }
 
 type FieldViolation struct {

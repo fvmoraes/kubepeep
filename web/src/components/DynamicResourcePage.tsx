@@ -1,16 +1,17 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router'
-import { ArrowLeft, ArrowRight, MoreHorizontal, Pin, Plus, X } from 'lucide-react'
-import { getDynamicResources, getPreferences, getResourceDiscovery, getStatus } from '../api/client'
+import { ArrowLeft, ArrowRight, MoreHorizontal, Pin, Plus } from 'lucide-react'
+import { getDynamicResources, getPreferences, getStatus } from '../api/client'
 import type { CustomViewContext, DynamicResource, DynamicRow, SelectionSummary } from '../api/types'
 import { mutatePreferences } from '../api/preferences'
 import { effectiveNamespaces, useGlobalNamespace } from '../context/GlobalNamespace'
 import { dynamicCollection, dynamicColumnKey, dynamicListPath, parseDynamicCollection } from '../navigation/dynamic'
-import { Button, Input, type DataTableColumn } from './ui'
+import { Button, type DataTableColumn } from './ui'
 import { TableMenu } from './ui/TableMenu'
 import { ResourcePage } from './resource/ResourcePage'
 import { ResourceCollectionTable } from './resource/ResourceCollectionTable'
+import { deleteRowFor } from './resource/bulkDelete/plan'
 import { ResourceListControls } from './ResourceListControls'
 import { SelectionGate } from './resource/states'
 import { useInfiniteCollection } from './resource/useInfiniteCollection'
@@ -19,6 +20,8 @@ import { TableLink } from './resource/TableLink'
 import { age } from './resource/format'
 import { errorMessage } from './resource/errors'
 import { useResourceWorkspace } from './workspace/ResourceWorkspaceProvider'
+import { ResourceDiscoveryDialog } from './ResourceDiscoveryDialog'
+import { prefetchResourceCatalog } from './resource/useResourceCatalog'
 
 function sameContext(value: CustomViewContext, selection: SelectionSummary): boolean {
   return value.clusterProfileId === selection.clusterProfileId && value.context === selection.context && value.cluster === selection.cluster
@@ -38,6 +41,9 @@ function ContextResourceViews({ selection }: { selection: SelectionSummary }) {
   const navigate = useNavigate()
   const params = useParams()
   const [searchParams, setSearchParams] = useSearchParams()
+  // Warm the catalog while the user is still looking at the views, so the
+  // dialog opens from memory. The request is cheap: the backend answers from its cache.
+  useEffect(() => { void prefetchResourceCatalog(queryClient, selection) }, [queryClient, selection])
   const preferences = useQuery({ queryKey: ['preferences'], queryFn: ({ signal }) => getPreferences(signal), staleTime: 60_000 })
   const views = preferences.data?.customViews?.find(value => sameContext(value, selection))?.items ?? []
   const routeResource = params.resource ? parseDynamicCollection(`dynamic:${params.group}:${params.version}:${params.resource}:${params.scope}`) : null
@@ -89,7 +95,7 @@ function ContextResourceViews({ selection }: { selection: SelectionSummary }) {
       <p className="m-0 text-heading text-kp-text">Your resource views, in this context</p>
       <p className="m-0 max-w-lg text-content text-kp-overlay-text">Add a Kubernetes resource or CRD to browse it here. Search by name, kind, short name or API group.</p>
     </div>}
-    {searchParams.get('add') === '1' ? <ResourceDiscoveryDialog key={selection.generation} selection={selection} views={views} busy={save.isPending} onClose={closeDialog} onAdd={add} /> : null}
+    {searchParams.get('add') === '1' ? <ResourceDiscoveryDialog key={selection.generation} selection={selection} views={views} busy={save.isPending} maxViews={32} onClose={closeDialog} onAdd={add} /> : null}
   </ResourcePage>
 }
 
@@ -124,42 +130,6 @@ function DynamicInventory({ resource, generation }: { resource: DynamicResource;
   return <>
     <p className="m-0 shrink-0 text-content text-kp-overlay-text">{resource.group || 'core'}/{resource.version} · {resource.resource} · {resource.namespaced ? 'Namespaced' : 'Cluster'}</p>
     <ResourceListControls search={search} appliedSearch={applied} onSearchChange={setSearch} onApply={() => setApplied(search)} />
-    <ResourceCollectionTable collection={collection} columnVisibility={visibility} caption={`${resource.kind} resources`} columns={columns} getRowKey={item => `${item.namespace || ''}/${item.name}`} />
+    <ResourceCollectionTable collection={collection} columnVisibility={visibility} caption={`${resource.kind} resources`} columns={columns} getRowKey={item => `${item.namespace || ''}/${item.name}`} deleteRow={deleteRowFor<DynamicRow>(collectionId)} />
   </>
-}
-
-function ResourceDiscoveryDialog({ selection, views, busy, onClose, onAdd }: { selection: SelectionSummary; views: DynamicResource[]; busy: boolean; onClose: () => void; onAdd: (resource: DynamicResource) => Promise<void> }) {
-  const dialog = useRef<HTMLDialogElement>(null)
-  const [search, setSearch] = useState('')
-  const [limit, setLimit] = useState(100)
-  const [saveError, setSaveError] = useState('')
-  const queryClient = useQueryClient()
-  const queryKey = ['resource-discovery', selection.generation]
-  const catalog = useQuery({ queryKey, queryFn: ({ signal }) => getResourceDiscovery(false, signal, selection.generation), staleTime: 300_000 })
-  const refresh = useMutation({ mutationFn: () => getResourceDiscovery(true, undefined, selection.generation), onSuccess: value => queryClient.setQueryData(queryKey, value) })
-  useEffect(() => { const element = dialog.current; element?.showModal(); return () => element?.close() }, [])
-  function close() {
-    dialog.current?.close()
-    onClose()
-  }
-  const needle = search.trim().toLowerCase()
-  const matches = (catalog.data?.resources ?? []).filter(resource => [resource.resource, resource.kind, resource.group, resource.version, ...(resource.shortNames ?? [])].some(value => value.toLowerCase().includes(needle)))
-  async function pin(resource: DynamicResource) { setSaveError(''); try { await onAdd(resource) } catch (error) { setSaveError(errorMessage(error)) } }
-  return <dialog ref={dialog} className="resource-discovery-dialog" aria-labelledby="resource-discovery-title" onCancel={event => { event.preventDefault(); close() }}>
-    <header className="flex items-center justify-between gap-3"><h2 id="resource-discovery-title" className="m-0 text-title">Add custom resource</h2><Button variant="icon" aria-label="Close resource discovery" onClick={close}><X size={16} aria-hidden="true" /></Button></header>
-    <p className="m-0 text-content text-kp-overlay-text">Choose a resource served by {selection.context}. Adding a view saves a shortcut for this context.</p>
-    <Input autoFocus type="search" aria-label="Search available resources" placeholder="Name, kind, short name or API group…" value={search} onChange={event => { setSearch(event.target.value); setLimit(100) }} />
-    <div className="flex items-center justify-between gap-3 text-content"><span role="status">{catalog.isFetching || refresh.isPending ? 'Discovering resources…' : `${matches.length} ${matches.length === 1 ? 'resource' : 'resources'} available`}</span><Button variant="secondary" disabled={catalog.isFetching || refresh.isPending} onClick={() => refresh.mutate()}>Refresh catalog</Button></div>
-    {catalog.isError || refresh.isError || saveError ? <p role="alert" className="m-0 text-content text-kp-red">{saveError || errorMessage(refresh.error || catalog.error)}</p> : null}
-    {catalog.data?.failures.length ? <details className="text-content text-kp-yellow"><summary>Some API groups could not be discovered ({catalog.data.failures.length})</summary>{catalog.data.failures.map((failure, index) => <p key={index}>{failure.groupVersion}: {failure.message} ({failure.code})</p>)}</details> : null}
-    {catalog.data?.truncated ? <p role="note" className="m-0 text-content text-kp-yellow">The discovery limit was reached. Only the first resources are shown.</p> : null}
-    <ul className="resource-discovery-results">
-      {matches.slice(0, limit).map(resource => { const pinned = views.some(view => dynamicCollection(view) === dynamicCollection(resource)); return <li key={dynamicCollection(resource)}>
-        <div className="min-w-0"><strong className="block break-words text-content text-kp-text">{resource.kind} <span className="font-normal text-kp-subtext">{resource.resource}</span></strong><span className="block break-all text-content text-kp-overlay-text">{resource.group || 'core'}/{resource.version} · {resource.namespaced ? 'Namespaced' : 'Cluster'}{resource.shortNames?.length ? ` · ${resource.shortNames.join(', ')}` : ''}</span></div>
-        <Button variant="secondary" disabled={pinned || busy || views.length >= 32} aria-label={`${pinned ? 'Pinned' : 'Pin'} ${resource.kind} ${resource.group || 'core'} ${resource.version}`} onClick={() => void pin(resource)}><Pin size={14} aria-hidden="true" />{pinned ? 'Pinned' : 'Pin'}</Button>
-      </li> })}
-      {!catalog.isPending && !catalog.isError && matches.length === 0 ? <li className="text-content text-kp-overlay-text">No matching resources. Try another name or refresh the catalog.</li> : null}
-    </ul>
-    {matches.length > limit ? <Button variant="secondary" onClick={() => setLimit(value => value + 100)}>Show more resources</Button> : null}
-  </dialog>
 }

@@ -461,8 +461,17 @@ selection generation
 - Mutação/upgrade sempre revalida e a chamada Kubernetes continua sendo autoridade final.
 
 ### 9.3 Dados do cluster
-
 O MVP não mantém cache persistente de dados Kubernetes. TanStack Query pode manter dados apenas em memória durante a sessão, respeitando `no-store` e sem persister/service worker.
+### 9.3.1 Catálogo de descoberta de APIs
+Exceção deliberada ao item anterior: o catálogo de APIs (nomes públicos de group, version, resource, kind, short names e escopo) é guardado pelo `DiscoveryStore` ([ADR 0007](../decisions/0007-discovery-catalog-and-delete-policy.md)).
+```text
+hash(servidor + usuário + contexto + cluster)
+```
+- A chave **não** inclui a geração da seleção: trocar escopo ou namespace reaproveita o catálogo; outro contexto nunca vê o catálogo alheio.
+- Leitura *stale-while-revalidate*: a resposta nunca espera o cluster. Sincronização coalescida por identidade, timeout de 60 s, backoff de 15 s a 10 min com jitter, grupos com falha parcial preservados do catálogo anterior. Frescor: 5 min para resultado completo, 30 s para parcial.
+- LRU de 8 identidades em memória. Descoberta agregada (v2/v2beta1) usa 2 requisições; sem suporte, varre cada group-version.
+- Persistência em `<cache>/discovery`: arquivos `0600` em diretório `0700`, escrita atômica, schema validado, até 4 MiB e 30 dias por arquivo, no máximo 32 arquivos. Nunca contém credenciais, kubeconfig ou conteúdo de objetos.
+- O catálogo é aquecido na ativação do contexto e invalidado ao excluir um CRD.
 
 ### 9.4 Timeouts, concorrência e backoff
 

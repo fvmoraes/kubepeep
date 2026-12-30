@@ -11,7 +11,6 @@ import {
   createIdempotencyKey,
   createPortForward,
   deletePod,
-  deleteWorkload,
   getHPAs,
   getPermissions,
   getYAMLDiff,
@@ -41,6 +40,7 @@ import { Badge, Button, Input, Select } from './ui'
 import { ConfirmDialog } from './ui/ConfirmDialog'
 import { CopyValueButton } from './ui/CopyValueButton'
 import { useToast } from './ui/Toast'
+import { useBulkDelete } from './resource/bulkDelete/useBulkDelete'
 import { YamlDiffContent } from './YamlDiffContent'
 import { workloadActionCatalog, type WorkloadActionID } from './workloadActionCatalog'
 
@@ -205,7 +205,9 @@ export function WorkloadActions({ detail, selection }: { detail: WorkloadDetail;
   const toast = useToast()
   const runRequest = useGenerationRequests(selection.generation)
   const [replicas, setReplicas] = useState(detail.desired ?? 1)
-  const [confirmAction, setConfirmAction] = useState<'delete' | 'restart' | null>(null)
+  const [confirmAction, setConfirmAction] = useState<'restart' | null>(null)
+  // Delete goes through the shared flow: the server decides how much confirmation it needs.
+  const bulkDelete = useBulkDelete(selection, { onFinished: () => { void queryClient.invalidateQueries({ queryKey: ['workspace-detail'] }) } })
   const [rollbackReview, setRollbackReview] = useState<DeploymentRollbackPlan | null>(null)
   const rollbackPlan = rollbackReview?.uid === detail.metadata.uid && rollbackReview.generation === selection.generation ? rollbackReview : null
   const isCronJob = detail.kind === 'CronJob'
@@ -349,34 +351,6 @@ export function WorkloadActions({ detail, selection }: { detail: WorkloadDetail;
     },
   })
 
-  const remove = useMutation({
-    mutationFn: () => runRequest(async (signal) => {
-      const csrfToken = await csrfForGeneration(selection.generation, signal)
-      return deleteWorkload(kindPath(detail.kind), detail.metadata.namespace, detail.metadata.name, {
-        confirmed: true,
-        action: 'deleteWorkload',
-        consequenceCode: 'DELETE_RESOURCE',
-        target: target(selection, detail.metadata.namespace, detail.kind, detail.metadata.name),
-        expectedGeneration: selection.generation,
-        expectedUid: detail.metadata.uid,
-        expectedResourceVersion: detail.metadata.resourceVersion,
-      }, csrfToken, signal)
-    }),
-    onSuccess: () => {
-      toast.success(`${detail.kind} deleted`, `${detail.metadata.namespace}/${detail.metadata.name} was removed.`)
-      setConfirmAction(null)
-      void Promise.all([
-        queryClient.invalidateQueries({ queryKey: ['resources'] }),
-        invalidateActionPermissions(),
-      ])
-    },
-    onError: (error) => {
-      setConfirmAction(null)
-      toast.error(`${detail.kind} delete failed`, mutationError(error))
-      if (isAuthorizationFailure(error)) void invalidateActionPermissions()
-    },
-  })
-
   const suspend = useMutation({
     mutationFn: (nextSuspend: boolean) => runRequest(async (signal) => {
       const csrfToken = await csrfForGeneration(selection.generation, signal)
@@ -481,8 +455,8 @@ export function WorkloadActions({ detail, selection }: { detail: WorkloadDetail;
             {runNow.isPending ? 'Creating Job…' : 'Run now'}
           </Button>
         ) : null}
-        <Button variant="danger" disabled={deleteDecision !== 'allowed' || remove.isPending} onClick={() => setConfirmAction('delete')}>
-          Delete {detail.kind}
+        <Button variant="danger" disabled={deleteDecision !== 'allowed' || bulkDelete.busy} onClick={() => void bulkDelete.start([{ collection: kindPath(detail.kind), namespace: detail.metadata.namespace, name: detail.metadata.name, uid: detail.metadata.uid }])}>
+          {bulkDelete.checking ? 'Checking…' : `Delete ${detail.kind}`}
         </Button>
         <CopyValueButton label="Copy name" value={detail.metadata.name} />
         <CopyValueButton label="Copy namespace" value={detail.metadata.namespace} />
@@ -490,19 +464,17 @@ export function WorkloadActions({ detail, selection }: { detail: WorkloadDetail;
       {canScale && !replicasValid ? <p className="m-0 text-content text-kp-red">Replicas must be a whole number from 0 through 10,000.</p> : null}
       {canScale && hpaState === 'present' ? <p className="m-0 rounded-r-md border-l-2 border-kp-yellow-border bg-kp-yellow-bg px-3 py-2 text-content text-kp-yellow" role="note">HorizontalPodAutoscaler {hpaTarget?.name} targets this workload; manual scaling may be overridden by the autoscaler.</p> : null}
       {canScale && hpaState === 'unknown' ? <p className="m-0 text-content text-kp-overlay-text" role="note">Autoscaler presence for this workload is unknown; scaling may conflict with an HPA you cannot list.</p> : null}
+      {bulkDelete.flow}
       <ConfirmDialog
-        open={confirmAction !== null}
-        severity={confirmAction === 'restart' ? 'warning' : 'danger'}
-        title={`${confirmAction === 'restart' ? 'Restart' : 'Delete'} ${detail.kind}`}
-        description={confirmAction === 'restart'
-          ? <span>Kubernetes will update <strong>{detail.metadata.namespace}/{detail.metadata.name}</strong> and replace its managed Pods.</span>
-          : <span>The object <strong>{detail.metadata.namespace}/{detail.metadata.name}</strong> will be removed from the cluster.</span>}
+        open={confirmAction === 'restart'}
+        severity="warning"
+        title={`Restart ${detail.kind}`}
+        description={<span>Kubernetes will update <strong>{detail.metadata.namespace}/{detail.metadata.name}</strong> and replace its managed Pods.</span>}
         resources={[{ kind: detail.kind, namespace: detail.metadata.namespace, name: detail.metadata.name }]}
-        consequenceNote={confirmAction === 'restart' ? 'Managed Pods are recreated according to the controller strategy; availability may change during rollout.' : 'Dependent objects managed by this controller (such as ReplicaSets, Pods and Jobs) are garbage-collected by Kubernetes after deletion. This action cannot be undone.'}
-        confirmLabel={`${confirmAction === 'restart' ? 'Restart' : 'Delete'} ${detail.kind}`}
-        confirmationText={confirmAction === 'delete' ? detail.metadata.name : undefined}
-        pending={remove.isPending || restart.isPending}
-        onConfirm={() => confirmAction === 'restart' ? restart.mutate() : remove.mutate()}
+        consequenceNote="Managed Pods are recreated according to the controller strategy; availability may change during rollout."
+        confirmLabel={`Restart ${detail.kind}`}
+        pending={restart.isPending}
+        onConfirm={() => restart.mutate()}
         onCancel={() => setConfirmAction(null)}
       />
       {rollbackPlan && confirmAction === null ? <ConfirmDialog
@@ -555,7 +527,8 @@ export function PodActions({ detail, selection }: { detail: PodDetail; selection
   const queryClient = useQueryClient()
   const toast = useToast()
   const runRequest = useGenerationRequests(selection.generation)
-  const [confirmAction, setConfirmAction] = useState<'delete' | 'restart' | null>(null)
+  const [confirmAction, setConfirmAction] = useState<'restart' | null>(null)
+  const bulkDelete = useBulkDelete(selection, { onFinished: () => { void queryClient.invalidateQueries({ queryKey: ['workspace-detail'] }) } })
   const [remotePort, setRemotePort] = useState(8080)
   const [localPort, setLocalPort] = useState('')
   const [container, setContainer] = useState(detail.containers[0]?.spec.name ?? '')
@@ -786,11 +759,11 @@ export function PodActions({ detail, selection }: { detail: PodDetail; selection
       </ul>
       {permissions.isError ? <p className="m-0 text-content text-kp-red">Permission check failed; actions remain disabled.</p> : null}
       <div className="flex flex-wrap items-center gap-2">
-        <Button variant="danger" disabled={deleteDecision !== 'allowed' || remove.isPending} onClick={() => setConfirmAction('delete')}>{remove.isPending ? 'Deleting…' : 'Delete Pod'}</Button>
+        <Button variant="danger" disabled={deleteDecision !== 'allowed' || remove.isPending || bulkDelete.busy} onClick={() => void bulkDelete.start([{ collection: 'pods', namespace: detail.metadata.namespace, name: detail.metadata.name, uid: detail.metadata.uid }])}>{bulkDelete.checking ? 'Checking…' : 'Delete Pod'}</Button>
         <Button
           variant="warning"
           data-tip="Restart removes the Pod; its controller recreates it"
-          disabled={!detail.summary.owner || deleteDecision !== 'allowed' || remove.isPending}
+          disabled={!detail.summary.owner || deleteDecision !== 'allowed' || remove.isPending || bulkDelete.busy}
           onClick={() => setConfirmAction('restart')}
           title={detail.summary.owner ? `The Pod will be removed and recreated by ${detail.summary.owner.kind}/${detail.summary.owner.name}.` : 'Standalone Pods are not recreated.'}
         >
@@ -799,18 +772,15 @@ export function PodActions({ detail, selection }: { detail: PodDetail; selection
         <CopyValueButton label="Copy name" value={detail.metadata.name} />
         <CopyValueButton label="Copy namespace" value={detail.metadata.namespace} />
       </div>
+      {bulkDelete.flow}
       <ConfirmDialog
-        open={confirmAction !== null}
-        severity={confirmAction === 'restart' ? 'warning' : 'danger'}
-        title={confirmAction === 'restart' ? 'Restart Pod' : 'Delete Pod'}
-        description={confirmAction === 'restart' && detail.summary.owner
-          ? <span>The Pod will be removed and recreated by <strong>{detail.summary.owner.kind}/{detail.summary.owner.name}</strong>, its controller.</span>
-          : <span>The Pod <strong>{detail.metadata.namespace}/{detail.metadata.name}</strong> will be removed from the cluster.</span>}
+        open={confirmAction === 'restart' && Boolean(detail.summary.owner)}
+        severity="warning"
+        title="Restart Pod"
+        description={detail.summary.owner ? <span>The Pod will be removed and recreated by <strong>{detail.summary.owner.kind}/{detail.summary.owner.name}</strong>, its controller.</span> : undefined}
         resources={[{ kind: 'Pod', namespace: detail.metadata.namespace, name: detail.metadata.name }]}
-        consequenceNote={confirmAction === 'restart'
-          ? 'The replacement Pod is scheduled by Kubernetes; ephemeral local state is lost. This action cannot be undone.'
-          : 'If no controller owns this Pod it will not be recreated. This action cannot be undone.'}
-        confirmLabel={confirmAction === 'restart' ? 'Restart Pod' : 'Delete Pod'}
+        consequenceNote="The replacement Pod is scheduled by Kubernetes; ephemeral local state is lost. This action cannot be undone."
+        confirmLabel="Restart Pod"
         pending={remove.isPending}
         onConfirm={() => remove.mutate()}
         onCancel={() => setConfirmAction(null)}

@@ -27,6 +27,15 @@ type Service struct {
 	operations     map[uint64]generationOperation
 	shutdown       bool
 	operationLimit time.Duration
+
+	// Generic bulk delete: the discovered-resource catalog, the registry of
+	// running and recent operations, and the goroutines that run them.
+	deleteCatalog DeleteCatalog
+	bulkOnce      sync.Once
+	bulkOps       *bulkRegistry
+	bulkWG        sync.WaitGroup
+	// verifyDelay is the pause before the accepted deletes are read back.
+	verifyDelay time.Duration
 }
 
 type generationOperation struct {
@@ -58,6 +67,7 @@ func newActionService(rootCtx context.Context, authorizer AuthorizationService, 
 		rootCtx:        rootCtx,
 		operations:     make(map[uint64]generationOperation),
 		operationLimit: operationLimit,
+		verifyDelay:    bulkVerifyDelay,
 	}, nil
 }
 
@@ -208,6 +218,9 @@ func (s *Service) DeletePod(ctx context.Context, binding namespaces.SelectionBin
 	if err := s.requireCurrent(binding.Generation); err != nil {
 		return result, err
 	}
+	if err := s.requireSingleDeleteConfirmation(ctx, binding, RouteTarget{Kind: "pods", Namespace: route.Namespace, Name: route.Name}, request.Confirmed, request.DeleteConfirmation); err != nil {
+		return result, err
+	}
 	target := mutationTarget(binding, request.Target)
 	started := s.clock.Now().UTC()
 	defer func() { recordAudit(ctx, s.audit, s.clock, started, "delete_pod", target, returnedErr) }()
@@ -291,6 +304,9 @@ func (s *Service) DeleteWorkload(ctx context.Context, binding namespaces.Selecti
 		return result, err
 	}
 	if err := s.requireCurrent(binding.Generation); err != nil {
+		return result, err
+	}
+	if err := s.requireSingleDeleteConfirmation(ctx, binding, route, request.Confirmed, request.DeleteConfirmation); err != nil {
 		return result, err
 	}
 	target := mutationTarget(binding, request.Target)
@@ -510,6 +526,8 @@ func (s *Service) OnGeneration(current string) {
 	for _, cancel := range cancels {
 		cancel()
 	}
+	// A bulk delete started in another selection must not keep deleting here.
+	s.bulkRegistry().cancelOtherGenerations(current)
 }
 
 func (s *Service) Shutdown() {
@@ -527,6 +545,15 @@ func (s *Service) Shutdown() {
 	for _, cancel := range cancels {
 		cancel()
 	}
+	s.bulkRegistry().cancelAll()
+	// Runners stop promptly: every Kubernetes call they make is canceled.
+	s.bulkWG.Wait()
+}
+
+func (s *Service) isShutdown() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.shutdown
 }
 
 func (s *Service) String() string {

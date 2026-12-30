@@ -966,9 +966,8 @@ for (const example of inventoryExamples) {
     await expect(table).toBeVisible()
     await table.getByRole('checkbox', { name: 'Select all loaded rows' }).check()
     await expect(page.getByRole('toolbar', { name: 'Bulk actions' })).toContainText('1 selected')
-    // ConfigMaps/Secrets gained bulk delete; other inventory pages stay read-only.
-    const deletable = example.api === 'configmaps' || example.api === 'secrets'
-    await expect(page.getByRole('button', { name: 'Delete selected' })).toHaveCount(deletable ? 1 : 0)
+    // Every inventory page offers the shared delete flow; the server decides what each object needs.
+    await expect(page.getByRole('button', { name: 'Delete selected' })).toHaveCount(1)
     await page.getByRole('button', { name: 'Clear selection' }).click()
     const inventory = page.locator('.resource-collection')
     const initial = (await inventory.boundingBox())!
@@ -1182,26 +1181,25 @@ test('Gateway relationships switch namespace, exact inventory and cluster scope'
   await expectFixedSplit(page)
 })
 
-test('100 loaded Pods authorize and delete all exact targets in bounded batches', async ({ page }) => {
+test('100 loaded Pods authorize and delete all exact targets through one bulk operation', async ({ page }) => {
   const rows = Array.from({ length: 100 }, (_, index) => ({ ...pod, name: `pod-${index.toString().padStart(3, '0')}` }))
   const permissionBatches: string[][] = []
-  const deleted: string[] = []
-  await page.route('**/api/v1/pods?*', (route) => route.fulfill({ json: { data: rows.filter((row) => !deleted.includes(row.name)), meta: { generation, page: collection } } }))
+  const starts: Array<{ items: Array<{ name: string; uid?: string }> } & Record<string, unknown>> = []
+  const previewItems = rows.map((row) => ({ collection: 'pods', kind: 'Pod', namespace: 'payments', name: row.name, uid: `uid-${row.name}`, risk: 1, riskReason: 'controller_recreates', terminating: false, finalizers: [], permission: 'allowed' }))
+  const results = rows.map((row) => ({ collection: 'pods', kind: 'Pod', namespace: 'payments', name: row.name, status: 'deleted' }))
+  await page.route('**/api/v1/pods?*', (route) => route.fulfill({ json: { data: rows, meta: { generation, page: collection } } }))
   await page.route('**/api/v1/permissions?*', (route) => {
     const url = new URL(route.request().url()), names = url.searchParams.getAll('resourceName')
     permissionBatches.push(names)
     expect(names.length).toBeLessThanOrEqual(20)
     return route.fulfill({ json: { data: { generation, complete: true, truncated: false, errors: [], decisions: names.flatMap((resourceName) => url.searchParams.getAll('capability').map((capabilityId) => ({ capabilityId, namespace: 'payments', resourceName, decision: 'allowed' }))) } } })
   })
-  await page.route('**/api/v1/pods/payments/**', (route) => {
-    const path = new URL(route.request().url()).pathname, name = path.split('/')[5]
-    if (route.request().method() !== 'GET') {
-      expect(route.request().headers()['x-kubepeep-csrf']).toBe('csrf_workspace')
-      expect(route.request().postDataJSON()).toMatchObject({ confirmed: true, expectedUid: `uid-${name}`, expectedResourceVersion: '17', expectedGeneration: generation, target: { name, namespace: 'payments', kind: 'Pod' } })
-      deleted.push(name)
-      return route.fulfill({ json: { data: { accepted: true, generation } } })
-    }
-    return route.fulfill({ json: { data: { metadata: { ...metadata, name, uid: `uid-${name}` }, summary: { ...pod, name }, conditions: [], containers: [], initContainers: [], ephemeralContainers: [], relatedEvents: [] }, meta: { generation } } })
+  await page.route('**/api/v1/bulk-delete/preview', (route) => route.fulfill({ json: { data: { generation, context: 'development', cluster: 'dev', level: 1, namespaces: ['payments'], kinds: ['Pod'], items: previewItems, warnings: [] }, meta: { generation } } }))
+  await page.route('**/api/v1/bulk-delete', (route) => {
+    if (route.request().method() !== 'POST') return route.fallback()
+    expect(route.request().headers()['x-kubepeep-csrf']).toBe('csrf_workspace')
+    starts.push(route.request().postDataJSON())
+    return route.fulfill({ json: { data: { id: 'bulk_1', state: 'completed', generation, level: 1, total: 100, done: 100, succeeded: 100, failed: 0, skipped: 0, results, startedAt: '2026-12-28T00:00:00Z', finishedAt: '2026-12-28T00:00:01Z' }, meta: { generation } } })
   })
   await page.goto('/pods')
   await page.getByRole('checkbox', { name: 'Select all loaded rows' }).check()
@@ -1213,11 +1211,12 @@ test('100 loaded Pods authorize and delete all exact targets in bounded batches'
   await remove.click()
   const dialog = page.getByRole('alertdialog', { name: 'Delete 100 Pods' })
   await dialog.getByRole('checkbox', { name: 'I understand this action cannot be undone.' }).check()
-  await dialog.getByRole('button', { name: 'Delete selected' }).click()
-  await expect(page.getByText('Deleted 100 Pods', { exact: true })).toBeVisible({ timeout: 20_000 })
-  expect(new Set(deleted).size).toBe(100)
+  await dialog.getByRole('button', { name: /^Delete/ }).click()
+  await expect.poll(() => starts.length).toBe(1)
+  expect(starts[0]).toMatchObject({ confirmed: true, acknowledged: true, expectedGeneration: generation })
+  expect(new Set(starts[0].items.map((item) => item.name)).size).toBe(100)
+  expect(starts[0].items.every((item) => Boolean(item.uid))).toBe(true)
 })
-
 test('HPA replica capacity uses green, yellow and red percentage bars', async ({ page }) => {
   await page.route('**/api/v1/hpas?*', (route) => route.fulfill({ json: { data: [20, 80, 95].map((currentReplicas) => ({ ...metadata, name: `scale-${currentReplicas}`, minReplicas: 1, maxReplicas: 100, currentReplicas, desiredReplicas: currentReplicas, targetKind: 'Deployment', targetName: 'api', resourceTargets: [], conditions: [], metricNames: [] })), meta: { generation, page: collection } } }))
   await page.goto('/configuration/hpas')

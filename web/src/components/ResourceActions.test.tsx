@@ -124,18 +124,19 @@ describe('generation-bound authorized actions', () => {
     expect(invalidateQueries).toHaveBeenCalledWith({ queryKey: ['action-permissions', 'gen_42'] })
   })
 
-  it('requires the exact workload name before destructive deletion', async () => {
-    let deleteInit: RequestInit | undefined
+  it('deletes a workload through the shared flow with the reinforced confirmation the server asks for', async () => {
+    const calls: Array<{ path: string; body?: Record<string, unknown> }> = []
+    const previewItem = { collection: 'deployments', kind: 'Deployment', namespace: 'payments', name: 'api', uid: 'uid-api', risk: 2, riskReason: 'not_recreated', terminating: false, finalizers: [], permission: 'allowed' }
     vi.stubGlobal('fetch', vi.fn((input: string | URL | Request, init?: RequestInit) => {
       const path = String(input)
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined
+      calls.push({ path, body })
       if (path.startsWith('/api/v1/permissions?')) return Promise.resolve(json({ generation: 'gen_42', complete: true, truncated: false, errors: [], decisions: [
         { capabilityId: 'deployments.restart', decision: 'allowed' }, { capabilityId: 'deployments.scale', decision: 'allowed' }, { capabilityId: 'deployments.delete', decision: 'allowed' },
       ] }))
       if (path === '/api/v1/session') return Promise.resolve(json({ csrfToken: 'csrf-action', origin: 'http://127.0.0.1:2748', generation: 'gen_42', expiresAt: '2026-08-17T18:00:00Z' }))
-      if (path === '/api/v1/workloads/deployments/payments/api') {
-        deleteInit = init
-        return Promise.resolve(json({ accepted: true, action: 'deleteWorkload', target: {}, generation: 'gen_42', resourceVersion: '17' }))
-      }
+      if (path === '/api/v1/bulk-delete/preview') return Promise.resolve(json({ generation: 'gen_42', context: 'development', cluster: 'dev', level: 2, confirmWord: 'DELETE', namespaces: ['payments'], kinds: ['Deployment'], items: [previewItem], warnings: [] }))
+      if (path === '/api/v1/bulk-delete') return Promise.resolve(json({ id: 'bulk_1', state: 'completed', generation: 'gen_42', level: 2, total: 1, done: 1, succeeded: 1, failed: 0, skipped: 0, results: [{ collection: 'deployments', kind: 'Deployment', namespace: 'payments', name: 'api', status: 'deleted' }], startedAt: 'x', finishedAt: 'y' }))
       throw new Error(`Unexpected request: ${path}`)
     }))
     const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } })
@@ -144,16 +145,19 @@ describe('generation-bound authorized actions', () => {
     const remove = await screen.findByRole('button', { name: 'Delete Deployment' })
     await waitFor(() => expect(remove).toBeEnabled())
     fireEvent.click(remove)
-    const dialog = screen.getByRole('alertdialog', { name: 'Delete Deployment' })
-    const confirm = within(dialog).getByRole('button', { name: 'Delete Deployment' })
+    const dialog = await screen.findByRole('alertdialog')
+    const confirm = within(dialog).getByRole('button', { name: /^Delete/ })
+    expect(confirm).toBeDisabled()
     fireEvent.click(within(dialog).getByRole('checkbox'))
     expect(confirm).toBeDisabled()
-    fireEvent.change(within(dialog).getByLabelText('Type api to confirm'), { target: { value: 'api' } })
+    fireEvent.change(within(dialog).getByRole('textbox'), { target: { value: 'DELETE' } })
     expect(confirm).toBeEnabled()
     fireEvent.click(confirm)
 
-    expect(await screen.findByRole('status')).toHaveTextContent(/Deployment deleted/i)
-    expect(JSON.parse(String(deleteInit?.body))).toEqual(expect.objectContaining({ expectedUid: 'uid-api', expectedResourceVersion: '17', consequenceCode: 'DELETE_RESOURCE' }))
+    await waitFor(() => expect(calls.some((call) => call.path === '/api/v1/bulk-delete')).toBe(true))
+    const start = calls.find((call) => call.path === '/api/v1/bulk-delete')?.body
+    expect(start).toEqual(expect.objectContaining({ confirmed: true, acknowledged: true, typedConfirmation: 'DELETE', expectedGeneration: 'gen_42' }))
+    expect(start?.items).toEqual([expect.objectContaining({ collection: 'deployments', namespace: 'payments', name: 'api', uid: 'uid-api' })])
   })
 
   it('opens exec only from an ephemeral ticket, echoes heartbeat, and closes on generation change', async () => {

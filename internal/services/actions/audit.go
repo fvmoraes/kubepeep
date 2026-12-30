@@ -3,6 +3,8 @@ package actions
 import (
 	"context"
 	"time"
+
+	"github.com/fvmoraes/kubepeep/internal/services/resourcecatalog"
 )
 
 // AuditEvent is deliberately incapable of carrying request bodies, commands,
@@ -50,12 +52,25 @@ func recordAudit(ctx context.Context, sink AuditSink, clock Clock, started time.
 	})
 }
 
+// auditKinds is the closed set of kinds an audit event may name: the registered
+// Kubernetes kinds. A custom resource kind is user data from the cluster, so it
+// is reported as "Custom" and never copied into the log.
+var auditKinds = func() map[string]bool {
+	kinds := map[string]bool{"Bulk": true}
+	for _, resource := range resourcecatalog.All() {
+		kinds[resource.Kind] = true
+	}
+	return kinds
+}()
+
 func auditResourceKind(kind string) string {
-	switch kind {
-	case "Pod", "Deployment", "StatefulSet", "DaemonSet", "Job", "CronJob", "ReplicaSet", "Service":
+	switch {
+	case kind == "":
+		return "Unknown"
+	case auditKinds[kind]:
 		return kind
 	default:
-		return "Unknown"
+		return "Custom"
 	}
 }
 

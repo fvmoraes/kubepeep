@@ -763,8 +763,15 @@ export interface ServiceResource {
   namespace: string
   name: string
   uid?: string
+  /** metadata.creationTimestamp; Age is derived from it when rendered. */
+  createdAt?: string
   type: string
   clusterIPs: string[]
+  /** spec.clusterIP is "None": there is no virtual IP. */
+  headless?: boolean
+  externalName?: string
+  externalIPs?: string[]
+  loadBalancerAddresses?: string[]
   ports: ServicePort[]
   selector: Record<string, string> | null
   externalEndpoints: Array<{ address: string; port: number; protocol: string }>
@@ -794,7 +801,12 @@ export interface IngressPath {
 export interface IngressResource {
   namespace: string
   name: string
+  uid?: string
+  createdAt?: string
   className: string | null
+  /** The class came from the legacy kubernetes.io/ingress.class annotation. */
+  classLegacy?: boolean
+  addresses?: string[]
   hosts: string[]
   paths: IngressPath[]
   tlsHosts: string[]
@@ -811,6 +823,7 @@ export interface EndpointSliceResource {
   namespace: string
   name: string
   uid?: string
+  createdAt?: string
   addressType: 'IPv4' | 'IPv6' | 'FQDN' | 'Unknown'
   ports: Array<{ name: string | null; protocol: string | null; port: number | null; appProtocol: string | null }>
   endpoints: Array<{
@@ -1078,6 +1091,7 @@ export interface HorizontalPodAutoscaler {
   resourceTargets?: HPAResourceTarget[]
   namespace: string
   name: string
+  uid?: string
   targetKind: string
   targetName: string
   minReplicas: number | null
@@ -1105,6 +1119,7 @@ export interface RBACSubject {
 export interface Role {
   namespace: string
   name: string
+  uid?: string
   ruleCount: number
   ageSeconds: number
 }
@@ -1119,6 +1134,7 @@ export interface RoleDetail {
 export interface Binding {
   namespace: string
   name: string
+  uid?: string
   roleRefKind: string
   roleRefName: string
   subjects: RBACSubject[]
@@ -1134,6 +1150,7 @@ export interface CRDVersion {
 
 export interface CustomResourceDefinition {
   name: string
+  uid?: string
   group: string
   kind: string
   scope: string
@@ -1175,6 +1192,7 @@ export interface WebhookConfiguration {
 
 export interface IngressClass {
   name: string
+  uid?: string
   controller: string
   default: boolean
   parameters: string | null
@@ -1184,15 +1202,22 @@ export interface IngressClass {
 export interface NetworkPolicy {
   namespace: string
   name: string
+  uid?: string
   podSelector: string
   policyTypes: string[]
   ruleSummary: string[]
   ageSeconds: number
 }
 
+export interface EndpointEntry { address: string; port?: number; protocol?: string; ready: boolean }
+
 export interface Endpoints {
   namespace: string
   name: string
+  uid?: string
+  createdAt?: string
+  /** address:port pairs with availability, bounded by the server. */
+  endpoints?: EndpointEntry[]
   readyCount: number
   notReadyCount: number
   ports: string[]
@@ -1278,9 +1303,30 @@ export interface DynamicResource {
   kind: string
   namespaced: boolean
   shortNames?: string[]
+  /** The version the API server prefers for its group. Presentation only. */
+  preferred?: boolean
 }
 export interface CustomViewContext { clusterProfileId: number; context: string; cluster: string; items: DynamicResource[] }
-export interface ResourceDiscovery { resources: DynamicResource[]; failures: Array<{ groupVersion: string; code: string; message: string }>; truncated: boolean }
+export interface DiscoveryFailure { groupVersion: string; code: string; message: string }
+/**
+ * The cached API catalog. It always says how old it is: `syncedAt` is the last
+ * successful sync, `fresh` is true only inside the freshness window, `syncing`
+ * means a refresh is running, and `origin` says where the data came from.
+ * Every field after `truncated` is optional so an older backend still parses.
+ */
+export interface ResourceDiscovery {
+  resources: DynamicResource[]
+  failures: DiscoveryFailure[]
+  truncated: boolean
+  syncedAt?: string | null
+  fresh?: boolean
+  syncing?: boolean
+  origin?: 'memory' | 'disk' | 'none'
+  source?: 'aggregated' | 'legacy'
+  added?: number
+  removed?: number
+  lastError?: DiscoveryFailure
+}
 export interface DynamicColumn { name: string; type: string; format?: string; priority?: number }
 export interface DynamicRow {
   name: string; namespace?: string; kind: string; uid?: string; resourceVersion?: string; createdAt?: string; ageSeconds: number
@@ -1395,21 +1441,28 @@ export interface ScaleActionRequest extends ConfirmedAction {
   expectedResourceVersion: string
 }
 
-export interface PodDeleteActionRequest extends ConfirmedAction {
+export interface DeleteConfirmationFields {
+  /** "I understand the consequences of this action" (reinforced deletes). */
+  acknowledged?: boolean
+  /** Exactly DELETE (reinforced deletes). */
+  typedConfirmation?: string
+}
+
+export interface PodDeleteActionRequest extends ConfirmedAction, DeleteConfirmationFields {
   action: 'deletePod'
   consequenceCode: 'DELETE_POD'
   expectedUid: string
   expectedResourceVersion: string
 }
 
-export interface WorkloadDeleteActionRequest extends ConfirmedAction {
+export interface WorkloadDeleteActionRequest extends ConfirmedAction, DeleteConfirmationFields {
   action: 'deleteWorkload'
   consequenceCode: 'DELETE_RESOURCE'
   expectedUid: string
   expectedResourceVersion: string
 }
 
-export interface ResourceDeleteRequest extends ConfirmedAction {
+export interface ResourceDeleteRequest extends ConfirmedAction, DeleteConfirmationFields {
   action: 'deleteResource'
   consequenceCode: 'DELETE_RESOURCE'
   expectedUid: string
@@ -1608,4 +1661,88 @@ export interface ImageVulnerabilityResult {
   state: ImageVulnerabilityState
   reports: ImageVulnerabilityReport[]
   deniedNamespaces: string[]
+}
+
+/** The confirmation level the server enforces: 1 is standard, 2 adds typing DELETE. */
+export type DeleteRiskLevel = 1 | 2
+export type DeleteProblem = 'NOT_FOUND' | 'NOT_DELETABLE' | 'NOT_IN_CATALOG' | 'ALREADY_TERMINATING' | 'REPLACED'
+
+export interface BulkDeleteItemRequest {
+  /** A registered collection ("pods") or "dynamic:group:version:resource:n|c". */
+  collection: string
+  namespace?: string
+  name: string
+  /** The identity that was selected. Sent as a precondition so a recreated object is never deleted. */
+  uid?: string
+}
+
+export interface BulkDeleteTarget { clusterProfileId: number; context: string }
+
+export interface BulkDeletePreviewItem {
+  collection: string
+  kind: string
+  namespace?: string
+  name: string
+  uid?: string
+  risk: DeleteRiskLevel
+  riskReason: string
+  problem?: DeleteProblem
+  terminating: boolean
+  finalizers: string[]
+  permission: 'allowed' | 'denied' | 'unknown'
+}
+
+export interface BulkDeleteWarning { code: string; message: string; kinds: string[] }
+
+export interface BulkDeletePreview {
+  generation: string
+  context: string
+  cluster: string
+  level: DeleteRiskLevel
+  confirmWord?: string
+  namespaces: string[]
+  kinds: string[]
+  items: BulkDeletePreviewItem[]
+  warnings: BulkDeleteWarning[]
+}
+
+export type BulkDeleteStatus =
+  | 'pending' | 'deleting' | 'accepted' | 'deleted' | 'terminating' | 'recreated'
+  | 'already_terminating' | 'not_found' | 'conflict' | 'forbidden' | 'not_deletable' | 'failed' | 'canceled'
+
+export interface BulkDeleteResult {
+  collection: string
+  kind: string
+  namespace?: string
+  name: string
+  status: BulkDeleteStatus
+  code?: string
+  message?: string
+  finalizers?: string[]
+}
+
+export interface BulkDeleteOperation {
+  id: string
+  state: 'running' | 'completed' | 'canceled'
+  generation: string
+  level: DeleteRiskLevel
+  total: number
+  done: number
+  succeeded: number
+  failed: number
+  skipped: number
+  results: BulkDeleteResult[]
+  startedAt: string
+  finishedAt: string | null
+  replayed?: boolean
+}
+
+export interface BulkDeleteStartRequest {
+  expectedGeneration: string
+  action: 'bulkDelete'
+  confirmed: true
+  acknowledged: boolean
+  typedConfirmation: string
+  target: BulkDeleteTarget
+  items: BulkDeleteItemRequest[]
 }

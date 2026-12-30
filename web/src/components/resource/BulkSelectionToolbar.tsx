@@ -1,8 +1,13 @@
 import { useState, type ReactNode } from 'react'
 import { Copy } from 'lucide-react'
 import { Button } from '../ui/Button'
+import { scopeText, type SelectionScope } from './bulkDelete/plan'
 
-export function BulkSelectionToolbar({ names, onClear, children }: { names: string[]; onClear: () => void; children?: ReactNode }) {
+/**
+ * The selection toolbar. `scope` states exactly what the selection covers: only
+ * rows that are loaded, never the unloaded rest of a paged or filtered result.
+ */
+export function BulkSelectionToolbar({ names, onClear, children, scope }: { names: string[]; onClear: () => void; children?: ReactNode; scope?: SelectionScope }) {
   const [copied, setCopied] = useState<string | null>(null)
   const [error, setError] = useState(false)
   const text = names.join('\n')
@@ -14,7 +19,7 @@ export function BulkSelectionToolbar({ names, onClear, children }: { names: stri
       catch { setError(true) }
     }}><Copy size={12} aria-hidden="true" />{copied === text ? 'Names copied' : 'Copy selected names'}</Button>
     <Button variant="ghost" onClick={onClear}>Clear selection</Button>
-    <span className="text-content text-kp-subtext">Loaded rows only</span>
+    <span className="text-content text-kp-subtext" data-testid="selection-scope">{scope ? scopeText(scope) : 'Loaded rows only'}</span>
     {error ? <span role="alert" className="text-content text-kp-red">Clipboard unavailable. Allow clipboard access and try again.</span> : null}
   </div>
 }

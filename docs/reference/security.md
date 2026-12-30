@@ -363,6 +363,12 @@ geração aborta requests e descarta o conteúdo. Cópia e download são ações
 explícitas do usuário. O diff de Secrets continua indisponível. Ver contrato em
 [api.md](api.md#164-editor-yaml-para-todos-os-objetos-disponíveis).
 
+### 10.5 Exclusão e cache de descoberta
+- **Confirmação no servidor.** O servidor recalcula o risco de cada objeto a partir de metadados lidos naquele momento (nunca de `data`, `spec` ou `status`) e recusa com `428` a exclusão cuja confirmação não corresponde, independente da interface. Nível 1 exige evidência positiva de recriação por controlador; todo o resto, incluindo qualquer custom resource, exige confirmação reforçada (checkbox + digitar `DELETE`, comparação exata).
+- **Alvo exato.** UID como precondição em cada exclusão; objeto recriado com o mesmo nome não é removido. Autorização revisada por item no momento da exclusão (`SelfSubjectAccessReview`); a dica de permissão do preview nunca concede ação.
+- **Sem atalhos destrutivos.** Sem remoção de finalizers, sem grace period forçado, sem `DeleteCollection`, sem exclusão fora da seleção/geração ativa. Mudança de geração ou encerramento cancela as operações em andamento.
+- **Limites.** 500 itens por requisição, 4 exclusões simultâneas, 2 operações simultâneas, 16 retidas por 30 minutos. A resposta nunca inclui conteúdo de objetos; mensagens de erro do Kubernetes passam pela sanitização comum.
+- **Cache de descoberta.** Persiste apenas nomes públicos de APIs. Arquivos `0600` em diretório `0700`, escrita atômica, validação estrita ao ler (arquivo inválido ou com mais de 30 dias é descartado), no máximo 32 arquivos de 4 MiB. O nome do arquivo é um hash da identidade do cluster; tokens, kubeconfig e dados de objetos nunca são gravados. Limite conhecido: duas contas distintas que usem o mesmo plugin `exec` com os mesmos argumentos compartilham a identidade do cache.
 ## 11. Logs Kubernetes
 
 ### 11.1 Limites

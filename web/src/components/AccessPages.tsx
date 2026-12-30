@@ -1,5 +1,6 @@
 import { useInfiniteCollection } from './resource/useInfiniteCollection'
 import { ResourceCollectionTable } from './resource/ResourceCollectionTable'
+import { deleteRowFor } from './resource/bulkDelete/plan'
 import { useQuery } from '@tanstack/react-query'
 import { useEffect, useMemo, useState } from 'react'
 import { useParams } from 'react-router'
@@ -80,7 +81,7 @@ function TabbedFamilyPage(props: TabbedFamilyProps) {
       <ResourceListControls search={props.draft.search} appliedSearch={props.applied.search} onSearchChange={(value) => props.onDraft({ ...props.draft, search: value })} onApply={props.onApply} />
       <SelectionGate pending={status.isPending} error={status.error} selected={Boolean(selection)}>
         {props.clusterScopeHint && denied ? <PermissionHint {...props.clusterScopeHint} /> : null}
-        <ResourceCollectionTable key={props.tab} collection={props.collection} columnVisibility={columnVisibility} caption={`Authorized ${props.tab} page`} columns={props.columns} getRowKey={props.rowKey} />
+        <ResourceCollectionTable key={props.tab} collection={props.collection} columnVisibility={columnVisibility} caption={`Authorized ${props.tab} page`} columns={props.columns} getRowKey={props.rowKey} deleteRow={deleteRowFor(props.tab)} />
       </SelectionGate>
     </ResourcePage>
   )

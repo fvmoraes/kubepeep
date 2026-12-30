@@ -424,3 +424,25 @@ func waitFor(t *testing.T, condition func() bool) {
 }
 
 var _ = errors.Is
+
+// ReadFacts makes the stub a DeleteFactsAdapter: every Pod is controlled by an
+// existing ReplicaSet, so a Pod delete is standard and every critical kind is
+// reinforced, exactly as the policy decides.
+func (s *actionAdapterStub) ReadFacts(_ context.Context, _ MutationTarget, refs []FactsRef) (map[FactsKey]ObjectFacts, error) {
+	result := map[FactsKey]ObjectFacts{}
+	for _, ref := range refs {
+		facts := ObjectFacts{Known: true, Exists: true, UID: "uid-" + ref.Name}
+		if ref.Resource == "replicasets" {
+			facts.UID = "rs-uid"
+		} else {
+			facts.Owners = []OwnerRef{{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "api-rs", UID: "rs-uid", Controller: true}}
+		}
+		result[ref.Key()] = facts
+	}
+	return result, nil
+}
+
+func (s *actionAdapterStub) DeleteObject(context.Context, DeleteObjectCommand) error { return nil }
+
+// reinforced is the confirmation a critical kind requires.
+var reinforced = DeleteConfirmation{Acknowledged: true, TypedConfirmation: ReinforcedPhrase}

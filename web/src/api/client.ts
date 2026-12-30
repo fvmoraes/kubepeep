@@ -973,6 +973,23 @@ export function deleteResource(collection: string, namespace: string, name: stri
   return mutation<import('./types').ActionAccepted>(`/api/v1/resources/${resourcePath(collection)}/${resourcePath(namespace)}/${resourcePath(name)}`, 'DELETE', body, csrfToken, signal)
 }
 
+/** Dry run: classifies risk and reads finalizers and termination. Changes nothing. */
+export function previewBulkDelete(body: { expectedGeneration: string; target: import('./types').BulkDeleteTarget; items: import('./types').BulkDeleteItemRequest[] }, csrfToken: string, signal?: AbortSignal): Promise<import('./types').BulkDeletePreview> {
+  return mutation<import('./types').BulkDeletePreview>('/api/v1/bulk-delete/preview', 'POST', body, csrfToken, signal)
+}
+
+export function startBulkDelete(body: import('./types').BulkDeleteStartRequest, csrfToken: string, signal?: AbortSignal): Promise<import('./types').BulkDeleteOperation> {
+  return mutation<import('./types').BulkDeleteOperation>('/api/v1/bulk-delete', 'POST', body, csrfToken, signal)
+}
+
+export function getBulkDelete(id: string, signal?: AbortSignal): Promise<import('./types').BulkDeleteOperation> {
+  return request<import('./types').BulkDeleteOperation>(`/api/v1/bulk-delete/${resourcePath(id)}`, { method: 'GET', signal })
+}
+
+export function cancelBulkDelete(id: string, csrfToken: string, signal?: AbortSignal): Promise<import('./types').BulkDeleteOperation> {
+  return mutation<import('./types').BulkDeleteOperation>(`/api/v1/bulk-delete/${resourcePath(id)}/cancel`, 'POST', {}, csrfToken, signal)
+}
+
 export function updateCronJobSuspend(namespace: string, name: string, body: CronJobSuspendActionRequest, csrfToken: string, signal?: AbortSignal): Promise<import('./types').ActionAccepted> {
   return mutation<import('./types').ActionAccepted>(`/api/v1/workloads/cronjobs/${resourcePath(namespace)}/${resourcePath(name)}/suspend`, 'PUT', body, csrfToken, signal)
 }

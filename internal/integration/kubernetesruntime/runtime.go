@@ -28,6 +28,30 @@ type Runtime struct {
 	candidate *candidate
 	lease     *kubernetes.Lease
 	binding   namespaces.SelectionBinding
+	// onActivated lets background services start work as soon as a context is
+	// connected, without the runtime depending on them.
+	onActivated func(namespaces.SelectionBinding)
+}
+
+// SetActivationHook registers a callback run after a context connects. It must
+// not block: it is expected to schedule background work and return.
+func (r *Runtime) SetActivationHook(hook func(namespaces.SelectionBinding)) {
+	r.mu.Lock()
+	r.onActivated = hook
+	r.mu.Unlock()
+}
+
+// IdentityKey returns the opaque cache identity of the active connection:
+// cluster, context and caller, but not the selection generation. It reports
+// false when the binding does not match the active selection.
+func (r *Runtime) IdentityKey(binding namespaces.SelectionBinding) (string, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.candidate == nil || r.candidate.resolution == nil || r.binding.ClusterProfileID != binding.ClusterProfileID || r.binding.Context != binding.Context {
+		return "", false
+	}
+	identity := r.candidate.resolution.IdentityHash()
+	return identity, identity != ""
 }
 
 func New(parent context.Context, loader *kubernetes.Loader, factory *kubernetes.ClientFactory) (*Runtime, error) {
@@ -133,6 +157,14 @@ func (r *Runtime) Activate(ctx context.Context, value contexts.Candidate, bindin
 		status = api.StatusHealthy
 	case kubernetes.ConnectivityDegraded:
 		status = api.StatusDegraded
+	}
+	if status != api.StatusUnknown {
+		r.mu.RLock()
+		hook := r.onActivated
+		r.mu.RUnlock()
+		if hook != nil {
+			hook(binding)
+		}
 	}
 	return api.ComponentState{Status: status, Code: string(result.Code), Message: result.Message, CheckedAt: &checked}, nil
 }
