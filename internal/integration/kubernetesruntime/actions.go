@@ -114,6 +114,26 @@ func (backend *MutationBackend) InspectExecTarget(ctx context.Context, target ac
 	return client.InspectExecTarget(requestContext, target, container)
 }
 
+// ReadFacts reads metadata-only facts for the delete policy.
+func (backend *MutationBackend) ReadFacts(ctx context.Context, target actions.MutationTarget, refs []actions.FactsRef) (map[actions.FactsKey]actions.ObjectFacts, error) {
+	requestContext, cancel, client, err := backend.unary(ctx, target)
+	if err != nil {
+		return nil, err
+	}
+	defer cancel()
+	return client.ReadFacts(requestContext, target, refs)
+}
+
+// DeleteObject deletes one object with a UID precondition.
+func (backend *MutationBackend) DeleteObject(ctx context.Context, command actions.DeleteObjectCommand) error {
+	requestContext, cancel, client, err := backend.unary(ctx, command.Target)
+	if err != nil {
+		return err
+	}
+	defer cancel()
+	return client.DeleteObject(requestContext, command)
+}
+
 func (backend *MutationBackend) unary(ctx context.Context, target actions.MutationTarget) (context.Context, context.CancelFunc, *kubernetes.ActionClient, error) {
 	if backend == nil || backend.runtime == nil {
 		return nil, nil, nil, errors.New("kubernetes runtime actions: mutation backend is unavailable")

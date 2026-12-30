@@ -171,10 +171,15 @@ detalhes, relacionamentos e editor seguem o padrão das outras famílias.
 No menu próprio **Custom Resources**, entre **Configuration** e **Storage**,
 use **Add Custom Resource**, sempre a primeira opção. As visões salvas aparecem
 abaixo dela e pertencem ao perfil/contexto/cluster ativo.
-Pesquise APIs do contexto ativo por nome, Kind, short name ou API group. Fixar
+Pesquise APIs do contexto ativo por nome, Kind, short name, API group ou
+versão. A janela abre com o catálogo já em cache e filtra localmente; a
+descoberta continua em segundo plano e a lista se atualiza sozinha. A linha
+"Last synced" informa a idade do catálogo e quando ele pode estar desatualizado.
+**Sync resources** força uma nova descoberta. Se a API não aparecer, use
+**Add by Group, Version and Resource**, que não depende da descoberta. Fixar
 um recurso adiciona uma visão local, sem criar nada no cluster. O menu de cada
 visão permite reordenar/remover; até 32 visões ficam salvas por
-profile/contexto/cluster. **Refresh catalog** renova a descoberta.
+profile/contexto/cluster.
 
 A tabela usa Namespace/Name/Age e as colunas Table fornecidas pelo Kubernetes,
 incluindo `additionalPrinterColumns` de CRDs. Na ausência de Table, usa
@@ -186,6 +191,32 @@ O YAML dessas visões é **somente leitura**, carregado explicitamente. Ações 
 edição continuam nas telas nativas suportadas. Remover uma visão não apaga
 objetos Kubernetes.
 
+## Exclusão de recursos
+Toda tabela com objetos exclui pelo mesmo fluxo: selecione linhas e use
+**Delete selected**, ou **Delete** na tela de detalhe de Pods e workloads.
+1. O KubePeep consulta o servidor (nada é alterado) e mostra o escopo: cluster,
+   contexto, namespaces, kinds e quantidade.
+2. **Confirmação padrão** (marcar "I understand this action cannot be undone"):
+   só para objetos com recriação comprovada, como Pods de um ReplicaSet vivo, e
+   Events.
+3. **Confirmação reforçada** (marcar e digitar `DELETE`): todo o resto, incluindo
+   Deployments, Services, PVCs, Secrets, ConfigMaps, RBAC e todo custom resource.
+   Ferramentas GitOps ou operators não são tratadas como garantia de recuperação.
+4. A exclusão roda em segundo plano, com progresso, cancelamento dos itens
+   restantes e resultado por objeto (`deleted`, `terminating`, `recreated`,
+   `forbidden`, `conflict`…). Objetos presos por finalizer ficam `terminating`; o
+   KubePeep não remove finalizers.
+A seleção cobre apenas as linhas **carregadas**; a barra e o diálogo informam
+quando há mais páginas. Objetos recriados com o mesmo nome depois da seleção são
+preservados (verificação de UID).
+## Colunas de rede
+Services mostram Type, IP (ClusterIP e, quando existir, IPs externos de
+LoadBalancer, ExternalName ou `externalIPs`), Ports e Age. Ingresses mostram
+Class (a annotation legada é sinalizada), Hosts, Address e Age. Endpoints e
+EndpointSlices listam `endereço:porta`, marcando os não prontos com
+"(not ready)". Valores múltiplos expandem em um menu. Namespace aparece
+primeiro quando o filtro de namespace é All. Endpoints (obsoleto a partir do
+Kubernetes 1.33) continua sendo a fonte da lista; EndpointSlices tem aba própria.
 ## Events
 
 O objeto referenciado em cada evento abre os detalhes correspondentes. Recursos

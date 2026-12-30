@@ -8,6 +8,7 @@ import { gatewayCollections, isGatewayCollection } from '../navigation/gateway'
 import { Badge, type DataTableColumn } from './ui'
 import { ResourcePage } from './resource/ResourcePage'
 import { ResourceCollectionTable } from './resource/ResourceCollectionTable'
+import { deleteRowFor } from './resource/bulkDelete/plan'
 import { ResourceListControls } from './ResourceListControls'
 import { SelectionGate } from './resource/states'
 import { useInfiniteCollection } from './resource/useInfiniteCollection'
@@ -56,7 +57,7 @@ export function GatewayPage() {
   </nav>
   <ResourceListControls search={search} appliedSearch={applied} onSearchChange={setSearch} onApply={()=>setApplied(search)} />
   <SelectionGate pending={status.isPending} error={status.error} selected={Boolean(generation)}>
-   <ResourceCollectionTable key={tab} collection={collection} columnVisibility={visibility} caption={`${gatewayCollections[tab]} resources`} columns={columns} getRowKey={item=>`${item.namespace}/${item.name}`} />
+   <ResourceCollectionTable key={tab} collection={collection} columnVisibility={visibility} caption={`${gatewayCollections[tab]} resources`} columns={columns} getRowKey={item=>`${item.namespace}/${item.name}`} deleteRow={deleteRowFor(tab)} />
   </SelectionGate>
  </ResourcePage>
 }

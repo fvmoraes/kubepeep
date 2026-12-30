@@ -2,10 +2,13 @@ package resources
 
 import (
 	"sort"
+	"strings"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 )
 
@@ -27,14 +30,25 @@ type ExternalEndpointDTO struct {
 	Protocol string `json:"protocol"`
 }
 type ServiceDTO struct {
-	Namespace         string                `json:"namespace"`
-	Name              string                `json:"name"`
-	UID               string                `json:"uid,omitempty"`
-	Type              string                `json:"type"`
-	ClusterIPs        []string              `json:"clusterIPs"`
-	Ports             []ServicePortDTO      `json:"ports"`
-	Selector          map[string]string     `json:"selector"`
-	ExternalEndpoints []ExternalEndpointDTO `json:"externalEndpoints"`
+	Namespace string `json:"namespace"`
+	Name      string `json:"name"`
+	UID       string `json:"uid,omitempty"`
+	// CreatedAt is metadata.creationTimestamp (RFC 3339). The browser derives
+	// Age from it when it renders, so a cached page never shows a frozen age.
+	CreatedAt  string           `json:"createdAt,omitempty"`
+	Type       string           `json:"type"`
+	ClusterIPs []string         `json:"clusterIPs"`
+	Ports      []ServicePortDTO `json:"ports"`
+	// Headless is true for spec.clusterIP "None": there is no virtual IP.
+	Headless bool `json:"headless"`
+	// ExternalName is spec.externalName of an ExternalName Service.
+	ExternalName string `json:"externalName,omitempty"`
+	// ExternalIPs is spec.externalIPs; LoadBalancerAddresses is the IP or
+	// hostname list from status.loadBalancer.ingress.
+	ExternalIPs           []string              `json:"externalIPs"`
+	LoadBalancerAddresses []string              `json:"loadBalancerAddresses"`
+	Selector              map[string]string     `json:"selector"`
+	ExternalEndpoints     []ExternalEndpointDTO `json:"externalEndpoints"`
 }
 
 func (ServiceDTO) resourceListItem() {}
@@ -53,7 +67,9 @@ type ServiceDetailDTO struct {
 func (ServiceDetailDTO) resourceDetailItem() {}
 
 func ConvertService(value *corev1.Service) ServiceDTO {
-	clusterIPs := append([]string(nil), value.Spec.ClusterIPs...)
+	// Never nil: an ExternalName Service has no cluster IP and the list must
+	// still serialize as [] so clients can always iterate it.
+	clusterIPs := append(make([]string, 0, len(value.Spec.ClusterIPs)), value.Spec.ClusterIPs...)
 	if len(clusterIPs) == 0 && value.Spec.ClusterIP != "" && value.Spec.ClusterIP != corev1.ClusterIPNone {
 		clusterIPs = []string{value.Spec.ClusterIP}
 	}
@@ -69,15 +85,9 @@ func ConvertService(value *corev1.Service) ServiceDTO {
 		}
 		ports = append(ports, ServicePortDTO{Name: nullableString(port.Name), Protocol: normalizeProtocol(port.Protocol), Port: port.Port, TargetPort: intOrString(port.TargetPort), NodePort: nodePort, AppProtocol: cloneString(port.AppProtocol)})
 	}
-	addresses := append([]string(nil), value.Spec.ExternalIPs...)
-	for _, ingress := range value.Status.LoadBalancer.Ingress {
-		if ingress.IP != "" {
-			addresses = append(addresses, ingress.IP)
-		} else if ingress.Hostname != "" {
-			addresses = append(addresses, ingress.Hostname)
-		}
-	}
-	addresses = uniqueStrings(addresses)
+	externalIPs := uniqueStrings(value.Spec.ExternalIPs)
+	balancerAddresses := loadBalancerAddresses(value.Status.LoadBalancer.Ingress)
+	addresses := uniqueStrings(append(append([]string(nil), externalIPs...), balancerAddresses...))
 	external := make([]ExternalEndpointDTO, 0, min(256, len(addresses)*max(1, len(ports))))
 	for _, address := range addresses {
 		for _, port := range ports {
@@ -87,7 +97,58 @@ func ConvertService(value *corev1.Service) ServiceDTO {
 			external = append(external, ExternalEndpointDTO{Address: address, Port: port.Port, Protocol: port.Protocol})
 		}
 	}
-	return ServiceDTO{Namespace: value.Namespace, Name: value.Name, UID: string(value.UID), Type: normalizeServiceType(value.Spec.Type), ClusterIPs: clusterIPs, Ports: ports, Selector: limitedStringMap(value.Spec.Selector), ExternalEndpoints: external}
+	return ServiceDTO{
+		Namespace: value.Namespace, Name: value.Name, UID: string(value.UID), CreatedAt: creationTimestamp(value.CreationTimestamp),
+		Type: normalizeServiceType(value.Spec.Type), ClusterIPs: clusterIPs, Ports: ports,
+		Headless: value.Spec.ClusterIP == corev1.ClusterIPNone, ExternalName: boundedText(value.Spec.ExternalName, 253),
+		ExternalIPs: externalIPs, LoadBalancerAddresses: balancerAddresses,
+		Selector: limitedStringMap(value.Spec.Selector), ExternalEndpoints: external,
+	}
+}
+
+// creationTimestamp is metadata.creationTimestamp as RFC 3339, or empty when
+// the API server did not set it.
+func creationTimestamp(value metav1.Time) string {
+	if value.IsZero() {
+		return ""
+	}
+	return value.UTC().Format(time.RFC3339)
+}
+
+func boundedText(value string, limit int) string {
+	if len(value) > limit {
+		return value[:limit]
+	}
+	return value
+}
+
+// ingressAddresses is loadBalancerAddresses for the networking.k8s.io type.
+func ingressAddresses(ingress []networkingv1.IngressLoadBalancerIngress) []string {
+	addresses := make([]string, 0, len(ingress))
+	for _, entry := range ingress {
+		if entry.IP != "" {
+			addresses = append(addresses, entry.IP)
+		}
+		if entry.Hostname != "" {
+			addresses = append(addresses, entry.Hostname)
+		}
+	}
+	return uniqueStrings(addresses)
+}
+
+// loadBalancerAddresses lists status.loadBalancer.ingress as IPs and hostnames,
+// each address once, sorted so the display is stable between refreshes.
+func loadBalancerAddresses(ingress []corev1.LoadBalancerIngress) []string {
+	addresses := make([]string, 0, len(ingress))
+	for _, entry := range ingress {
+		if entry.IP != "" {
+			addresses = append(addresses, entry.IP)
+		}
+		if entry.Hostname != "" {
+			addresses = append(addresses, entry.Hostname)
+		}
+	}
+	return uniqueStrings(addresses)
 }
 
 func ServiceDetail(value *corev1.Service) ServiceDetailDTO {
@@ -139,13 +200,25 @@ type IngressPathDTO struct {
 	Backend  IngressBackendDTO `json:"backend"`
 }
 type IngressDTO struct {
-	Namespace string           `json:"namespace"`
-	Name      string           `json:"name"`
-	ClassName *string          `json:"className"`
+	Namespace string `json:"namespace"`
+	Name      string `json:"name"`
+	UID       string `json:"uid,omitempty"`
+	CreatedAt string `json:"createdAt,omitempty"`
+	// ClassName is spec.ingressClassName, falling back to the legacy
+	// kubernetes.io/ingress.class annotation. ClassLegacy marks the fallback.
+	ClassName   *string `json:"className"`
+	ClassLegacy bool    `json:"classLegacy,omitempty"`
+	// Hosts is spec.rules[].host. Addresses is status.loadBalancer.ingress
+	// (IPs and hostnames), so the list needs no per-row detail request.
 	Hosts     []string         `json:"hosts"`
+	Addresses []string         `json:"addresses"`
 	Paths     []IngressPathDTO `json:"paths"`
 	TLSHosts  []string         `json:"tlsHosts"`
 }
+
+// legacyIngressClassAnnotation predates spec.ingressClassName; controllers
+// still honour it on older Ingresses.
+const legacyIngressClassAnnotation = "kubernetes.io/ingress.class"
 
 func (IngressDTO) resourceListItem() {}
 
@@ -161,7 +234,13 @@ type IngressDetailDTO struct {
 func (IngressDetailDTO) resourceDetailItem() {}
 
 func ConvertIngress(value *networkingv1.Ingress) (IngressDTO, error) {
-	result := IngressDTO{Namespace: value.Namespace, Name: value.Name, ClassName: cloneString(value.Spec.IngressClassName), Hosts: []string{}, Paths: []IngressPathDTO{}, TLSHosts: []string{}}
+	result := IngressDTO{Namespace: value.Namespace, Name: value.Name, UID: string(value.UID), CreatedAt: creationTimestamp(value.CreationTimestamp), ClassName: cloneString(value.Spec.IngressClassName), Hosts: []string{}, Addresses: ingressAddresses(value.Status.LoadBalancer.Ingress), Paths: []IngressPathDTO{}, TLSHosts: []string{}}
+	if result.ClassName == nil {
+		if legacy := strings.TrimSpace(value.Annotations[legacyIngressClassAnnotation]); legacy != "" {
+			legacy = boundedText(legacy, 253)
+			result.ClassName, result.ClassLegacy = &legacy, true
+		}
+	}
 	for _, rule := range value.Spec.Rules {
 		if rule.Host != "" {
 			result.Hosts = append(result.Hosts, rule.Host)
@@ -199,15 +278,7 @@ func IngressDetail(value *networkingv1.Ingress) (IngressDetailDTO, error) {
 		}
 		defaultBackend = &converted
 	}
-	addresses := make([]string, 0, len(value.Status.LoadBalancer.Ingress))
-	for _, ingress := range value.Status.LoadBalancer.Ingress {
-		if ingress.IP != "" {
-			addresses = append(addresses, ingress.IP)
-		} else if ingress.Hostname != "" {
-			addresses = append(addresses, ingress.Hostname)
-		}
-	}
-	return IngressDetailDTO{Metadata: ConvertMetadata(value), Summary: summary, DefaultBackend: defaultBackend, LoadBalancerAddresses: uniqueStrings(addresses)}, nil
+	return IngressDetailDTO{Metadata: ConvertMetadata(value), Summary: summary, DefaultBackend: defaultBackend, LoadBalancerAddresses: summary.Addresses}, nil
 }
 
 type EndpointSlicePortDTO struct {
@@ -233,6 +304,7 @@ type EndpointSliceDTO struct {
 	Namespace   string                 `json:"namespace"`
 	Name        string                 `json:"name"`
 	UID         string                 `json:"uid,omitempty"`
+	CreatedAt   string                 `json:"createdAt,omitempty"`
 	ServiceName string                 `json:"serviceName,omitempty"`
 	AddressType string                 `json:"addressType"`
 	Ports       []EndpointSlicePortDTO `json:"ports"`
@@ -269,7 +341,7 @@ func ConvertEndpointSlice(value *discoveryv1.EndpointSlice) EndpointSliceDTO {
 	if addressType != string(discoveryv1.AddressTypeIPv4) && addressType != string(discoveryv1.AddressTypeIPv6) && addressType != string(discoveryv1.AddressTypeFQDN) {
 		addressType = "Unknown"
 	}
-	return EndpointSliceDTO{Namespace: value.Namespace, Name: value.Name, UID: string(value.UID), ServiceName: value.Labels[discoveryv1.LabelServiceName], AddressType: addressType, Ports: ports, Endpoints: endpoints}
+	return EndpointSliceDTO{Namespace: value.Namespace, Name: value.Name, UID: string(value.UID), CreatedAt: creationTimestamp(value.CreationTimestamp), ServiceName: value.Labels[discoveryv1.LabelServiceName], AddressType: addressType, Ports: ports, Endpoints: endpoints}
 }
 
 func EndpointSliceDetail(value *discoveryv1.EndpointSlice) EndpointSliceDetailDTO {

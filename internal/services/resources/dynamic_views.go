@@ -16,6 +16,9 @@ type DynamicResource struct {
 	Kind       string   `json:"kind"`
 	Namespaced bool     `json:"namespaced"`
 	ShortNames []string `json:"shortNames,omitempty"`
+	// Preferred marks the version the API server prefers for its group. It is
+	// presentation metadata only and never part of the resource identity.
+	Preferred bool `json:"preferred,omitempty"`
 }
 
 type CustomViewContext struct {
@@ -25,10 +28,32 @@ type CustomViewContext struct {
 	Items            []DynamicResource `json:"items"`
 }
 
+// ResourceDiscoveryDTO is the cached API resource catalog. It never reports
+// old data as current: Fresh, SyncedAt and Origin say exactly how old it is
+// and where it came from, and Syncing says a refresh is already running.
 type ResourceDiscoveryDTO struct {
 	Resources []DynamicResource  `json:"resources"`
 	Failures  []DiscoveryFailure `json:"failures"`
 	Truncated bool               `json:"truncated"`
+	// SyncedAt is the RFC 3339 time of the last successful sync, or null when
+	// no catalog exists yet.
+	SyncedAt *string `json:"syncedAt"`
+	// Fresh is true only while the catalog is inside its freshness window.
+	Fresh bool `json:"fresh"`
+	// Syncing is true while a background or manual sync is running.
+	Syncing bool `json:"syncing"`
+	// Origin is "memory", "disk" or "none".
+	Origin string `json:"origin"`
+	// Source is the discovery protocol that built the catalog: "aggregated"
+	// or "legacy".
+	Source string `json:"source,omitempty"`
+	// Added and Removed count resources that appeared or vanished in the last
+	// successful sync compared with the previous catalog.
+	Added   int `json:"added"`
+	Removed int `json:"removed"`
+	// LastError describes the most recent failed sync. The catalog is then the
+	// last valid one and is reported as not fresh.
+	LastError *DiscoveryFailure `json:"lastError,omitempty"`
 }
 type DiscoveryFailure struct {
 	GroupVersion string `json:"groupVersion"`

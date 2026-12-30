@@ -209,6 +209,37 @@ func (r *Resolution) ExecPlugin() ExecPluginDiagnostic {
 	}
 }
 
+// IdentityHash is an opaque, one-way digest of what makes this connection a
+// distinct environment and caller: context, cluster and user names, the API
+// server address, and the exec plugin command line or basic-auth user name.
+// It deliberately excludes tokens, passwords, certificates and key material,
+// and it is only ever used to key local caches. Two kubeconfigs that point at
+// the same cluster as the same user share an identity, so a cache survives a
+// kubeconfig edit that does not change who talks to which API server.
+func (r *Resolution) IdentityHash() string {
+	if r == nil || r.raw == nil || r.restConfig == nil || r.descriptor.Context == "" {
+		return ""
+	}
+	hash := sha256.New()
+	writeKeyPart(hash, "kubepeep-identity-v1")
+	writeKeyPart(hash, r.descriptor.Context)
+	var cluster, user string
+	if configured := r.raw.Contexts[r.descriptor.Context]; configured != nil {
+		cluster, user = configured.Cluster, configured.AuthInfo
+	}
+	writeKeyPart(hash, cluster)
+	writeKeyPart(hash, user)
+	writeKeyPart(hash, r.restConfig.Host)
+	writeKeyPart(hash, r.restConfig.Username)
+	if authInfo := r.raw.AuthInfos[user]; authInfo != nil && authInfo.Exec != nil {
+		writeKeyPart(hash, authInfo.Exec.Command)
+		for _, argument := range authInfo.Exec.Args {
+			writeKeyPart(hash, argument)
+		}
+	}
+	return hex.EncodeToString(hash.Sum(nil))
+}
+
 func (r *Resolution) Fingerprint() Fingerprint {
 	if r == nil {
 		return Fingerprint{}

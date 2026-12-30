@@ -8,23 +8,15 @@ import (
 	"github.com/fvmoraes/kubepeep/internal/services/namespaces"
 )
 
-// ActionDeleteResource deletes one registered configuration object (ConfigMap or
-// Secret) with optimistic preconditions. It is distinct from the workload delete
-// action and is intentionally limited to the configuration collections.
+// ActionDeleteResource deletes one object of any registered collection with
+// optimistic preconditions. The server decides how much confirmation it needs.
 const ActionDeleteResource Action = "deleteResource"
-
-// deletableResourceCollections limits the generic resource delete to the
-// configuration collections exposed for bulk deletion. Other registered
-// resources keep their existing, dedicated action paths.
-var deletableResourceCollections = map[string]bool{
-	"configmaps": true,
-	"secrets":    true,
-}
 
 // ResourceDeleteRequest deletes one ConfigMap or Secret with optimistic
 // preconditions (UID and resourceVersion).
 type ResourceDeleteRequest struct {
 	Confirmation
+	DeleteConfirmation
 	ExpectedUID             string `json:"expectedUid"`
 	ExpectedResourceVersion string `json:"expectedResourceVersion"`
 }
@@ -52,9 +44,6 @@ func (s *Service) DeleteResource(ctx context.Context, binding namespaces.Selecti
 	if err := validateContext(ctx); err != nil {
 		return result, err
 	}
-	if !deletableResourceCollections[route.Kind] {
-		return result, validationError(FieldViolation{Field: "path.kind", Rule: "configmaps_or_secrets"})
-	}
 	resource, err := yamlResource(binding, resolution, route)
 	if err != nil {
 		return result, err
@@ -71,6 +60,9 @@ func (s *Service) DeleteResource(ctx context.Context, binding namespaces.Selecti
 	adapter, ok := s.adapter.(ResourceDeleteAdapter)
 	if !ok {
 		return result, publicError(CodeInternal, http.StatusNotImplemented, false, nil)
+	}
+	if err := s.requireSingleDeleteConfirmation(ctx, binding, route, request.Confirmed, request.DeleteConfirmation); err != nil {
+		return result, err
 	}
 	target := mutationTarget(binding, request.Target)
 	started := s.clock.Now().UTC()

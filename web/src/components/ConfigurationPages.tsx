@@ -1,5 +1,6 @@
 import { useInfiniteCollection } from './resource/useInfiniteCollection'
 import { ResourceCollectionTable } from './resource/ResourceCollectionTable'
+import { deleteRowFor } from './resource/bulkDelete/plan'
 import { QuantityUsage, QuotaUsage } from './resource/QuantityUsage'
 import { useQuery } from '@tanstack/react-query'
 import { useEffect, useMemo, useState } from 'react'
@@ -128,7 +129,7 @@ export function ConfigurationPage() {
     <ResourcePage title="Configuration" description="Quotas, limits, autoscalers and disruption budgets in the active scope; absence and unknown stay distinct from zero.">
       <ResourceListControls search={draft.search} appliedSearch={applied.search} onSearchChange={(value) => setDraft({ ...draft, search: value })} onApply={(interactionId) => { setApplied(bindListInteraction({ ...draft }, interactionId)) }} />
       <SelectionGate pending={status.isPending} error={status.error} selected={Boolean(selection)}>
-        <ResourceCollectionTable key={tab} collection={collection} columnVisibility={columnVisibility} caption={`Authorized ${tab} page`} columns={columns} getRowKey={(item: unknown) => { const value = item as { namespace: string; name: string }; return `${value.namespace}/${value.name}` }} />
+        <ResourceCollectionTable key={tab} collection={collection} columnVisibility={columnVisibility} caption={`Authorized ${tab} page`} columns={columns} getRowKey={(item: unknown) => { const value = item as { namespace: string; name: string }; return `${value.namespace}/${value.name}` }} deleteRow={deleteRowFor(tab)} />
       </SelectionGate>
     </ResourcePage>
   )
@@ -167,6 +168,7 @@ export function ServiceAccountsPage() {
               collection={collection}
               columnVisibility={columnVisibility}
               getRowKey={(item) => `${item.namespace}/${item.name}`}
+              deleteRow={deleteRowFor('service-accounts')}
               columns={[
                 { key: 'namespace', header: 'Namespace', cell: (item) => item.namespace },
                 { key: 'name', header: 'Name', cell: (item) => <TableLink aria-label={`Open ServiceAccount ${item.name} in ${item.namespace}`} onClick={() => workspace.openResource({ collection: 'service-accounts', namespace: item.namespace, name: item.name })} primary={item.name} /> },

@@ -160,7 +160,8 @@ describe('read-only resource pages', () => {
     fireEvent.click(await screen.findByRole('checkbox', { name: 'Select row Deployment/payments/api' }))
     fireEvent.click(screen.getByRole('checkbox', { name: 'Select row StatefulSet/payments/db' }))
     expect(screen.getByRole('toolbar', { name: 'Bulk actions' })).toHaveTextContent('2 selected')
-    expect(screen.queryByRole('button', { name: 'Delete selected' })).not.toBeInTheDocument()
+    // Delete is offered for every workload kind; the server decides its confirmation level.
+    expect(screen.getByRole('button', { name: 'Delete selected' })).toBeInTheDocument()
     const restart = screen.getByRole('button', { name: 'Restart selected' })
     await waitFor(() => expect(restart).toBeEnabled())
     fireEvent.click(restart)
@@ -312,11 +313,17 @@ describe('read-only resource pages', () => {
     streamController?.close()
   })
 
-  it('bulk-deletes selected ConfigMaps through a confirmation dialog with per-item authorization', async () => {
-    const deleted: string[] = []
-    const yamlDoc = (name: string) => ['apiVersion: v1', 'kind: ConfigMap', 'metadata:', `  name: ${name}`, '  namespace: payments', `  uid: uid-${name}`, '  resourceVersion: "9"', 'data:', '  k: v'].join('\n')
+  it('bulk-deletes ConfigMaps through the server-decided reinforced confirmation, then shows per-object results', async () => {
+    const calls: Array<{ path: string; body?: Record<string, unknown> }> = []
+    let polls = 0
+    const operation = (state: 'running' | 'completed', results: unknown[]) => ({
+      id: 'bulk_1', state, generation, level: 2, total: 2, done: state === 'running' ? 1 : 2, succeeded: state === 'running' ? 1 : 1, failed: state === 'running' ? 0 : 1, skipped: 0,
+      results, startedAt: '2026-09-21T12:00:00Z', finishedAt: state === 'running' ? null : '2026-09-21T12:00:03Z',
+    })
+    const result = (name: string, status: string, extra: Record<string, unknown> = {}) => ({ collection: 'configmaps', kind: 'ConfigMap', namespace: 'payments', name, status, ...extra })
     vi.stubGlobal('fetch', vi.fn((input: string | URL | Request, init?: RequestInit) => {
       const path = String(input)
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined
       if (path === '/api/v1/status') return Promise.resolve(json(selectedStatus()))
       if (path === '/api/v1/preferences') return Promise.resolve(json(preferences()))
       if (path === '/api/v1/namespace-scopes/7') return Promise.resolve(json({ namespaces: ['payments'] }))
@@ -325,16 +332,21 @@ describe('read-only resource pages', () => {
         { namespace: 'payments', name: 'a', uid: 'uid-a', creationTimestamp: '2026-09-21T12:00:00Z' },
         { namespace: 'payments', name: 'b', uid: 'uid-b', creationTimestamp: '2026-09-21T12:00:00Z' },
       ], page()))
-      if (path.startsWith('/api/v1/permissions')) return Promise.resolve(json({ generation, complete: true, truncated: false, errors: [], decisions: [
-        { capabilityId: 'configmaps.delete', namespace: 'payments', resourceName: 'a', decision: 'allowed' },
-        { capabilityId: 'configmaps.delete', namespace: 'payments', resourceName: 'b', decision: 'allowed' },
-      ] }))
-      if (path.endsWith('/yaml') && init?.method !== 'DELETE') return Promise.resolve(json({ yaml: yamlDoc(path.includes('/a/') ? 'a' : 'b'), kind: 'ConfigMap', updateCapability: 'yaml.configmaps.update', generation }))
-      if (path.startsWith('/api/v1/resources/configmaps/payments/') && init?.method === 'DELETE') {
-        deleted.push(path)
-        const body = JSON.parse(String(init?.body))
-        expect(body).toMatchObject({ confirmed: true, action: 'deleteResource', consequenceCode: 'DELETE_RESOURCE', expectedUid: expect.any(String), expectedResourceVersion: '9' })
-        return Promise.resolve(json({ accepted: true }))
+      if (path === '/api/v1/bulk-delete/preview') {
+        calls.push({ path, body })
+        return Promise.resolve(json({
+          generation, context: 'development', cluster: 'dev-cluster', level: 2, confirmWord: 'DELETE', namespaces: ['payments'], kinds: ['ConfigMap'],
+          items: ['a', 'b'].map((name) => ({ collection: 'configmaps', kind: 'ConfigMap', namespace: 'payments', name, uid: `uid-${name}`, risk: 2, riskReason: 'critical_resource', terminating: false, finalizers: [], permission: 'allowed' })),
+          warnings: [{ code: 'config_dependency', message: 'Workloads that mount or reference a ConfigMap can fail to start once it is gone.', kinds: ['ConfigMap'] }],
+        }))
+      }
+      if (path === '/api/v1/bulk-delete' && init?.method === 'POST') {
+        calls.push({ path, body })
+        return Promise.resolve(json(operation('running', [result('a', 'deleting'), result('b', 'pending')])))
+      }
+      if (path === '/api/v1/bulk-delete/bulk_1') {
+        polls += 1
+        return Promise.resolve(json(operation('completed', [result('a', 'deleted'), result('b', 'forbidden', { code: 'FORBIDDEN', message: 'Kubernetes denied this operation.' })])))
       }
       throw new Error(`Unexpected request: ${path}`)
     }))
@@ -342,18 +354,43 @@ describe('read-only resource pages', () => {
     await screen.findByRole('button', { name: 'Open ConfigMap a in payments' })
     fireEvent.click(screen.getByRole('checkbox', { name: 'Select row payments/a' }))
     fireEvent.click(screen.getByRole('checkbox', { name: 'Select row payments/b' }))
-    const deleteButton = await screen.findByRole('button', { name: 'Delete selected' })
-    await waitFor(() => expect(deleteButton).toBeEnabled())
-    fireEvent.click(deleteButton)
-    const dialog = await screen.findByRole('alertdialog', { name: 'Delete 2 ConfigMaps' })
-    expect(within(dialog).getAllByText(/ns payments/).length).toBe(2)
-    fireEvent.click(within(dialog).getByRole('checkbox'))
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Delete selected' }))
-    await waitFor(() => expect(deleted.length).toBe(2))
-    expect(deleted.some((path) => path.endsWith('/a'))).toBe(true)
-    expect(deleted.some((path) => path.endsWith('/b'))).toBe(true)
-  })
+    // The toolbar says exactly what the selection covers.
+    expect(screen.getByTestId('selection-scope')).toHaveTextContent('Selection covers only the 2 loaded rows.')
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete selected' }))
 
+    const dialog = await screen.findByRole('alertdialog', { name: 'Delete 2 ConfigMaps' })
+    expect(dialog).toHaveTextContent('development')
+    expect(dialog).toHaveTextContent('dev-cluster')
+    expect(dialog).toHaveTextContent('payments')
+    expect(dialog).toHaveTextContent('Workloads that mount or reference a ConfigMap can fail to start')
+    expect(within(dialog).getAllByText(/ns payments/).length).toBe(2)
+    expect(calls[0].body).toMatchObject({ expectedGeneration: generation, target: { clusterProfileId: 1, context: 'development' } })
+
+    // Reinforced: the Delete button needs the acknowledgement AND the typed word.
+    const confirm = within(dialog).getByRole('button', { name: 'Delete' })
+    expect(confirm).toBeDisabled()
+    fireEvent.click(within(dialog).getByRole('checkbox', { name: 'I understand the consequences of this action' }))
+    expect(confirm).toBeDisabled()
+    const typed = within(dialog).getByRole('textbox')
+    fireEvent.change(typed, { target: { value: 'delete' } })
+    expect(confirm).toBeDisabled()
+    fireEvent.change(typed, { target: { value: 'DELETE' } })
+    expect(confirm).toBeEnabled()
+    fireEvent.click(confirm)
+
+    const progress = await screen.findByRole('dialog', { name: /Deleted 1 object|Nothing was deleted|Deleting/ })
+    await waitFor(() => expect(within(progress).getByRole('button', { name: 'Close' })).toBeInTheDocument())
+    const started = calls.find((call) => call.path === '/api/v1/bulk-delete')!.body!
+    expect(started).toMatchObject({ action: 'bulkDelete', confirmed: true, acknowledged: true, typedConfirmation: 'DELETE', expectedGeneration: generation })
+    expect(started.items).toEqual([
+      { collection: 'configmaps', namespace: 'payments', name: 'a', uid: 'uid-a' },
+      { collection: 'configmaps', namespace: 'payments', name: 'b', uid: 'uid-b' },
+    ])
+    expect(polls).toBeGreaterThan(0)
+    // The failure of one object is reported individually.
+    expect(within(progress).getByLabelText('Objects that need attention')).toHaveTextContent('Not permitted')
+    expect(within(progress).getByLabelText('Objects that need attention')).toHaveTextContent('ConfigMap b')
+  })
   it('keeps hidden Storage columns in the chooser so they can be restored', async () => {
     const storedPreferences = {
       ...preferences(),

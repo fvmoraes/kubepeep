@@ -38,7 +38,7 @@ func TestResourceDeleteExactAuthorizationAndScope(t *testing.T) {
 				route := RouteTarget{Kind: collection, Namespace: ns, Name: name}
 				confirmation := testRestart("gen_1", ns, name).Confirmation
 				confirmation.Action, confirmation.ConsequenceCode, confirmation.Target.Kind = ActionDeleteResource, ConsequenceDeleteResource, resource.Kind
-				request := ResourceDeleteRequest{Confirmation: confirmation, ExpectedUID: "uid", ExpectedResourceVersion: "17"}
+				request := ResourceDeleteRequest{Confirmation: confirmation, DeleteConfirmation: reinforced, ExpectedUID: "uid", ExpectedResourceVersion: "17"}
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
 				switch scenario {
@@ -74,29 +74,46 @@ func TestResourceDeleteExactAuthorizationAndScope(t *testing.T) {
 	}
 }
 
-func TestResourceDeleteRejectsNonConfigurationCollections(t *testing.T) {
-	for _, collection := range []string{"pods", "deployments", "nodes"} {
-		resource, _ := resourcecatalog.Lookup(collection)
-		ns := ""
-		if resource.Namespaced {
-			ns = "payments"
-		}
-		auth := &authorizerStub{}
-		adapter := &resourceDeleteStub{actionAdapterStub: &actionAdapterStub{}}
-		service, err := NewActionService(t.Context(), auth, &generationStub{generation: "gen_1"}, adapter, NoopAuditSink{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		confirmation := testRestart("gen_1", ns, "sample").Confirmation
-		confirmation.Action, confirmation.ConsequenceCode, confirmation.Target.Kind = ActionDeleteResource, ConsequenceDeleteResource, resource.Kind
-		request := ResourceDeleteRequest{Confirmation: confirmation, ExpectedUID: "uid", ExpectedResourceVersion: "17"}
-		route := RouteTarget{Kind: collection, Namespace: ns, Name: "sample"}
-		if _, err := service.DeleteResource(t.Context(), testBinding("gen_1"), namespaces.ScopeResolution{Namespaces: []string{"payments"}}, route, request); err == nil || adapter.deletes != 0 {
-			t.Fatalf("collection %q must not be deletable via deleteResource: %v", collection, err)
-		}
+// Any registered namespaced collection can be deleted through deleteResource (cluster-scoped ones use the bulk endpoint, whose item has no namespace), but the
+// server decides how much confirmation it needs: a critical kind is refused
+// without the reinforced confirmation, however the request is phrased.
+func TestResourceDeleteAppliesThePolicyToEveryRegisteredCollection(t *testing.T) {
+	for _, collection := range []string{"deployments", "services", "persistent-volume-claims", "roles", "secrets"} {
+		t.Run(collection, func(t *testing.T) {
+			resource, _ := resourcecatalog.Lookup(collection)
+			ns := ""
+			if resource.Namespaced {
+				ns = "payments"
+			}
+			auth := &authorizerStub{}
+			adapter := &resourceDeleteStub{actionAdapterStub: &actionAdapterStub{}}
+			service, err := NewActionService(t.Context(), auth, &generationStub{generation: "gen_1"}, adapter, NoopAuditSink{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			confirmation := testRestart("gen_1", ns, "sample").Confirmation
+			confirmation.Action, confirmation.ConsequenceCode, confirmation.Target.Kind = ActionDeleteResource, ConsequenceDeleteResource, resource.Kind
+			request := ResourceDeleteRequest{Confirmation: confirmation, ExpectedUID: "uid", ExpectedResourceVersion: "17"}
+			route := RouteTarget{Kind: collection, Namespace: ns, Name: "sample"}
+			scope := namespaces.ScopeResolution{Namespaces: []string{"payments"}}
+			if _, err := service.DeleteResource(t.Context(), testBinding("gen_1"), scope, route, request); ErrorCodeOf(err) != CodeConfirmationRequired || adapter.deletes != 0 {
+				t.Fatalf("a critical kind must be refused without the reinforced confirmation: %v", err)
+			}
+			request.DeleteConfirmation = reinforced
+			if _, err := service.DeleteResource(t.Context(), testBinding("gen_1"), scope, route, request); err != nil || adapter.deletes != 1 {
+				t.Fatalf("the reinforced confirmation must be accepted: %v", err)
+			}
+		})
+	}
+	// A collection that is not registered is still refused outright.
+	service, _ := NewActionService(t.Context(), &authorizerStub{}, &generationStub{generation: "gen_1"}, &resourceDeleteStub{actionAdapterStub: &actionAdapterStub{}}, NoopAuditSink{})
+	confirmation := testRestart("gen_1", "payments", "sample").Confirmation
+	confirmation.Action, confirmation.ConsequenceCode = ActionDeleteResource, ConsequenceDeleteResource
+	_, err := service.DeleteResource(t.Context(), testBinding("gen_1"), namespaces.ScopeResolution{Namespaces: []string{"payments"}}, RouteTarget{Kind: "not-registered", Namespace: "payments", Name: "sample"}, ResourceDeleteRequest{Confirmation: confirmation, DeleteConfirmation: reinforced, ExpectedUID: "u", ExpectedResourceVersion: "1"})
+	if err == nil {
+		t.Fatal("an unregistered collection must be refused")
 	}
 }
-
 func TestResourceDeleteRequiresPreconditions(t *testing.T) {
 	resource, _ := resourcecatalog.Lookup("configmaps")
 	auth := &authorizerStub{}

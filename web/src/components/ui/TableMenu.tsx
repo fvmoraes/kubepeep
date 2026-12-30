@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 
 /** Portaled so column controls remain usable inside a scrolling table. */
-export function TableMenu({ label, icon, children, active = false }: { label: string; icon: ReactNode; children: ReactNode; active?: boolean }) {
+export function TableMenu({ label, icon, children, active = false, triggerClassName = '' }: { label: string; icon: ReactNode; children: ReactNode; active?: boolean; triggerClassName?: string }) {
   const trigger = useRef<HTMLButtonElement>(null)
   const panel = useRef<HTMLDivElement>(null)
   const [position, setPosition] = useState<{ top: number; left: number } | null>(null)
@@ -29,7 +29,7 @@ export function TableMenu({ label, icon, children, active = false }: { label: st
     }
   }, [position])
   return <>
-    <button ref={trigger} type="button" className={`table-menu-trigger ${active ? 'text-kp-mauve' : ''}`} aria-label={label} aria-expanded={Boolean(position)} aria-haspopup="dialog" onClick={() => {
+    <button ref={trigger} type="button" className={`table-menu-trigger ${active ? 'text-kp-mauve' : ''} ${triggerClassName}`} aria-label={label} aria-expanded={Boolean(position)} aria-haspopup="dialog" onClick={() => {
       const rect = trigger.current!.getBoundingClientRect()
       setPosition(position ? null : { top: Math.max(8, Math.min(rect.bottom + 4, window.innerHeight - 320)), left: Math.max(8, Math.min(rect.left, window.innerWidth - 272)) })
     }}>{icon}</button>

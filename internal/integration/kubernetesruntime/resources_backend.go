@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/fvmoraes/kubepeep/internal/adapters/discoverycache"
 	"github.com/fvmoraes/kubepeep/internal/observability"
 	"github.com/fvmoraes/kubepeep/internal/services/authorization"
 	"github.com/fvmoraes/kubepeep/internal/services/namespaces"
@@ -50,6 +51,10 @@ type ResourceBackendOptions struct {
 	// cursor payloads together. Zero uses the sum of their default budgets.
 	MemoryBudget int64
 	PodHistory   resources.PodHistoryRepository
+	// DiscoveryCacheDir enables the persistent API catalog cache under this
+	// absolute directory. Empty keeps the catalog in memory only. The cache
+	// holds API resource names only: no credentials, tokens or object data.
+	DiscoveryCacheDir string
 }
 
 // CursorMemoryStore is the narrow lifecycle surface required by aggregate
@@ -75,7 +80,8 @@ type ResourceBackend struct {
 	historyQueueMu    sync.RWMutex
 	stopHistory       func()
 	now               func() time.Time
-	viewDiscovery     resourceDiscoveryCache
+	discovery         *resources.DiscoveryStore
+	discoveryOnce     sync.Once
 	jobRunsMu         sync.Mutex
 	jobRuns           map[jobRunCacheKey]jobRunCacheEntry
 	jobRunsEpoch      uint64
@@ -143,6 +149,16 @@ func NewResourceBackendWithOptions(runtime *Runtime, authorizer resources.Author
 		memoryBudget:           memoryBudget,
 		podHistory:             options.PodHistory,
 	}
+	var persistence resources.DiscoveryPersistence
+	if options.DiscoveryCacheDir != "" {
+		// A cache that cannot be created must never stop the product: discovery
+		// then simply stays in memory.
+		if disk, err := discoverycache.NewDisk(options.DiscoveryCacheDir); err == nil {
+			persistence = disk
+		}
+	}
+	backend.discovery = resources.NewDiscoveryStore(resources.DiscoveryStoreConfig{Persistence: persistence})
+	runtime.SetActivationHook(backend.WarmDiscovery)
 	backend.watchManager = resources.NewWatchManagerWithConfig(&resourceWatchPort{backend: backend}, resources.WatchManagerConfig{
 		Metrics: options.Metrics, StreamingLists: options.StreamingLists,
 		Cache: resourceCache,
@@ -181,6 +197,7 @@ func (backend *ResourceBackend) Close() {
 		backend.stopHistory()
 	}
 	backend.stopPrefetch()
+	backend.discoveryStore().Close()
 	backend.watchMu.Lock()
 	manager := backend.watchManager
 	backend.watchManager = nil
@@ -1666,7 +1683,8 @@ func filterSortServices(items []resources.ServiceDTO, options resources.ListOpti
 	result := items[:0]
 	for _, item := range items {
 		ips := strings.Join(item.ClusterIPs, " ")
-		if options.Search == "" || matchesSearch(options, item.Namespace, item.Name, item.Type, ips) {
+		external := strings.Join(append(append([]string{item.ExternalName}, item.ExternalIPs...), item.LoadBalancerAddresses...), " ")
+		if options.Search == "" || matchesSearch(options, item.Namespace, item.Name, item.Type, ips, external, servicePortsText(item.Ports)) {
 			result = append(result, item)
 		}
 	}
@@ -1687,7 +1705,7 @@ func filterSortServices(items []resources.ServiceDTO, options resources.ListOpti
 func filterSortIngresses(items []resources.IngressDTO, options resources.ListOptions) []resources.IngressDTO {
 	result := items[:0]
 	for _, item := range items {
-		if options.Search == "" || matchesSearch(options, item.Namespace, item.Name, pointerString(item.ClassName), strings.Join(item.Hosts, " ")) {
+		if options.Search == "" || matchesSearch(options, item.Namespace, item.Name, pointerString(item.ClassName), strings.Join(item.Hosts, " "), strings.Join(item.Addresses, " ")) {
 			result = append(result, item)
 		}
 	}
@@ -1991,5 +2009,33 @@ func filterSortNetworkPolicies(items []resources.NetworkPolicyDTO, options resou
 }
 
 func filterSortEndpoints(items []resources.EndpointsDTO, options resources.ListOptions) []resources.EndpointsDTO {
-	return filterSortNameOnly(items, options, func(item resources.EndpointsDTO) string { return item.Name }, func(item resources.EndpointsDTO) string { return item.Namespace })
+	matched := make([]resources.EndpointsDTO, 0, len(items))
+	for _, item := range items {
+		if options.Search != "" {
+			addresses := make([]string, 0, len(item.Endpoints))
+			for _, entry := range item.Endpoints {
+				addresses = append(addresses, entry.Address)
+			}
+			if !matchesSearch(options, item.Namespace, item.Name, strings.Join(addresses, " "), strings.Join(item.Ports, " ")) {
+				continue
+			}
+		}
+		matched = append(matched, item)
+	}
+	// Search is applied above with the address fields; ordering keeps the
+	// shared name-only behaviour.
+	options.Search = ""
+	return filterSortNameOnly(matched, options, func(item resources.EndpointsDTO) string { return item.Name }, func(item resources.EndpointsDTO) string { return item.Namespace })
+}
+
+// servicePortsText renders ports as "80/TCP 443/TCP" for server-side search.
+func servicePortsText(ports []resources.ServicePortDTO) string {
+	parts := make([]string, 0, len(ports))
+	for _, port := range ports {
+		parts = append(parts, fmt.Sprintf("%d/%s", port.Port, port.Protocol))
+		if port.NodePort != nil {
+			parts = append(parts, fmt.Sprintf("%d", *port.NodePort))
+		}
+	}
+	return strings.Join(parts, " ")
 }

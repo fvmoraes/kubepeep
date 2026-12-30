@@ -26,6 +26,7 @@ import (
 	"k8s.io/client-go/dynamic"
 	kubeclient "k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/metadata"
 	"k8s.io/client-go/rest"
 	clientspdy "k8s.io/client-go/transport/spdy"
 )
@@ -47,6 +48,7 @@ var (
 type ActionClient struct {
 	unary     kubeclient.Interface
 	dynamic   dynamic.Interface
+	metadata  metadata.Interface
 	streaming kubeclient.Interface
 	config    *rest.Config
 }
@@ -62,6 +64,7 @@ func (clients *Clients) ActionClient() (*ActionClient, error) {
 	return &ActionClient{
 		unary:     clients.unary.kubernetes,
 		dynamic:   clients.unary.dynamic,
+		metadata:  clients.unary.metadata,
 		streaming: clients.streaming.kubernetes,
 		config:    config,
 	}, nil

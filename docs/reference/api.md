@@ -120,8 +120,10 @@ Limites de bytes de logs/frames têm configuração própria e não herdam o bod
 | 410 | `CURSOR_EXPIRED` | TTL do cursor expirou; nova lista necessária |
 | 410 | `SESSION_GONE` | sessão já encerrada |
 | 413 | `BODY_TOO_LARGE` | body excedeu limite |
+| 428 | `CONFIRMATION_REQUIRED` | a confirmação enviada não atende ao nível de risco calculado pelo servidor para a exclusão |
 | 415 | `UNSUPPORTED_MEDIA_TYPE` | tipo de conteúdo não aceito |
 | 429 | `LIMIT_EXCEEDED` | concorrência/sessões/budget excedido |
+| 429 | `BUSY` | operações de exclusão em lote simultâneas demais |
 | 429 | `PREFETCH_DEFERRED` | prefetch da próxima página adiado para preservar a capacidade das listas visíveis |
 | 500 | `INTERNAL` | falha local inesperada sanitizada |
 | 503 | `CLUSTER_UNAVAILABLE` | API Kubernetes inacessível |
@@ -2433,18 +2435,30 @@ Resultados parciais identificam namespace, código e causa de cada falha.
 
 | Método e rota | Comportamento |
 | --- | --- |
-| `GET /api/v1/resource-discovery` | APIs com verbos list/get, short names, kind, GVR e escopo; `refresh=true` renova o catálogo |
+| `GET /api/v1/resource-discovery` | Catálogo em cache, sem esperar o cluster (SWR). `?wait=true` aguarda o primeiro sync; `?refresh=true` inicia um sync forçado. Campos extras: `syncedAt`, `fresh`, `syncing`, `origin` (`memory`/`disk`/`none`), `source` (`aggregated`/`legacy`), `added`/`removed` desde o sync anterior e `lastError` |
 | `GET /api/v1/dynamic-resources/{group}/{version}/{resource}/{scope}` | Lista paginada com os filtros e envelope comuns |
 | `GET /api/v1/dynamic-resources/{group}/{version}/{resource}/{scope}/{namespace}/{name}` | Metadata e células do printer do objeto exato |
 | `GET /api/v1/dynamic-resources/{group}/{version}/{resource}/{scope}/{namespace}/{name}/yaml` | YAML explícito, original em codificação, somente leitura |
 
 O grupo core usa `_`; scope é `n` (namespaced) ou `c` (cluster), e o namespace de objetos cluster usa `_`. A identidade é verificada na descoberta do cluster ativo; subresources e URLs arbitrárias não são aceitos. Estas rotas não expõem mutações. O Kubernetes decide permissões de descoberta; LIST e GET passam pela autorização e recuperação de leitura comuns. Catálogo incompleto não é tratado como prova de recurso ausente.
 
-A descoberta usa até quatro requisições simultâneas, 512 versões, 4.096 recursos projetados e respostas de até 2 MiB; o cache é isolado por seleção/geração, com 5 minutos para resultados completos e 5 segundos para parciais. Table requests incluem somente metadata junto das células escalares, com fallback para PartialObjectMetadata quando o servidor não oferece Table. Secrets core usam metadata na lista/detalhe. Cada linha limita 24 colunas e 2.048 bytes por célula. O documento YAML limita a resposta antes da decodificação e o resultado a 2 MiB; não entra no cache de inventário.
+A descoberta usa até quatro requisições simultâneas, 512 versões, 4.096 recursos projetados e respostas de até 2 MiB; o catálogo é isolado por identidade de cluster (servidor, usuário, contexto e cluster), não por geração, e sobrevive a trocas de escopo. Frescor de 5 minutos para resultados completos e 30 segundos para parciais; detalhes em [ADR 0007](../decisions/0007-discovery-catalog-and-delete-policy.md). Um recurso pode ser registrado por Group/Version/Resource mesmo antes de o catálogo terminar. Table requests incluem somente metadata junto das células escalares, com fallback para PartialObjectMetadata quando o servidor não oferece Table. Secrets core usam metadata na lista/detalhe. Cada linha limita 24 colunas e 2.048 bytes por célula. O documento YAML limita a resposta antes da decodificação e o resultado a 2 MiB; não entra no cache de inventário.
 
 `preferences.customViews` guarda até 100 entradas `{clusterProfileId, context, cluster, items}`, cada uma com até 32 identidades `{group, version, resource, kind, namespaced, shortNames?}`, e limite total de 64 KiB. `columns.hidden` e `columns.order` aceitam a identidade `dynamic:{group|_}:{version}:{resource}:{n|c}` além dos recursos nativos. Remover uma visão não remove recursos Kubernetes.
 
 
+### Exclusão genérica e em lote
+Todas as rotas exigem CSRF, geração atual e `target` igual à seleção ativa. O servidor calcula o nível de risco; o cliente apenas o apresenta ([ADR 0007](../decisions/0007-discovery-catalog-and-delete-policy.md)).
+| Método e rota | Comportamento |
+| --- | --- |
+| `POST /api/v1/bulk-delete/preview` | Dry run (nada é alterado). Body `{expectedGeneration, target:{clusterProfileId,context}, items:[{collection,namespace?,name,uid?}]}`, até 500 itens. Retorna `{level, confirmWord?, namespaces, kinds, items[], warnings[]}`; cada item traz `risk` (1 ou 2), `riskReason`, `problem?` (`NOT_FOUND`, `NOT_DELETABLE`, `ALREADY_TERMINATING`, `NOT_IN_CATALOG`), `terminating`, `finalizers` e `permission` (`allowed`/`denied`/`unknown`, apenas dica) |
+| `POST /api/v1/bulk-delete` | Inicia a operação e retorna `BulkDeleteOperationDTO` (200). Body = preview + `action:"bulkDelete"`, `confirmed`, `acknowledged`, `typedConfirmation`. Nível 2 exige os três; `typedConfirmation` deve ser exatamente `DELETE`. Falha com `428 CONFIRMATION_REQUIRED`, `429 BUSY`, `409 GENERATION_CHANGED` |
+| `GET /api/v1/bulk-delete/{id}` | Progresso e resultado por objeto: `state` (`running`/`completed`/`canceled`), `total`, `done`, `succeeded`, `failed`, `skipped`, `results[]` |
+| `POST /api/v1/bulk-delete/{id}/cancel` | Cancela os itens ainda não iniciados; os já enviados terminam normalmente |
+| `DELETE /api/v1/resources/{collection}/{namespace}/{name}` | Exclusão de um objeto de qualquer coleção registrada, com a mesma política. O body carrega a confirmação, `expectedUid` e, para nível 2, `acknowledged` e `typedConfirmation` |
+`collection` é uma coleção registrada (`pods`, `deployments`, …) ou `dynamic:{group|_}:{version}:{resource}:{n|c}`. `NOT_DELETABLE` (o API server não oferece `delete` para o recurso, ou ele não está no catálogo) é um código por objeto, não um erro HTTP da requisição. Status por objeto: `deleted`, `terminating`, `recreated`, `accepted`, `already_terminating`, `not_found`, `conflict`, `forbidden`, `not_deletable`, `failed`, `canceled`. A exclusão envia o UID como precondição, usa propagação `Background`, não remove finalizers, não define grace period e não usa `DeleteCollection`. Objetos presos por finalizer retornam `terminating` com a lista de finalizers. A retenção é de 16 operações por 30 minutos, 2 simultâneas, 4 exclusões em paralelo. As rotas individuais de Pod e workload aplicam a mesma política: nível 2 sem `acknowledged`/`typedConfirmation` retorna 428.
+### Campos de rede
+`ServiceDTO` ganhou `createdAt`, `headless`, `externalName`, `externalIPs` e `loadBalancerAddresses` (`clusterIPs` nunca é `null`). `IngressDTO` ganhou `createdAt`, `addresses` e a classe lida da annotation legada (`classLegacy`). `EndpointSliceDTO` ganhou `createdAt`. Endpoints expõe `endpoints[]` (`address`, `port`, `ready`, até 64) e `createdAt`. A busca do servidor cobre os novos campos. A idade é derivada de `createdAt` no cliente.
 ### Aviso de nova versão
 
 `GET /api/v1/releases/latest` retorna `{ currentVersion, latestVersion?, available }`

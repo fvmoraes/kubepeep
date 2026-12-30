@@ -29,6 +29,7 @@ func testWorkloadDelete(generation, targetKind, namespace, name string) Workload
 			Target:             testTarget(targetKind, namespace, name),
 			ExpectedGeneration: generation,
 		},
+		DeleteConfirmation:      reinforced,
 		ExpectedUID:             "uid-wl-1",
 		ExpectedResourceVersion: "126",
 	}

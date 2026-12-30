@@ -24,17 +24,24 @@ test.beforeEach(async ({ page }) => {
 			{ capabilityId: 'configmaps.delete', namespace: 'payments', resourceName: 'b', decision: 'allowed' },
 		] }, meta: { generation } } })
 		if (path.endsWith('/yaml') && method === 'GET') return route.fulfill({ json: { data: { yaml: yamlDoc(path.includes('/a/') ? 'a' : 'b'), kind: 'ConfigMap', updateCapability: 'yaml.configmaps.update', generation }, meta: { generation } } })
-		if (path.startsWith('/api/v1/resources/configmaps/payments/') && method === 'DELETE') return route.fulfill({ json: { data: { accepted: true }, meta: { generation } } })
 		if (path === '/api/v1/stream') return route.fulfill({ status: 503, json: { code: 'AUTHORIZATION_UNAVAILABLE', message: 'Live updates unavailable.' } })
 		return route.fulfill({ json: { data: shellData(path), meta: { generation } } })
 	})
 })
 
-test('bulk-deletes selected ConfigMaps after a confirmation dialog listing every target', async ({ page }) => {
-	const deleted: string[] = []
-	await page.route('**/api/v1/resources/configmaps/payments/*', route => {
-		if (route.request().method() === 'DELETE') { deleted.push(new URL(route.request().url()).pathname); return route.fulfill({ json: { data: { accepted: true }, meta: { generation } } }) }
-		return route.fallback()
+const previewFor = (names: string[], level: 1 | 2 = 2) => ({ generation, context: 'development', cluster: 'dev', level, confirmWord: level === 2 ? 'DELETE' : undefined, namespaces: ['payments'], kinds: ['ConfigMap'], warnings: [],
+	items: names.map(name => ({ collection: 'configmaps', kind: 'ConfigMap', namespace: 'payments', name, uid: `uid-${name}`, risk: level, riskReason: 'not_recreated', terminating: false, finalizers: [], permission: 'allowed' })) })
+function bulkOperation(names: string[]) {
+	return { id: 'bulk_1', state: 'completed', generation, level: 2, total: names.length, done: names.length, succeeded: names.length, failed: 0, skipped: 0, startedAt: '2026-12-28T00:00:00Z', finishedAt: '2026-12-28T00:00:01Z',
+		results: names.map(name => ({ collection: 'configmaps', kind: 'ConfigMap', namespace: 'payments', name, status: 'deleted' })) }
+}
+test('bulk-deletes selected ConfigMaps after the reinforced confirmation the server requires', async ({ page }) => {
+	const starts: Array<Record<string, unknown>> = []
+	await page.route('**/api/v1/bulk-delete/preview', route => route.fulfill({ json: { data: previewFor(['a', 'b']), meta: { generation } } }))
+	await page.route('**/api/v1/bulk-delete', route => {
+		if (route.request().method() !== 'POST') return route.fallback()
+		starts.push(route.request().postDataJSON())
+		return route.fulfill({ json: { data: bulkOperation(['a', 'b']), meta: { generation } } })
 	})
 	await page.goto('/config/configmaps')
 	await expect(page.getByRole('button', { name: 'Open ConfigMap a in payments' })).toBeVisible()
@@ -43,29 +50,35 @@ test('bulk-deletes selected ConfigMaps after a confirmation dialog listing every
 	const deleteButton = page.getByRole('button', { name: 'Delete selected' })
 	await expect(deleteButton).toBeEnabled()
 	await deleteButton.click()
-	const dialog = page.getByRole('alertdialog', { name: 'Delete 2 ConfigMaps' })
+	const dialog = page.getByRole('alertdialog')
 	await expect(dialog).toBeVisible()
-	await expect(dialog).toContainText('This action cannot be undone.')
-	// Confirm is gated by the explicit acknowledgement.
+	await expect(dialog).toContainText('ConfigMap a')
+	await expect(dialog).toContainText('ConfigMap b')
+	const confirm = dialog.getByRole('button', { name: /^Delete/ })
+	// Nothing is sent until the acknowledgement and the typed word are both given.
+	await expect(confirm).toBeDisabled()
 	await dialog.getByRole('checkbox').click()
-	await dialog.getByRole('button', { name: 'Delete selected' }).click()
-	await expect.poll(() => deleted.length).toBe(2)
-	expect(deleted.some(p => p.endsWith('/a'))).toBe(true)
-	expect(deleted.some(p => p.endsWith('/b'))).toBe(true)
+	await expect(confirm).toBeDisabled()
+	await dialog.getByRole('textbox').fill('DELETE')
+	await expect(confirm).toBeEnabled()
+	await confirm.click()
+	await expect.poll(() => starts.length).toBe(1)
+	expect(starts[0]).toMatchObject({ confirmed: true, acknowledged: true, typedConfirmation: 'DELETE', expectedGeneration: generation })
+	expect((starts[0].items as Array<{ name: string }>).map(item => item.name)).toEqual(['a', 'b'])
 })
-
 test('Cancel in the confirmation dialog performs no deletion', async ({ page }) => {
-	let deletes = 0
-	await page.route('**/api/v1/resources/configmaps/payments/*', route => {
-		if (route.request().method() === 'DELETE') { deletes++; return route.fulfill({ json: { data: { accepted: true }, meta: { generation } } }) }
+	let starts = 0
+	await page.route('**/api/v1/bulk-delete/preview', route => route.fulfill({ json: { data: previewFor(['a']), meta: { generation } } }))
+	await page.route('**/api/v1/bulk-delete', route => {
+		if (route.request().method() === 'POST') starts++
 		return route.fallback()
 	})
 	await page.goto('/config/configmaps')
 	await page.getByRole('checkbox', { name: 'Select row payments/a' }).click()
 	await page.getByRole('button', { name: 'Delete selected' }).click()
-	const dialog = page.getByRole('alertdialog', { name: 'Delete 1 ConfigMap' })
+	const dialog = page.getByRole('alertdialog')
 	await expect(dialog).toBeVisible()
 	await dialog.getByRole('button', { name: 'Cancel' }).click()
 	await expect(dialog).toBeHidden()
-	expect(deletes).toBe(0)
+	expect(starts).toBe(0)
 })
