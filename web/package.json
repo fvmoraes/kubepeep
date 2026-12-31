@@ -25,7 +25,7 @@
     "@codemirror/state": "^6.7.6",
     "@codemirror/view": "^6.43.14",
     "@fontsource/roboto": "^5.3.0",
-    "@fontsource/roboto-mono": "^5.3.0",
+    "@fontsource/roboto-mono": "^6.0.1",
     "@lezer/highlight": "^1.2.5",
     "@tanstack/react-query": "5.101.4",
     "@tanstack/react-virtual": "3.14.13",
